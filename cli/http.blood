@@ -50,20 +50,24 @@ pub fn url_text(s: str) -> str {
 @derive(slaughter.Row)
 priv struct Place { place: str, names: Vec<str>, values: Vec<str>, roles: Vec<str>, usual: Vec<str> }
 
-/// These settings would change the answer below, or fail it. One more is always there without anyone
-/// having set it, and a readonly user may not send it.
-priv const PLACE: str = "SELECT currentDatabase() AS place, groupArray(name) AS names, groupArray(value) AS values, currentRoles() AS roles, defaultRoles() AS usual FROM system.settings WHERE changed AND name NOT IN ('limit', 'offset', 'use_query_cache', 'aggregate_functions_null_for_empty', 'enable_producing_buckets_out_of_order_in_aggregation') SETTINGS offset = 0, use_query_cache = 0, aggregate_functions_null_for_empty = 0"
+/// Settings that would change the answer or fail it are left out, and `post` turns them off for it.
+/// One more is always there without anyone having set it, and a readonly user may not send it.
+priv const PLACE: str = "SELECT currentDatabase() AS place, groupArray(name) AS names, groupArray(value) AS values, currentRoles() AS roles, defaultRoles() AS usual FROM system.settings WHERE changed AND name NOT IN ('limit', 'offset', 'use_query_cache', 'aggregate_functions_null_for_empty', 'enable_producing_buckets_out_of_order_in_aggregation')"
 
 /// Connects to the HTTP port and sends the head of a request for `sql`. `more` goes in the URL, with
 /// everything that `USE` and `SET` changed, as this is a connection of its own.
 priv fn Session.post(mut s: Session, sql: str, more: Vec<(str, str)>, length: Option<u64>) -> slaughter.Conn needs { slaughter.Dial } fails { slaughter.Error } {
+    s.guard.allow(sql)?
     if !s.conn.ready() { s.reopen()? }
     let o = s.options("")
     let target = "/?"
     for x in o.settings { target = "${target}${url_text(x.name)}=${url_text(x.value)}&" }
     for (k, v) in more { target = "${target}${url_text(k)}=${url_text(v)}&" }
     if s.moved {
-        let found: Vec<Place> = s.conn.rows_with<Place>(PLACE, o)?
+        // Not in its SQL, where a read-only connection could not change them.
+        let calm = o.clone()
+        for name in ["offset", "use_query_cache", "aggregate_functions_null_for_empty"] { calm.settings.push(slaughter.Pair { name: name.clone(), value: "0" }) }
+        let found: Vec<Place> = s.conn.rows_with<Place>(PLACE, calm)?
         if found.len() != 1 { fail .Protocol("cannot tell what SET and USE changed") }
         target = "${target}database=${url_text(found[0].place)}"
         // The server knows best what a SET came to. What it leaves out is as it was written.
@@ -104,7 +108,7 @@ priv fn Session.post(mut s: Session, sql: str, more: Vec<(str, str)>, length: Op
         e => fail e
     }
     let bad: Option<slaughter.Error> = try {
-        c.send_bytes("POST ${target} HTTP/1.1\r\nHost: ${host}:${cfg.port}\r\nUser-Agent: slaughter\r\nX-ClickHouse-User: ${cfg.user}\r\nX-ClickHouse-Key: ${cfg.password}\r\n${size}\r\n\r\n")?
+        c.send_bytes("POST ${target} HTTP/1.1\r\nHost: ${host}:${cfg.port}\r\nUser-Agent: ${cfg.client_name}\r\nX-ClickHouse-User: ${cfg.user}\r\nX-ClickHouse-Key: ${cfg.password}\r\n${size}\r\n\r\n")?
         .None
     } catch { e => .Some(e) }
     if move bad is .Some(e) { c.close(); fail e }
@@ -279,6 +283,7 @@ pub fn Session.fetch(mut s: Session, sql: str, format: str) -> bool needs { Shel
         if out.len() > 0 { s.wrote = true }
         if out.len() >= KEEP + 1_048_576 {
             if !write_out(out.view_of()[0..out.len() - KEEP])? { return false }
+            s.file_size += out.len() - KEEP
             out.consume(out.len() - KEEP)
         }
         if r.done { break }
@@ -292,6 +297,7 @@ pub fn Session.fetch(mut s: Session, sql: str, format: str) -> bool needs { Shel
         let whole = cut is .None && ends_well(format, out.view_of())
         if find(end, mark, 0) is .Some(i) { if !whole || mark != "DB::Exception: " { fail far_error(end[if mark == "DB::Exception: " { 0 } else { i }..end.len()]) } }
         if !whole { fail .Io("the server stopped halfway, so the ${format} file is not complete") }
+        s.file_size += out.len()
         return write_out(out.view_of())?
     }
     // Even without rows, there is a file.

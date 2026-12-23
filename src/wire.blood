@@ -61,6 +61,8 @@ pub linear struct Conn {
     priv compress: bool,
     priv state: State,
     priv json: bool,
+    /// What the server is told this program is.
+    priv name: str,
     /// Finish what is under way even once the scope is cancelled, which otherwise ends every wait.
     priv stubborn: bool,
     /// When to stop waiting, on top of `timeout_ns`. The highest value means never.

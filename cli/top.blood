@@ -2,11 +2,11 @@
 /// `recent.blood` has its other view.
 namespace terminal_client
 
-pub struct TopOptions { every_ns: u64, values: bool, text: bool, once: bool, look: Look, recent: bool = false, filter: str = "" }
+pub struct TopOptions { every_ns: u64, values: bool, text: bool, once: bool, look: Look, recent: bool = false, filter: str = "", kill: bool = true }
 
 @derive(slaughter.Row)
 pub struct Process {
-    id: str, user: str, kind: str, query: str, elapsed: f64, read_rows: u64, read_bytes: u64, total_rows: u64,
+    id: str, user: str, agent: str, kind: str, query: str, elapsed: f64, read_rows: u64, read_bytes: u64, total_rows: u64,
     written_rows: u64, written_bytes: u64, memory: i64, peak: i64, threads: u64, stopping: u8,
     /// When it began, in seconds since 1970 by the server's clock.
     started: f64,
@@ -58,6 +58,8 @@ pub struct Top {
     memories: Vec<f64> = [],
     looks: u64 = 0,
     recent: Recent = Recent {},
+    /// Columns of the widest name of an agent so far.
+    agents: u64 = 0,
     filter: Filter = Filter {},
     /// The filter while it is being written.
     typing: Option<str> = .None,
@@ -88,6 +90,7 @@ pub fn Top.take(mut t: Top, move list: Vec<Process>) {
         }
     } else { t.chosen = ""; t.asking = .None }
     t.list = move list
+    for p in t.list { t.agents = wider(t.agents, p.agent) }
     t.order()
 }
 
@@ -120,7 +123,7 @@ pub fn text_sql(what: str, o: TopOptions) -> str {
 
 priv fn processes_sql(o: TopOptions, cond: str) -> str {
     let text = text_sql("query", o)
-    "SELECT query_id AS id, user, toString(query_kind) AS kind, ${text} AS query, elapsed, read_rows, read_bytes, total_rows_approx AS total_rows, written_rows, written_bytes, memory_usage AS memory, peak_memory_usage AS peak, toUInt64(length(thread_ids)) AS threads, toUInt8(is_cancelled) AS stopping, toFloat64(now64(6)) - elapsed AS started, if(elapsed > 0, greatest(read_rows, written_rows) / elapsed, 0) AS rate FROM system.processes AS q WHERE query_id != queryID() AND ${cond}"
+    "SELECT query_id AS id, user, ${agent_sql()} AS agent, toString(query_kind) AS kind, ${text} AS query, elapsed, read_rows, read_bytes, total_rows_approx AS total_rows, written_rows, written_bytes, memory_usage AS memory, peak_memory_usage AS peak, toUInt64(length(thread_ids)) AS threads, toUInt8(is_cancelled) AS stopping, toFloat64(now64(6)) - elapsed AS started, if(elapsed > 0, greatest(read_rows, written_rows) / elapsed, 0) AS rate FROM system.processes AS q WHERE query_id != queryID() AND ${cond}"
 }
 
 priv const MERGES_SQL: str = "SELECT concat(database, '.', table) AS name, elapsed, progress, num_parts AS parts, total_size_bytes_compressed AS bytes, memory_usage AS memory, toUInt8(is_mutation) AS mutation FROM system.merges ORDER BY elapsed DESC"
@@ -164,6 +167,7 @@ priv fn Top.look(mut t: Top, mut s: Session) needs { slaughter.Dial } {
             .Server { code, .. } if t.options.recent && code == 497 => "This user may not see finished queries. An admin can allow it with: GRANT SELECT ON system.query_log TO ${s.cfg.user}",
             .Server { code, .. } if t.options.recent && code == 60 => "This server keeps no log of finished queries, or has not begun it yet.",
             .Server { code, .. } if code == 497 => "This user may not see running queries. An admin can allow it with: GRANT SELECT ON system.processes TO ${s.cfg.user}",
+            _ if s.own_limit(e, "") != "" => "${s.own_limit(e, "")}, and this view takes more",
             _ => explain(e, ""),
         }
         return
@@ -337,15 +341,22 @@ pub fn Top.lines(t: Top, width: u64, height: u64) -> Vec<str> {
     let room: u64 = if height > taken { height - taken } else { 1 }
     // Without the text of queries, their kind says a little.
     let text = t.options.text
-    let bar: u64 = if !text { std.num.min<u64>(24, if width > 96 { width - 88 } else { 0 }) } else if width >= 100 { 8 } else { 0 }
+    let agents = agent_room(if t.filter.people { 0 } else { t.agents }, width)
+    // Without a query at the end, the bar takes what is left.
+    let used: u64 = if agents > 0 { agents + 90 } else { 88 }
+    let bar: u64 = if !text { std.num.min<u64>(24, if width > used + 8 { width - used } else { 0 }) } else if width >= 100 { 8 } else { 0 }
     let margin: str = if once { "" } else { "  " }
     if t.options.recent {
         if t.open && t.recent.held is .Some(x) { t.scrolled(t.recent.details(x, t.options, width), room + 1, mut out) } else if t.note == "" { t.recent.table(t.options, t.filter, width, room, mut out) }
     } else if t.open {
         t.details(width, room + 1, mut out)
     } else {
+        // A narrow screen gives the names of agents some of the room of others.
+        let tight = agents > 0 && width < 100
+        let users: u64 = if tight { 8 } else { 12 }
+        let kinds: u64 = if tight { 14 } else { 16 }
         let head = Strip.new(width, color, "")
-        head.put("${margin}${fit("TIME", 7, true)}  ${fit("USER", 12, false)}  ${if text { "" } else { "${fit("KIND", 16, false)}  " }}${fit("MEMORY", 9, true)}  ${fit("ROWS", 7, true)}  ${fit("ROWS/S", 7, true)}  ${fit("DONE", if bar > 0 { bar + 5 } else { 4 }, bar == 0)}${if text { "  QUERY" } else { "" }}", LABEL)
+        head.put("${margin}${fit("TIME", 7, true)}  ${fit("USER", users, false)}  ${agent_cell("AGENT", agents)}${if text { "" } else { "${fit("KIND", kinds, false)}  " }}${fit("MEMORY", 9, true)}  ${fit("ROWS", 7, true)}  ${fit("ROWS/S", 7, true)}  ${fit("DONE", if bar > 0 { bar + 5 } else { 4 }, bar == 0)}${if text { "  QUERY" } else { "" }}", LABEL)
         out.push(head.end())
         let at = t.position()
         let first: u64 = if at >= room { at + 1 - room } else { 0 }
@@ -355,8 +366,9 @@ pub fn Top.lines(t: Top, width: u64, height: u64) -> Vec<str> {
             let l = Strip.new(width, color, if mine { CHOSEN } else { "" })
             l.put(if mine { "❯ " } else { margin }, "")
             l.put("${fit(span_text(p.elapsed), 7, true)}  ", heat(p.elapsed, 10.0, 60.0))
-            l.put("${fit(visible(p.user, false), 12, false)}  ", "")
-            if !text { l.put("${fit(p.kind, 16, false)}  ", "") }
+            l.put("${fit(visible(p.user, false), users, false)}  ", "")
+            l.put(agent_cell(p.agent, agents), BONE)
+            if !text { l.put("${fit(p.kind, kinds, false)}  ", "") }
             l.put("${fit(size_text(p.memory.to_f64()), 9, true)}  ", heat(p.memory.to_f64(), 1.0e9, 1.0e10))
             l.put("${fit(count_text(std.num.max<u64>(p.read_rows, p.written_rows).to_f64()), 7, true)}  ${fit(count_text(p.rows_rate), 7, true)}  ", "")
             if p.total_rows > 0 && p.read_rows > 0 {
@@ -399,13 +411,13 @@ pub fn Top.lines(t: Top, width: u64, height: u64) -> Vec<str> {
     if t.typing is .Some(what) {
         let l = Strip.new(width, color, BADGE)
         l.put("  Only: ${visible(what, false)}▏", "")
-        l.put("   ${FILTER_HELP}   enter apply   esc clear", "")
+        l.put("   ${FILTER_HELP}${if t.agents + t.recent.agents > 0 { "   agents" } else { "" }}   enter apply   esc clear", "")
         out.push(l.end())
         return out
     }
     let past = t.options.recent
     let keys: Vec<(str, str)> = [("q", "quit"), ("tab", if past { "running now" } else { "recent queries" }), ("↑↓", "choose"), ("enter", if t.open { "back" } else { "details" })]
-    if text && !past && !(t.ended != "" && t.ended == t.chosen) { keys.push(("k", "kill")) }
+    if text && t.options.kill && !past && !(t.ended != "" && t.ended == t.chosen) { keys.push(("k", "kill")) }
     keys.push(("/", "filter"))
     if past { keys.push(("f", if t.filter.errors { "slow" } else if t.filter.slower is .Some(_) { "all" } else { "errors" })) }
     if past { keys.push(("w", "last ${window_text(t.recent.window)}")) }
@@ -461,10 +473,11 @@ priv fn wrap_sql(s: str, width: u64, color: bool) -> Vec<str> {
 
 pub const NO_TEXT: str = "  --no-text leaves the query out. Without it you see the query, with ? for its values."
 
-/// Names and what they are, a line each.
+/// Names and what they are, a line each. No agent, no line.
 priv fn facts(list: Vec<(str, str)>, width: u64, color: bool) -> Vec<str> {
     let out: Vec<str> = []
     for f in list {
+        if f.0 == "Agent" && f.1 == "" { continue }
         let l = Strip.new(width, color, "")
         l.put("  ${fit(f.0, 9, false)}", LABEL)
         l.put(f.1, "")
@@ -480,7 +493,7 @@ priv fn Top.details(t: Top, width: u64, room: u64, mut out: Vec<str>) {
     let color = t.options.look.color
     let over = t.ended != "" && p.id == t.ended
     let lines = facts([
-        ("Query", visible(p.id, false)), ("User", visible(p.user, false)),
+        ("Query", visible(p.id, false)), ("User", visible(p.user, false)), ("Agent", visible(p.agent, false)),
         if over { ("Ended", "last seen after ${span_text(p.elapsed)}, with the numbers below") } else { ("Running", "${span_text(p.elapsed)} on ${p.threads} threads") },
         ("Memory", "${size_text(p.memory.to_f64())}, at most ${size_text(p.peak.to_f64())}"),
         ("Read", "${count_text(p.read_rows.to_f64())} rows, ${size_text(p.read_bytes.to_f64())}${if p.total_rows > 0 { " of about ${count_text(p.total_rows.to_f64())} rows" } else { "" }}"),
@@ -515,6 +528,7 @@ pub fn run_top(mut s: Session, move o: TopOptions) needs { Shell, Screen } fails
     s.cfg.timeout_ms = 10_000
     s.cfg.connect_timeout_ms = 5_000
     s.reopen()?
+    o.kill = !s.guard.read_only
     let t = Top { title: "${visible(s.cfg.host, false)}  ClickHouse ${s.conn.server.major}.${s.conn.server.minor}", options: move o }
     t.recent.cloud = s.cfg.host.ends_with(".clickhouse.cloud")
     t.recent.wide = t.recent.cloud
@@ -668,6 +682,7 @@ priv fn Top.key(mut t: Top, code: u32, mods: u8, mut s: Session) -> bool needs {
             t.scroll = 0
             if t.open { t.chosen = t.list[at].id.clone() }
         }
+        'k' if !t.options.kill => { t.said = "${s.guard.name} is read-only, so it stops no queries"; t.said_until = std.sys.Clock.now() + 6_000_000_000 }
         // The server answers with the text of what it stops, so not with --no-text.
         'k' if t.options.text => if at < t.list.len() && !(t.open && t.find(t.chosen) is .None) && (t.ended == "" || t.list[at].id != t.ended) {
             let p = t.list[at]

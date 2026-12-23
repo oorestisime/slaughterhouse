@@ -1,7 +1,7 @@
 namespace terminal_client
 
 priv fn process(id: str, elapsed: f64, memory: i64) -> Process {
-    Process { id: id.clone(), user: "u", kind: "Select", query: "SELECT\n  1", elapsed, read_rows: 1_500_000, read_bytes: 9, total_rows: 3_000_000, written_rows: 0, written_bytes: 0, memory, peak: memory, threads: 4, stopping: 0, started: 0.0, rows_rate: 1000.0 }
+    Process { id: id.clone(), user: "u", agent: "", kind: "Select", query: "SELECT\n  1", elapsed, read_rows: 1_500_000, read_bytes: 9, total_rows: 3_000_000, written_rows: 0, written_bytes: 0, memory, peak: memory, threads: 4, stopping: 0, started: 0.0, rows_rate: 1000.0 }
 }
 
 test "sizes, counts and times read well" {
@@ -81,7 +81,7 @@ test "long queries wrap between letters" {
 }
 
 test "recent queries: rates leave out what is not in the log yet" {
-    let shape = Shape { id: "1 u", user: "u", kind: "Select", query: "SELECT ?", runs: 500, errors: 2, p50: 5.0, p95: 1200.0, rows_read: 10.0, rows_written: 0.0, memory: 1.0, total_ms: 50.0, age: 10.0, all_runs: 1000, all_errors: 2, all_ms: 100.0, error: "UNKNOWN_IDENTIFIER", message: "" }
+    let shape = Shape { id: "1 u", user: "u", agent: "", kind: "Select", query: "SELECT ?", runs: 500, errors: 2, p50: 5.0, p95: 1200.0, rows_read: 10.0, rows_written: 0.0, memory: 1.0, total_ms: 50.0, age: 10.0, all_runs: 1000, all_errors: 2, all_ms: 100.0, error: "UNKNOWN_IDENTIFIER", message: "" }
     let r = Recent {}
     r.take([shape.clone()], [Tick { slot: 5, runs: 7, age: 10.0 }, Tick { slot: 99, runs: 1, age: 50.0 }])
     assert r.rate(500) == 10.0 && r.ticks.len() == 24 && r.ticks[23] == 0.0 && r.ticks.len() < 30
@@ -104,6 +104,17 @@ test "recent queries: rates leave out what is not in the log yet" {
     r.held = .Some(shape.clone())
     r.take([], [])
     assert r.gone && r.details(shape, o, 100)[1].contains("any more")
+    // What an agent runs is a row of its own, and the one that is open stays that one.
+    let theirs = shape.clone()
+    theirs.id = "1 u claude"
+    theirs.agent = "claude"
+    r.held = .Some(theirs.clone())
+    r.take([shape.clone(), theirs.clone()], [])
+    assert !r.gone && r.held is .Some(h) && h.agent == "claude"
+    let two: Vec<str> = []
+    r.table(o, Filter {}, 80, 5, mut two)
+    assert two.len() == 3 && two[0].contains("AGENT") && !two[1].contains("claude") && two[2].contains("claude") && two[2].contains("SELECT ?")
+    r.take([], [])
     let none: Vec<str> = []
     r.table(o, Filter {}, 80, 5, mut none)
     assert none.len() == 2 && std.text.str_width(none[1]) <= 80
@@ -123,4 +134,54 @@ test "filters" {
     assert next.text == "a errors" && next.next().text == "a >1s" && next.next().next().text == "a"
     let running = f.sql(true, mut params)
     assert running.contains("q.elapsed * 1000 >= 1500") && running.contains("AND 0") && !running.contains("query_duration_ms")
+}
+
+test "filters by agent" {
+    let f = Filter.of("Agents agent:Clau agent: x")
+    assert f.agents == ["", "Clau", ""] && !f.people && f.words == ["x"]
+    let none = Filter.of("-agent agent_id gent")
+    assert none.people && none.agents.len() == 0 && none.without.len() == 0 && none.words == ["agent_id", "gent"]
+    let params: Vec<slaughter.Pair> = []
+    let sql = Filter.of("agent:o'x").sql(false, mut params)
+    assert params.len() == 1 && params[0].value == "o'x" && !sql.contains("o'x") && sql.contains("client_name") && sql.contains("http_user_agent") && sql.contains("!= ''")
+    assert Filter.of("-agents").sql(true, mut params).ends_with(" = ''")
+    // f changes only errors and slow ones.
+    let but = Filter.of("-agent:claude -user:me -agent: -x")
+    assert but.not_agents == ["claude"] && but.not_users == ["me"] && but.without == ["x"] && !but.people
+    let next = Filter.of("agent:claude -agent").next()
+    assert next.text == "agent:claude -agent errors" && next.next().text == "agent:claude -agent >1s" && next.next().next().text == "agent:claude -agent"
+}
+
+test "agents have a column once there is one" {
+    let t = Top { title: "db", options: TopOptions { every_ns: 1, values: false, text: true, once: false, look: Look { tty: true, color: false, width: 0 } } }
+    t.take([process("a", 5.0, 1)])
+    let before = t.lines(80, 24)
+    assert !before.any({ l => l.contains("AGENT") })
+    let p = process("b", 3.0, 1)
+    p.agent = "claude"
+    t.take([process("a", 5.0, 1), p.clone()])
+    assert t.lines(80, 24).any({ l => l.contains("AGENT") }) && t.lines(80, 24).any({ l => l.contains("claude") && l.contains("SELECT 1") })
+    // Any client can send any name.
+    p.agent = "\x1b[31m日本${"x".repeat(100)}\n"
+    t.take([process("a", 5.0, 1), p.clone()])
+    for text in [true, false] {
+        t.options.text = text
+        for w in [10u64, 40, 80, 99, 100, 130, 200] {
+            for l in t.lines(w, 24) { assert std.text.str_width(l) <= w && !l.contains("\x1b") && !l.contains("\n") }
+            // Without text, how far it is comes last and is not to be cut off.
+            if w >= 80 { assert t.lines(w, 24).any({ l => l.contains("\\x1b") && l.contains("50%") }) }
+        }
+    }
+    t.options.text = true
+    t.chosen = "b"
+    t.open = true
+    assert t.lines(80, 24).any({ l => l.contains("Agent    \\x1b[31m") })
+    t.chosen = "a"
+    assert !t.lines(80, 24).any({ l => l.contains("Agent") })
+    // It stays when the agent is done, as the table would jump, but not when only people are asked for.
+    t.open = false
+    t.take([process("a", 9.0, 1)])
+    assert t.lines(80, 24).any({ l => l.contains("AGENT") })
+    t.filter = Filter.of("-agent")
+    assert t.lines(80, 24)[5] == before[5]
 }

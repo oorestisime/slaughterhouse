@@ -1,0 +1,215 @@
+/// `-f compact`, for AI agents: a result that fits in what they can read. A line with names and types,
+/// a line per row as in TSV, and a last line, which begins with `# `, that says what is missing.
+namespace terminal_client
+
+pub const SHORT_ROWS: u64 = 100
+/// Bytes of a whole result, and of its first line.
+pub const SHORT_SIZE: u64 = 30_000
+priv const SHORT_HEAD: u64 = 10_000
+/// Characters of a value.
+priv const SHORT_VALUE: u64 = 200
+/// A result of up to `FEW_ROWS` has room for much longer ones, while its rows stay under `FEW_SIZE` bytes.
+/// The longest `SHOW CREATE TABLE` among the system tables, that of query_log, fits.
+priv const FEW_ROWS: u64 = 5
+pub const LONG_VALUE: u64 = 12_000
+priv const FEW_SIZE: u64 = 15_000
+/// What is missing has to be longer than the mark that says so.
+priv const SHORT_SPARE: u64 = 20
+
+/// How much of a result has been shown.
+pub struct Short {
+    max: u64 = SHORT_ROWS,
+    /// Characters of a value once there are more than a few rows.
+    value: u64 = SHORT_VALUE,
+    /// Columns that fit in the first line. The rows have the same ones.
+    cols: u64 = 0,
+    used: u64 = 0,
+    /// Whether there are more rows, and whether that is because they are long.
+    more: bool = false,
+    heavy: bool = false,
+    /// Until it is clear whether there are only a few rows, nothing is printed, and they are here twice:
+    /// cut as for many rows, and with more of each value.
+    held: bool = true,
+    head: std.bytes.Bytes = std.bytes.Bytes.new(),
+    tight: std.bytes.Bytes = std.bytes.Bytes.new(),
+    loose: std.bytes.Bytes = std.bytes.Bytes.new(),
+    loose_cut: bool = false,
+    /// The first value of a single column, without escapes.
+    plain: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+/// Where the first `limit` characters of `s` end, and how many come after. Bytes that are not UTF-8
+/// count too, or a value of only those would never end.
+pub fn short_end(s: [u8], limit: u64) -> (u64, u64) {
+    if s.len() <= limit + SHORT_SPARE { return (s.len(), 0) }
+    let end: u64 = 0
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if n == limit { end = i }
+        let next = i + 1
+        if s[i] >= 0xc0 { while next < s.len() && next < i + 4 && s[next] >= 0x80 && s[next] < 0xc0 { next += 1 } }
+        i = next
+        n += 1
+    }
+    if n <= limit + SHORT_SPARE { (s.len(), 0) } else { (end, n - limit) }
+}
+
+priv fn put_missing(n: u64, mut out: std.bytes.Bytes) { if n > 0 { out.push_str("…(+${n} chars)") } }
+
+/// Row `i` as one cell of at most about `limit` characters. True if there was more. `plain` leaves text as it is.
+pub fn put_short(p: Plan, c: slaughter.Column, i: u64, limit: u64, plain: bool, mut out: std.bytes.Bytes) -> bool {
+    if row_is_null(p, c, i) { out.push_str("\\N"); return false }
+    let cell = std.bytes.Bytes.new()
+    match p.leaf {
+        .Nullable => put_short(p.kids[0], c.child(0), i, limit, plain, mut out),
+        .Dict => put_short(p.kids[0], c.child(0), c.key_at(i), limit, plain, mut out),
+        .Bytes | .Json | .Enum => {
+            // Cut first, as these can be huge.
+            let s = text_of(p, c, i)
+            let (end, missing) = short_end(s, limit)
+            if plain { out.push_bytes(s[0..end]) } else {
+                put_escaped(s[0..end], mut cell)
+                out.push_str(visible(cell.view_of(), false))
+            }
+            put_missing(missing, mut out)
+            missing > 0
+        }
+        _ => {
+            put_cell(p, c, i, .Tsv, mut cell)
+            let (end, missing) = short_end(cell.view_of(), limit)
+            if missing > 0 {
+                // Not between a backslash and what it escapes.
+                let from = end
+                while from > 0 && cell.byte(from - 1) == '\\' { from -= 1 }
+                if (end - from) % 2 == 1 { end -= 1; missing += 1 }
+            }
+            out.push_str(visible(cell.view_of()[0..end], false))
+            put_missing(missing, mut out)
+            missing > 0
+        }
+    }
+}
+
+/// Only the last line begins with `# `. Data that does gets its `#` written as `\x23`, which TSV reads back.
+priv fn put_short_line(line: [u8], mut out: std.bytes.Bytes) {
+    if line.len() > 1 && line[0] == '#' && line[1] == ' ' {
+        out.push_str("\\x23")
+        out.push_bytes(line[1..line.len()])
+    } else { out.push_bytes(line) }
+}
+
+/// `id UInt64<tab>city String`, with as many columns as fit.
+priv fn put_short_head(mut p: Printer) {
+    let line = std.bytes.Bytes.new()
+    for i in 0..p.names.len() {
+        let one = std.bytes.Bytes.new()
+        let raw = std.bytes.Bytes.new()
+        raw.push_str(p.names[i])
+        let (end, missing) = short_end(raw.view_of(), SHORT_VALUE)
+        let name = std.bytes.Bytes.new()
+        put_escaped(raw.view_of()[0..end], mut name)
+        one.push_str(visible(name.view_of(), false))
+        put_missing(missing, mut one)
+        one.push_byte(' ')
+        raw.clear()
+        raw.push_str(p.types[i])
+        let (stop, left) = short_end(raw.view_of(), SHORT_VALUE)
+        one.push_str(visible(raw.view_of()[0..stop], false))
+        put_missing(left, mut one)
+        if i > 0 && line.len() + one.len() > SHORT_HEAD { break }
+        if i > 0 { line.push_byte('\t') }
+        line.push_bytes(one.view_of())
+        p.short.cols += 1
+    }
+    put_short_line(line.view_of(), mut p.short.head)
+    p.short.used = p.short.head.len()
+}
+
+/// Row `r` in less than `room` bytes, and whether that took cutting. Values get `most` characters, or half
+/// of that and so on, but no less than `least`; if that is still too long, nothing.
+priv fn short_row(p: Printer, b: slaughter.Block, r: u64, most: u64, least: u64, room: u64) -> Option<(std.bytes.Bytes, bool)> {
+    let limit = most
+    while limit >= least {
+        let line = std.bytes.Bytes.new()
+        let cut = false
+        for i in 0..p.short.cols {
+            if i > 0 { line.push_byte('\t') }
+            if put_short(p.plans[i], b.columns[i], r, limit, false, mut line) { cut = true }
+        }
+        // There is always one row, however little of it.
+        if line.len() < room || limit <= 3 { return .Some((move line, cut)) }
+        limit = limit / 2
+    }
+    .None
+}
+
+/// False if the result ends before this row.
+priv fn put_short_row(mut p: Printer, b: slaughter.Block, r: u64, mut out: std.bytes.Bytes) -> bool {
+    if p.rows >= p.short.max { p.short.more = true; return false }
+    let first = p.rows == 0
+    let room: u64 = if p.short.used < SHORT_SIZE { SHORT_SIZE - p.short.used } else { 0 }
+    let .Some((line, cut)) = short_row(p, b, r, p.short.value, if first { 3 } else { p.short.value }, room) else {
+        p.short.more = true
+        p.short.heavy = true
+        return false
+    }
+    if p.short.held {
+        let left: u64 = if p.rows < FEW_ROWS && p.short.loose.len() < FEW_SIZE { FEW_SIZE - p.short.loose.len() } else { 0 }
+        let long: Option<(std.bytes.Bytes, bool)> = if left == 0 { .None } else { short_row(p, b, r, LONG_VALUE, if first { SHORT_VALUE } else { LONG_VALUE }, left) }
+        if move long is .Some((more, some)) {
+            put_short_line(more.view_of(), mut p.short.loose)
+            p.short.loose.push_byte('\n')
+            if some { p.short.loose_cut = true }
+            if first && p.names.len() == 1 { let _ = put_short(p.plans[0], b.columns[0], r, LONG_VALUE, true, mut p.short.plain) }
+        } else {
+            // Too many or too long after all.
+            p.short.held = false
+            out.push_bytes(p.short.head.view_of())
+            out.push_byte('\n')
+            out.push_bytes(p.short.tight.view_of())
+        }
+    }
+    let ready = std.bytes.Bytes.new()
+    put_short_line(line.view_of(), mut ready)
+    ready.push_byte('\n')
+    p.short.used += ready.len()
+    if cut { p.cut = true }
+    if p.short.held { p.short.tight.push_bytes(ready.view_of()) } else { out.push_bytes(ready.view_of()) }
+    true
+}
+
+/// Prints what is still held: a few rows. A single value of several lines comes as it is, and the first
+/// line says how many there are, so nothing in it can pass for the end. What a terminal would obey stays escaped.
+priv fn put_short_rest(mut p: Printer, mut out: std.bytes.Bytes) {
+    if !p.short.held || p.names.len() == 0 { return }
+    p.short.held = false
+    p.cut = p.short.loose_cut
+    let text = p.short.plain.view_of()
+    let lines: u64 = 1
+    for x in text { if x == '\n' { lines += 1 } }
+    let plain = p.rows == 1 && lines > 1 && same_bytes(visible(text, true), text)
+    out.push_bytes(p.short.head.view_of())
+    if plain { out.push_str(", as ${lines} lines of plain text:") }
+    out.push_byte('\n')
+    out.push_bytes(if plain { text } else { p.short.loose.view_of() })
+    if plain { out.push_byte('\n') }
+}
+
+priv fn rows_text(n: u64) -> str { "${n} ${if n == 1 { "row" } else { "rows" }}" }
+
+/// The last line. `insert` is for a statement that wrote rows and gives none.
+pub fn Printer.foot(p: Printer, ms: u64, stopped: bool, insert: bool, g: slaughter.Progress) -> str {
+    let read: str = if g.rows == 0 { "" } else { ", read ${if g.rows == 1 { "1 row" } else { "${count_text(g.rows.to_f64())} rows" }} (${size_text(g.bytes.to_f64())})" }
+    if stopped { return "# Stopped after ${took(ms)}, with ${rows_text(p.rows)}; the result is not complete.\n" }
+    if p.names.len() == 0 { return "# ${if insert { "${rows_text(g.written_rows)} inserted" } else { "Done" }} in ${took(ms)}${read}\n" }
+    let notes = ""
+    if p.short.more {
+        notes = if p.short.heavy { "; there are more, too long to show. ${if p.names.len() == 1 { "Use" } else { "Select fewer columns, or" }}" } else { "; there are more. Use LIMIT, group the rows, or" }
+        notes = "${notes} -f csvwithnames > file for all of them."
+    }
+    if p.cut { notes = "${notes}${if notes == "" { "." } else { "" }} Long values are cut; FORMAT Vertical shows them whole." }
+    if p.short.cols < p.names.len() { notes = "${notes}${if notes == "" { "." } else { "" }} Only the first ${p.short.cols} of ${p.names.len()} columns fit; name the ones you need." }
+    if p.short.more { return "# The first ${if p.rows == 1 { "row" } else { "${p.rows} rows" }}${notes}\n" }
+    "# ${rows_text(p.rows)} in ${took(ms)}${read}${notes}\n"
+}

@@ -2,9 +2,9 @@
 namespace terminal_client
 
 @derive(Copy, Eq, Show)
-pub enum Format { Table, Vertical, Csv, CsvNames, Tsv, TsvNames, Json, JsonLines, Markdown, Null }
+pub enum Format { Table, Vertical, Csv, CsvNames, Tsv, TsvNames, Json, JsonLines, Markdown, Null, Compact }
 
-pub const FORMATS: str = "table, vertical, csv, csvwithnames, tsv, tsvwithnames, json, jsonl, markdown, null, and in files parquet, arrow, orc, avro"
+pub const FORMATS: str = "table, vertical, csv, csvwithnames, tsv, tsvwithnames, json, jsonl, markdown, compact, null, and in files parquet, arrow, orc, avro"
 
 /// Ours and ClickHouse's names.
 pub fn Format.named(name: str) -> Option<Format> {
@@ -21,6 +21,7 @@ pub fn Format.named(name: str) -> Option<Format> {
         "jsonl" | "jsonlines" | "jsoneachrow" | "ndjson" => .Some(.JsonLines),
         "markdown" => .Some(.Markdown),
         "null" => .Some(.Null),
+        "compact" => .Some(.Compact),
         _ => .None,
     }
 }
@@ -48,9 +49,10 @@ pub struct Printer {
     shown: u64 = 0,
     /// Whether some values were too wide to show whole.
     cut: bool = false,
+    short: Short = Short {},
 }
 
-pub fn Printer.full(p: Printer) -> bool { p.tty && p.format is .Table && p.rows >= TABLE_ROWS }
+pub fn Printer.full(p: Printer) -> bool { p.short.more || p.tty && p.format is .Table && p.rows >= TABLE_ROWS }
 
 /// Adds a block of rows. What is ready to print goes to `out`.
 pub fn Printer.block(mut p: Printer, b: slaughter.Block, zone: str, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { slaughter.Error } {
@@ -68,6 +70,7 @@ pub fn Printer.block(mut p: Printer, b: slaughter.Block, zone: str, mut out: std
         if p.full() { break }
         match p.format {
             .Null => {}
+            .Compact => if !put_short_row(mut p, b, r, mut out) { break },
             .Table => {
                 for i in 0..cols { p.held.push(show_cell(p, b, i, r)) }
                 if p.held.len() >= TABLE_ROWS * cols { put_table(mut p, mut out) }
@@ -125,6 +128,7 @@ pub fn Printer.block(mut p: Printer, b: slaughter.Block, zone: str, mut out: std
 pub fn Printer.end(mut p: Printer, mut out: std.bytes.Bytes) {
     match p.format {
         .Table => put_table(mut p, mut out),
+        .Compact => put_short_rest(mut p, mut out),
         .Json => if p.plans.len() > 0 {
             if p.rows > 0 { out.push_byte('\n') }
             out.push_str("\t],\n\n\t\"rows\": ")
@@ -171,6 +175,7 @@ priv fn put_head(mut p: Printer, mut out: std.bytes.Bytes) {
             for x in p.plans { out.push_str(if x.is_number() { "-:|" } else { ":-|" }) }
             out.push_byte('\n')
         }
+        .Compact => put_short_head(mut p),
         _ => {}
     }
 }

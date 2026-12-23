@@ -7,6 +7,10 @@
   <max_server_memory_usage>6000000000</max_server_memory_usage>
   <!-- Count only the server, not everything else in the desktop session. -->
   <memory_worker_use_cgroup>0</memory_worker_use_cgroup>
-  <users><default><password></password><networks><ip>127.0.0.1</ip><ip>::1</ip></networks><profile>default</profile><quota>default</quota></default><live_u><password_sha256_hex>e5a47171141c1f30759959a0830ef9745c5b348e80e28cc110d515ab18c7a8f4</password_sha256_hex><networks><ip>127.0.0.1</ip><ip>::1</ip></networks><profile>default</profile><quota>default</quota></live_u><live_idle><password></password><networks><ip>127.0.0.1</ip><ip>::1</ip></networks><profile>idle</profile><quota>default</quota></live_idle><live_ro><password></password><networks><ip>127.0.0.1</ip><ip>::1</ip></networks><profile>ro</profile><quota>default</quota></live_ro></users>
-  <profiles><default/><idle><idle_connection_timeout>1</idle_connection_timeout></idle><ro><readonly>1</readonly></ro></profiles><quotas><default/></quotas>
+  <!-- The users below, and those that a test creates. -->
+  <user_directories><users_xml><path>@DIR@/config.xml</path></users_xml><local_directory><path>@DIR@/access/</path></local_directory></user_directories>
+  <!-- Off below, so that it does not slow the benchmarks. CI turns it on. -->
+  <query_log><database>system</database><table>query_log</table><flush_interval_milliseconds>1000</flush_interval_milliseconds></query_log>
+  <users><default><access_management>1</access_management><password></password><networks><ip>127.0.0.1</ip><ip>::1</ip></networks><profile>default</profile><quota>default</quota></default><live_u><password_sha256_hex>e5a47171141c1f30759959a0830ef9745c5b348e80e28cc110d515ab18c7a8f4</password_sha256_hex><networks><ip>127.0.0.1</ip><ip>::1</ip></networks><profile>default</profile><quota>default</quota></live_u><live_idle><password></password><networks><ip>127.0.0.1</ip><ip>::1</ip></networks><profile>idle</profile><quota>default</quota></live_idle><live_ro><password></password><networks><ip>127.0.0.1</ip><ip>::1</ip></networks><profile>ro</profile><quota>default</quota></live_ro></users>
+  <profiles><default><log_queries>0</log_queries></default><idle><idle_connection_timeout>1</idle_connection_timeout></idle><ro><readonly>1</readonly></ro></profiles><quotas><default/></quotas>
 </clickhouse>

@@ -1,6 +1,6 @@
 # slaughter
 
-A small ClickHouse client for the terminal: queries, inserts from files and pipes, a prompt with completion, and a live view of what the server is doing. One file of 3 MB, ready in a millisecond.
+A small ClickHouse client for the terminal: queries, inserts from files and pipes, a prompt with completion, tables and columns at a glance, and a live view of what the server is doing. One file of a little over 3 MB, ready in a millisecond. [AI agents](#ai-agents) can use it safely too.
 
 <div align="center"><img src="../docs/prompt.png" alt="The slaughter prompt: a dripping red logo, a coloured query with its result, an error that names the right column, and a list of columns to complete." width="820"></div>
 
@@ -33,6 +33,75 @@ slaughter --host db.local:9000 -u me -d shop
 
 The environment works too: `CLICKHOUSE_URL`, or `CLICKHOUSE_HOST`, `CLICKHOUSE_PORT`, `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD` and `CLICKHOUSE_DATABASE`. Keep the password there, as other users of the computer can read command lines. TLS is on for port 9440 and ClickHouse Cloud, or with `--tls`.
 
+### Saved connections
+
+Give a server a name in `~/.config/slaughter/connections.toml`, and what queries on it may do:
+
+```toml
+[prod]
+url = "clickhouse://watcher@abc.eu-west-1.aws.clickhouse.cloud:9440/shop"
+password_command = "op read op://ops/clickhouse/password"
+read_only = true
+max_memory = "2GB"
+max_time = "30s"
+max_rows_read = 1_000_000_000
+```
+
+```sh
+slaughter prod                      # the prompt, which says prod (read-only)
+slaughter prod "SELECT 1"
+slaughter prod top
+slaughter connections               # what there is
+```
+
+| Key | |
+| --- | --- |
+| `url`, or `host`, `port`, `user`, `database`, `tls` | where to connect and as whom |
+| `http_port`, `ca` | as `--http-port` and `--ca` |
+| `password_command` | a shell command that prints the password |
+| `password` | the password itself; then the file has to be yours alone, with `chmod 600` |
+| `read_only` | nothing that writes, no change of settings in SQL, no `KILL` or `BACKUP` |
+| `max_memory` | `"500MB"`, `"2GB"` |
+| `max_time` | `"30s"`, `"5m"`, `"1h"` |
+| `max_rows_read` | how many rows a query may read |
+
+ClickHouse enforces the limits, for every query. With `read_only`, nothing in the SQL or `--set` can change them, and `SET` takes only a `ROLE` or `param_` values. **Without `read_only`, a query can raise them**, with `SET` or `SETTINGS`. A misspelt key or a value that makes no sense is an error, and so is a file that others can change, so a limit is never off by accident.
+
+A saved connection takes nothing from the `CLICKHOUSE_*` variables. `-d` and the like still work; `--host`, `--port`, `--user` and `--url` do not go with it.
+
+This guards against mistakes. Someone who can read the file or run the command can also connect without it, so for people and agents you do not trust, set the same limits on the user in ClickHouse.
+
+## Tables and columns
+
+`slaughter schema` shows what it takes to write a good query, in one go. The sort key comes first, as filters on it are what makes a query fast.
+
+```console
+$ slaughter schema shop.visits
+shop.visits  MergeTree  1.2B rows, 48.0 GiB  -- one row per page view
+  sorted by (user_id, time); one partition per toYYYYMM(time)
+  user_id UInt64  5.1 GiB
+  time DateTime('UTC')  4.4 GiB
+  city LowCardinality(String)  310 MiB  -- where the visit came from
+  day Date MATERIALIZED toDate(time)  12.0 MiB
+  INDEX url_words url TYPE tokenbf_v1(8192, 3, 0) GRANULARITY 4
+  inserts also go to shop.daily_mv
+
+Times are in UTC unless the type names a zone.
+```
+
+```sh
+slaughter schema                   # the current database
+slaughter schema shop              # another one
+slaughter schema 'shop.vis*'       # tables that match
+slaughter schema --examples shop.visits
+```
+
+The biggest tables come first. Above 30 tables, each gets one line without its columns. A name that is both a table in the current database and a database is taken as the table, and the last line says so.
+
+`--examples` adds up to three values to each column of one table. They are real values, maybe of real people, so it is off unless you ask. They come from the first 100 rows the server finds, and it gives up early where a row policy hides nearly everything, so this is cheap on a table of any size.
+
+A user sees the tables and columns they may read, and needs no other rights; `readonly = 1` is fine. The definition of a view is shown as it is, so a password that someone wrote into one is too.
+
 ## Query
 
 ```sh
@@ -43,7 +112,22 @@ slaughter --param city=Athens "SELECT count() FROM visits WHERE city = {city:Str
 slaughter < schema.sql                               # several statements
 ```
 
-Formats: `table`, `vertical`, `csv`, `csvwithnames`, `tsv`, `tsvwithnames`, `json`, `jsonl`, `markdown`, `null`. `FORMAT CSV` in the query works as well.
+Formats: `table`, `vertical`, `csv`, `csvwithnames`, `tsv`, `tsvwithnames`, `json`, `jsonl`, `markdown`, `compact`, `null`. `FORMAT CSV` in the query works as well.
+
+### Short results
+
+```console
+$ slaughter --agent claude "SELECT id, city, note FROM visits"
+id UInt64	city LowCardinality(String)	note Nullable(String)
+1	Athens	\N
+...
+9	Berlin	Asked for a table by the window, then for…(+1234 chars)
+# 9 rows in 3 ms, read 9 rows (1.7 KiB). Long values are cut; FORMAT Vertical shows them whole.
+```
+
+With `--agent NAME` or `SLAUGHTER_AGENT`, results are `compact` unless you name another format; `-f compact` gives the same to anyone. No result is much over 30 KB, whatever the query: it stops after 100 rows, or `--rows N` with 0 for no limit, cuts values at about 200 characters, and leaves out columns when there are hundreds. Up to 5 rows are left whole as long as they take less than 15 KB, so `SHOW CREATE TABLE` and a JSON document are not cut, and `EXPLAIN` stops only at 30 KB. The last line begins with `# ` and says what is missing. If it is not there, the result is not complete.
+
+Values are escaped as in TSV. Control characters are written like `\x1b`, bytes that are not UTF-8 become `�`, and a row that begins with `# ` starts with `\x23` instead, so only the last line looks like the last line. A single value of several lines is printed as it is, and the first line says how many there are: `statement String, as 14 lines of plain text:`.
 
 ### Parquet, Arrow, ORC and Avro
 
@@ -68,7 +152,24 @@ It tells CSV, TSV and JSON apart by itself, and notices a first line with column
 
 ## Prompt
 
-`slaughter` without SQL opens a prompt. Tab completes tables, columns, functions and keywords, Ctrl-R searches history, brackets and quotes left open start a new line, and Ctrl-C stops the running query. History is in `~/.local/state/slaughter/history`; a line that starts with a space, or looks like it has a password or key in it, is not kept.
+`slaughter` without SQL opens a prompt. Tab completes tables, columns, functions and keywords, `\d` and `\d visits` show [tables and columns](#tables-and-columns), Ctrl-R searches history, brackets and quotes left open start a new line, and Ctrl-C stops the running query. History is in `~/.local/state/slaughter/history`; a line that starts with a space, or looks like it has a password or key in it, is not kept.
+
+## AI agents
+
+An agent that can run commands can use `slaughter` as it is. Four things make that safe and cheap:
+
+- **A saved connection** with `read_only` and limits decides [what it may do](#saved-connections), and keeps the password out of its sight.
+- **`--agent claude`**, or `SLAUGHTER_AGENT=claude`, keeps [results short](#short-results), so that they fit in its context.
+- **`slaughter schema`** tells it [all about the tables](#tables-and-columns) in one go.
+- **`slaughter top --filter agents`** shows you [what agents are running](#watch-the-server).
+
+Limits come with the name of the connection. An agent that leaves out `prod` gets whatever the `CLICKHOUSE_*` variables point at, without any, so do not have those point at production.
+
+A [skill](skill/slaughter/SKILL.md) teaches it the rest. For Claude Code:
+
+```sh
+mkdir -p ~/.claude/skills && cp -r cli/skill/slaughter ~/.claude/skills/
+```
 
 ## Watch the server
 
@@ -85,13 +186,21 @@ It tells CSV, TSV and JSON apart by itself, and notices a first line with column
 
 | Filter | Shows |
 | --- | --- |
-| `events` | queries with that word, also in a hidden value, or from a user with it in the name |
+| `events` | queries with that word, also in a hidden value, or from a user or agent with it in the name |
 | `-insert` | queries without it |
 | `user:grafana` | one user's queries |
 | `>500ms`, `>2s`, `>1m` | runs that took at least that long |
 | `errors` | recent runs that failed, with the name of the last error |
+| `agents` or `agent` | what AI agents run |
+| `agent:claude` | one agent, by a part of its name |
+| `-agent` | everything that is not from an agent |
+| `-agent:claude`, `-user:grafana` | everything but that one's |
 
 They combine: `user:grafana -now64 >1s`. All numbers then count only the runs that fit. Among recent queries, `f` goes from everything to errors to slow ones and back.
+
+Queries from AI agents carry the agent's name, as they run `slaughter --agent claude` or set `SLAUGHTER_AGENT`. Once there is one, both views have a column for it, and a query that an agent and a person both run is two rows among the recent ones. `slaughter top --filter agents` shows what agents are doing to your server. The name is what the client says it is, so it is a label, not proof.
+
+`agent`, `agents`, `error` and `errors` are filters, not words to look for. To find them in a query, leave out the first letter: `gent`, `rror`.
 
 Enter shows a query in full and `s` changes the order. Values in queries are replaced by `?` on the server, so nobody's email ends up on your screen; `v` or `--values` shows them. Where a query has a syntax error, its whole text is held back, as nobody can tell which part is a value. `--no-text` leaves out queries altogether, along with the key that stops them. `--once` prints one look and ends.
 
@@ -114,12 +223,19 @@ GRANT SELECT ON system.events TO watcher;      -- queries a second
 - `WITH TOTALS` and `extremes` give the rows without the totals or extremes; `WITH ROLLUP` has them as rows.
 - `INTO OUTFILE` and `FROM INFILE` are `> file` and `< file` here.
 - Parquet, Arrow, ORC and Avro use a connection of their own, so they do not see temporary tables. If an export fails halfway, `slaughter` says so and ends with an error, and the file is not complete. If the pipe pauses for 30 seconds, the server gives up, and the export or insert fails. A query stopped with Ctrl-C before its first rows may go on for a while on the server. The count after an insert includes rows that materialized views wrote.
+- In `compact`, the count after `INSERT ... SELECT` includes rows that materialized views wrote.
 - When you stop a query, ClickHouse sends its full text back. `top` drops it.
 - ClickHouse's own `input_format_csv_detect_header=0` and `input_format_tsv_detect_header=0`, with `--set`, keep a first line that looks like column names. A second line that looks like their types has to match the table; if it is a row, name the format, as in `FORMAT CSVWithNames`.
 - Rows are read on this side, so ClickHouse's `input_format_*` settings do not apply, except to Parquet and the like. The few that do are the header ones above, `format_csv_delimiter` and `input_format_null_as_default`; the rest are refused.
 - A large insert is not all or nothing: if a value is refused far into a file, rows before it may be in the table.
 - ClickHouse reads floats inside arrays and maps quickly rather than exactly, so their last digit can change.
+- A user with `readonly = 1` in ClickHouse cannot be sent limits, and one with `readonly = 2` can change them in SQL also on a `read_only` connection. `slaughter` then stops and says so: set the limits on the user instead. `read_only` alone works with both.
+- The recent queries in `top` come from a table that can be large, so a tight `max_rows_read` or `max_time` can stop that view, and it says so. What is running always shows.
+- Rows that you insert from a file or pipe do not count for `max_time` and `max_rows_read`.
+- On a `read_only` connection, SQL with `= DEFAULT` for a setting is refused, as ClickHouse would let it turn `readonly` off. If your query looks for such a text, pass that with `--param`.
+- `SLAUGHTER_CONNECTIONS` names another file for saved connections.
+- `password_command` can ask you for something in the terminal. It does not get what you pipe into `slaughter`.
 - `NO_COLOR=1` turns the colours off.
-- Tables on a terminal stop after 10,000 rows. Everything else prints all of them.
+- Tables on a terminal stop after 10,000 rows, and `compact` after 100, except for `EXPLAIN`. Everything else prints all of them.
 
 </details>

@@ -1,0 +1,21 @@
+/// Which queries come from AI agents, for `slaughter top`.
+namespace terminal_client
+
+/// The agent's name in a row of `system.processes AS q` or `system.query_log AS q`, or nothing for a
+/// person. Over HTTP it is in the user agent, also on the servers that run a part of the query, where
+/// the client is another server. Anybody can send any name, so it is cut, and shown with `visible`.
+pub fn agent_sql() -> str {
+    "substringUTF8(toValidUTF8(multiIf(startsWith(q.client_name, '${AGENT}'), q.client_name, startsWith(q.http_user_agent, '${AGENT}'), q.http_user_agent, '')), ${AGENT.len() + 1}, 100)"
+}
+
+/// The widest of `seen` and this name.
+pub fn wider(seen: u64, agent: str) -> u64 { std.num.max<u64>(seen, std.text.str_width(visible(agent, false))) }
+
+/// Columns for the names, of which the widest has `seen`. None until there is an agent, as most people
+/// have none. Once there was one they stay, or the table would jump with every short query.
+pub fn agent_room(seen: u64, width: u64) -> u64 {
+    if seen == 0 { 0 } else { std.num.min<u64>(std.num.max<u64>(seen, 5), std.num.min<u64>(16, width / 10)) }
+}
+
+/// `s` in that room with the gap after it, or nothing.
+pub fn agent_cell(s: str, room: u64) -> str { if room == 0 { "" } else { "${fit(visible(s, false), room, false)}  " } }

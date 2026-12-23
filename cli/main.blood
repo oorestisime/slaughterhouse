@@ -1,9 +1,9 @@
 /// `slaughter`: queries, inserts and a live view of a ClickHouse server, from the terminal.
 namespace terminal_client
 
-pub const VERSION: str = "slaughter 0.3.0"
+pub const VERSION: str = "slaughter 0.4.0"
 
-/// A small ClickHouse client: runs SQL, opens a prompt without any, and `slaughter top` watches the server.
+/// A small ClickHouse client: runs SQL, opens a prompt without any, `slaughter schema` shows tables and columns, and `slaughter top` watches the server.
 @derive(cli.Command)
 pub struct Cli {
     @cli.Command(last_wins: true, value_name: "URL", help: "all of it at once: clickhouse://user:password@host:9440/database?tls=1") url: Option<str>,
@@ -15,17 +15,20 @@ pub struct Cli {
     @cli.Command(short: "d", last_wins: true, value_name: "NAME", help: "database [default]") database: Option<str>,
     @cli.Command(help: "encrypt; on by itself for port 9440 and ClickHouse Cloud") tls: bool,
     @cli.Command(last_wins: true, value_name: "FILE", help: "trust the certificates in this PEM file") ca: Option<str>,
-    @cli.Command(short: "f", last_wins: true, value_name: "FORMAT", help: "table, vertical, csv, csvwithnames, tsv, tsvwithnames, json, jsonl, markdown or null; in files also parquet, arrow, orc or avro") format: Option<str>,
+    @cli.Command(short: "f", last_wins: true, value_name: "FORMAT", help: "table, vertical, csv, csvwithnames, tsv, tsvwithnames, json, jsonl, markdown, compact or null; in files also parquet, arrow, orc or avro") format: Option<str>,
+    @cli.Command(last_wins: true, value_name: "N", help: "with compact: at most this many rows, 0 for no limit [100]") rows: Option<u64>,
     @cli.Command(value_name: "NAME=VALUE", help: "a setting for every query") set: Vec<str>,
     @cli.Command(value_name: "NAME=VALUE", help: "fills {name:Type} in the SQL") param: Vec<str>,
     @cli.Command(help: "compress what goes over the network") compress: bool,
+    @cli.Command(last_wins: true, value_name: "NAME", help: "for AI agents: short output, and top shows whose queries these are; or SLAUGHTER_AGENT") agent: Option<str>,
     @cli.Command(help: "with top: show the values in queries, which are hidden") values: bool,
     @cli.Command(help: "with top: leave the text of queries on the server") no_text: bool,
     @cli.Command(last_wins: true, default: "2", value_name: "SECONDS", help: "with top: time between refreshes") every: u64,
     @cli.Command(help: "with top: print one snapshot and stop") once: bool,
     @cli.Command(help: "with top: begin with the queries that have finished, by shape") recent: bool,
-    @cli.Command(last_wins: true, default: "", value_name: "TEXT", help: "with top: only these, as in 'errors', '>500ms', 'user:me' or a word of the query") filter: str,
-    @cli.Command(positional: true, value_name: "SQL", help: "what to run, or top") sql: Vec<str>,
+    @cli.Command(last_wins: true, default: "", value_name: "TEXT", help: "with top: only these, as in 'errors', '>500ms', 'user:me', 'agents' or a word of the query") filter: str,
+    @cli.Command(help: "with schema NAME: up to 3 values of each column, off as they can be personal data") examples: bool,
+    @cli.Command(positional: true, value_name: "SQL", help: "what to run, or top, or schema [NAME] for tables and columns, or connections to list the saved ones. The name of a saved connection goes before any of these") sql: Vec<str>,
 }
 
 /// `a=b`, as in `--set max_threads=4`.
@@ -46,6 +49,8 @@ priv fn port_of(s: str) -> u16 fails { slaughter.Error } {
 
 /// Splits `host:port`, leaving a bare IPv6 address whole.
 priv fn set_host(mut cfg: slaughter.Config, s: str) fails { slaughter.Error } {
+    // It may be a URL with a mistake in it, password and all, so the error does not repeat it.
+    for i in 0..s.len() { match s.byte(i) { '#' | '@' | '/' | '?' | ' ' | '&' | '=' => fail .Usage("that is not a host, which looks like db.local, db.local:9000 or [::1]:9000"), _ => {} } }
     if s.starts_with("[") {
         let .Some(end) = find(s, "]", 0) else { fail .Usage("not a host: ${s}") }
         cfg.host = s[1..end].clone()
@@ -53,7 +58,12 @@ priv fn set_host(mut cfg: slaughter.Config, s: str) fails { slaughter.Error } {
         return
     }
     let .Some(at) = find(s, ":", 0) else { cfg.host = s.clone(); return }
-    if find(s, ":", at + 1) is .Some(_) { cfg.host = s.clone(); return }
+    if find(s, ":", at + 1) is .Some(_) {
+        let end = find(s, "%", 0) ?? s.len()
+        for i in 0..end { let b = s.byte(i); if !(is_digit(b) || b >= 'a' && b <= 'f' || b >= 'A' && b <= 'F' || b == ':' || b == '.') { fail .Usage("that is not a host, which looks like db.local, db.local:9000 or [::1]:9000") } }
+        cfg.host = s.clone()
+        return
+    }
     cfg.host = s[0..at].clone()
     cfg.port = port_of(s[at + 1..s.len()])?
 }
@@ -107,9 +117,36 @@ priv fn read_url(mut cfg: slaughter.Config, url: str) fails { slaughter.Error } 
     if rest != "" { try { set_host(mut cfg, rest)? } catch { _ => fail .Usage(odd) } }
 }
 
-/// Later wins: the environment, the URL, then the flags.
-priv fn config_of(c: Cli) -> slaughter.Config needs { std.sys.Env, std.sys.Fs } fails { slaughter.Error } {
-    let cfg = slaughter.Config { host: "localhost", port: 0, compress: c.compress, json: true }
+/// What the client's name begins with when an agent runs it. The rest is the agent's name.
+pub const AGENT: str = "slaughter/"
+
+/// The agent that runs this, or nothing.
+pub fn agent_of(c: Cli) -> str needs { std.sys.Env } fails { slaughter.Error } {
+    let name: str = match c.agent { .Some(v) => v.clone(), .None => std.sys.Env.var("SLAUGHTER_AGENT") ?? "" }
+    let plain = name.len() <= 40
+    for i in 0..name.len() { let b = name.byte(i); if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || is_digit(b) || b == '-' || b == '_' || b == '.') { plain = false } }
+    if !plain { fail .Usage("the name of an agent takes up to 40 letters, digits, - _ and .") }
+    name
+}
+
+/// Later wins: the environment, the URL, then the flags. A saved connection takes nothing from the environment.
+priv fn config_of(c: Cli, saved: Option<Saved>) -> slaughter.Config needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { slaughter.Error } {
+    let cfg = slaughter.Config { host: "localhost", port: 0, compress: c.compress, json: true, client_name: "slaughter" }
+    let agent = agent_of(c)?
+    if agent != "" { cfg.client_name = "${AGENT}${agent}" }
+    if saved is .Some(s) {
+        s.fill(mut cfg)?
+        let command = s.text("password_command")
+        if c.password is .Some(_) && (cfg.password != "" || command is .Some(_)) { fail .Usage("${s.name} has a password already, so leave out --password") }
+        if c.password is .Some(v) { cfg.password = v.clone() }
+        if c.database is .Some(v) { cfg.database = v.clone() }
+        settle(mut cfg, if c.tls { .Some(true) } else { s.flag("tls") })
+        let ca: Option<str> = match c.ca { .Some(v) => .Some(v.clone()), .None => s.text("ca") }
+        if ca is .Some(v) { cfg.ca_pem = std.sys.Fs.read_text(v) ?? fail .Usage("cannot read ${visible(v, false)}, the ca of ${s.name}") }
+        // Last, so that nobody is asked for a password in vain.
+        if command is .Some(v) { cfg.password = s.ask(v)? }
+        return cfg
+    }
     if std.sys.Env.var("CLICKHOUSE_HOST") is .Some(v) { set_host(mut cfg, v)? }
     if std.sys.Env.var("CLICKHOUSE_PORT") is .Some(v) { cfg.port = port_of(v)? }
     if std.sys.Env.var("CLICKHOUSE_USER") is .Some(v) { cfg.user = v }
@@ -122,8 +159,7 @@ priv fn config_of(c: Cli) -> slaughter.Config needs { std.sys.Env, std.sys.Fs } 
     if c.user is .Some(v) { cfg.user = v.clone() }
     if c.password is .Some(v) { cfg.password = v.clone() }
     if c.database is .Some(v) { cfg.database = v.clone() }
-    if c.tls || cfg.port == 9440 || cfg.host.ends_with(".clickhouse.cloud") { cfg.tls = true }
-    if cfg.port == 0 { cfg.port = if cfg.tls { 9440 } else { 9000 } }
+    settle(mut cfg, if c.tls { .Some(true) } else { .None })
     if c.ca is .Some(v) { cfg.ca_pem = std.sys.Fs.read_text(v) ?? fail .Usage("cannot read ${v}") }
     cfg
 }
@@ -135,20 +171,45 @@ priv fn read_all() -> std.bytes.Bytes needs { std.sys.Stdio } fails { slaughter.
     b
 }
 
-priv fn work(c: Cli, look: Look) -> u8 needs { Shell, Screen, std.sys.Signals } fails { slaughter.Error } {
+/// Connects, with what a saved connection asks for.
+priv fn start(c: Cli, saved: Option<Saved>, move params: Vec<(str, str)>, json: bool) -> Session needs { Shell, std.sys.Process } fails { slaughter.Error } {
+    let settings = pairs(c.set, "--set")?
+    let guard = Guard {}
+    if saved is .Some(v) { guard = v.guard()?; guard.file = visible(connections_path(), false) }
+    guard.check(settings)?
+    let cfg = config_of(c, saved)?
+    cfg.json = json
+    let s = Session.open(move cfg, move settings, move params, move guard)?
+    let far: Option<u64> = if saved is .Some(v) { v.number("http_port") } else { .None }
+    s.http_port = c.http_port ?? (far ?? 0).to_u16()
+    s
+}
+
+priv fn work(move c: Cli, look: Look) -> u8 needs { Shell, Screen, std.sys.Signals, std.sys.Process } fails { slaughter.Error } {
+    if c.sql.len() == 1 && c.sql[0] == "connections" { list_connections(look)?; return 0 }
+    let saved = take_saved(mut c)?
     let format: Option<Format> = match c.format { .Some(f) if far_format(f) is .Some(_) => .None, .Some(f) => .Some(Format.named(f) ?? fail .Usage("there is no format ${f}, only ${FORMATS}")), .None => .None }
     let given = std.text.join(c.sql, " ")
     if given == "top" {
         if c.every == 0 || c.every > 86_400 { fail .Usage("--every takes 1 second to a day") }
-        let s = Session.open(config_of(c)?, pairs(c.set, "--set")?, [])?
+        let s = start(c, saved, [], true)?
         defer s.close()
         run_top(mut s, TopOptions { every_ns: c.every * 1_000_000_000, values: c.values, text: !c.no_text, once: c.once || !look.tty, look, recent: c.recent, filter: c.filter.clone() })?
         return 0
     }
+    if given == "schema" || given.starts_with("schema ") {
+        // It reads no JSON, so it needs no setting that a `readonly` user may not change.
+        let s = start(c, saved, [], false)?
+        defer s.close()
+        try { run_schema(mut s, given[6..given.len()].trim(), c.examples, look, "slaughter schema")? } catch { e => { std.sys.Stdio.eprintln("slaughter: ${s.why(e, "")}"); return 1 } }
+        return 0
+    }
     if given == "" && std.sys.Stdio.is_tty(0) && look.tty {
         if c.format is .Some(f) { if far_format(f) is .Some(name) { fail .Usage("${name} is for files, as in: slaughter -f ${f} \"SELECT ...\" > file") } }
-        let s = Session.open(config_of(c)?, pairs(c.set, "--set")?, pairs(c.param, "--param")?)?
+        if c.rows is .Some(_) && !(format is .Some(.Compact)) { fail .Usage(ROWS_HELP) }
+        let s = start(c, saved, pairs(c.param, "--param")?, true)?
         defer s.close()
+        s.max_rows = max_rows(c)
         run_prompt(mut s, format, look)?
         return 0
     }
@@ -158,32 +219,51 @@ priv fn work(c: Cli, look: Look) -> u8 needs { Shell, Screen, std.sys.Signals } 
         sql = text_from(raw.view_of())
         if !same_bytes(sql, raw.view_of()) { fail .Usage("the SQL is not UTF-8") }
     }
-    let s = Session.open(config_of(c)?, pairs(c.set, "--set")?, pairs(c.param, "--param")?)?
+    if c.format is .None && agent_of(c)? != "" { format = .Some(.Compact) }
+    if c.rows is .Some(_) { for st in statements(sql) { if insert_of(st.sql) is .None && !is_compact(st, format) { fail .Usage(ROWS_HELP) } } }
+    let s = start(c, saved, pairs(c.param, "--param")?, true)?
     defer s.close()
-    s.http_port = c.http_port ?? 0
+    s.max_rows = max_rows(c)
     for st in statements(sql) {
         let bad: Option<slaughter.Error> = try { if !one(mut s, st, c, format, look, given != "")? { return 0 }; .None } catch { e => .Some(e) }
         if move bad is .Some(e) {
-            std.sys.Stdio.eprintln("slaughter: ${explain(e, st.sql)}")
+            std.sys.Stdio.eprintln("slaughter: ${s.why(e, st.sql)}")
             return 1
         }
     }
     0
 }
 
+priv const ROWS_HELP: str = "--rows is only for -f compact. For other formats, put LIMIT in the query"
+
+priv fn max_rows(c: Cli) -> Option<u64> { if c.rows is .Some(0) { .Some(std.u64.MAX) } else { c.rows } }
+
+/// Whether the result of `st` comes out compact, given the format for all of them.
+priv fn is_compact(st: Statement, format: Option<Format>) -> bool {
+    if st.vertical { return false }
+    match take_format(st.sql).1 { .Some(n) => Format.named(n) is .Some(.Compact), .None => format is .Some(.Compact) }
+}
+
 /// Runs one statement and says how it went. False if nobody is reading the output any more.
 priv fn one(mut s: Session, st: Statement, c: Cli, format: Option<Format>, look: Look, may_pipe: bool) -> bool needs { Shell, std.sys.Signals, std.os.Libc } fails { slaughter.Error } {
+    s.guard.allow(st.sql)?
     let t = std.time.Timer.start()
     let asked: Option<str> = match c.format { .Some(f) => far_format(f), .None => .None }
     let .Some(i) = insert_of(st.sql) else {
         let (sql, named) = take_format(st.sql)
         let far: Option<str> = match named { .Some(n) => far_format(n), .None => if gives_rows(sql) { asked.clone() } else { .None } }
         if far is .Some(name) {
-            if !look.tty && !has_outfile(st.sql) { return s.fetch(sql, name)? }
+            if !look.tty && !has_outfile(st.sql) {
+                let more = s.fetch(sql, name)?
+                if more && agent_of(c)? != "" { std.sys.Stdio.eprintln("# ${size_text(s.file_size.to_f64())} of ${name} in ${took(t.elapsed_ms())}") }
+                return more
+            }
             if look.tty { fail .Usage("${name} is not for reading on a screen; add > file to the command") }
         }
         let r = s.run(st, format, look, .None)?
-        if look.tty && !r.piped_away { std.sys.Stdio.eprintln(r.summary(t.elapsed_ms(), look.color)) }
+        if look.tty && !r.piped_away && !r.said { std.sys.Stdio.eprintln(r.summary(t.elapsed_ms(), look.color)) }
+        // An agent cannot see that a file is complete, and would count its rows with another query.
+        if !look.tty && !r.piped_away && !r.said && r.columns > 0 && agent_of(c)? != "" { std.sys.Stdio.eprintln("# ${r.summary(t.elapsed_ms(), false)}") }
         return !r.piped_away
     }
     let named: Option<str> = if i.format is .Some(f) { .Some(f.clone()) } else { c.format.clone() }
@@ -191,6 +271,8 @@ priv fn one(mut s: Session, st: Statement, c: Cli, format: Option<Format>, look:
         // -f is about files, and these rows are in the statement.
         if i.values { named = .None } else { i = i.with_tail() }
     } }
+    // That is for what comes out, not for these rows.
+    if i.format is .None { if Format.named(named ?? "") is .Some(.Compact) { named = .None } }
     let piped = may_pipe && i.data == ""
     if piped && std.sys.Stdio.is_tty(0) { fail .Usage("this insert needs rows, as in: slaughter \"INSERT INTO visits\" < visits.csv") }
     let text = std.bytes.Bytes.new()
@@ -199,6 +281,7 @@ priv fn one(mut s: Session, st: Statement, c: Cli, format: Option<Format>, look:
     let far: Option<str> = match named { .Some(f) => far_format(f), .None => if piped && !i.values { far_guess(src.peek()?) } else { .None } }
     if far is .Some(name) { if !piped || i.values { fail .Usage("${name} comes from a file, as in: slaughter \"INSERT INTO visits FORMAT ${name}\" < file") } }
     let n = if far is .Some(name) { s.store(st.sql, i, name, mut src)? } else { s.insert(i, move src, named)? }
+    if format is .Some(.Compact) { return write_out("# ${rows_text(n)} inserted in ${took(t.elapsed_ms())}\n")? }
     if n > 0 && std.sys.Stdio.is_tty(2) { std.sys.Stdio.eprintln(paint("${n} rows inserted in ${took(t.elapsed_ms())}", "2", look.color)) }
     true
 }
@@ -224,6 +307,6 @@ pub fn main() -> u8 {
         }
         let tty = std.sys.Stdio.is_tty(1)
         let look = Look { tty, color: tty && std.sys.Env.var("NO_COLOR") is .None, width: if tty { screen_width() } else { 0 } }
-        try { work(c, look)? } catch { e => { std.sys.Stdio.eprintln("slaughter: ${explain(e, "")}"); 1 } }
+        try { work(move c, look)? } catch { e => { std.sys.Stdio.eprintln("slaughter: ${explain(e, "")}"); 1 } }
     }
 }
