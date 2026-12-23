@@ -95,7 +95,12 @@ priv fn wait_ready(mut c: Conn, want: std.sys.Interest) needs { Sockets } fails 
             if std.sys.Poll.wait(mut c.poll, mut c.events, wait)? > 0u64 { return }
             // In a cancelled scope each wait is cut to 20 ms.
             if !c.stubborn || !std.tasks.scope_cancelled() { break }
-            if wait is .Some(ns) { if std.sys.Clock.now() - since >= ns { break } }
+            if wait is .Some(ns) {
+                let now: u64 = std.sys.Clock.now()
+                if now - since >= ns { break }
+                wait = .Some(ns - (now - since))
+                since = now
+            }
         }
     } catch { err => { if err.is_interrupted() { return }; fail Error.Io(std.text.show(err)) } }
     fail Error.Io("timed out waiting for the server")

@@ -320,3 +320,19 @@ test "live: a refused row makes the batcher look at the table again" {
         drop_table("live_look")?
     }
 }
+
+test "a late answer about the types does not undo a newer one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        table("live_late", "(id UInt64, n Int8) ENGINE = MergeTree ORDER BY id")?
+        let q: Batcher<Small> = Batcher.new<Small>("live_late", quick())?
+        defer q.close()
+        let (first, second): (u64, u64) = (ask(q), ask(q))
+        let old: Block = blank(q).0
+        alter("ALTER TABLE live_late MODIFY COLUMN n Enum8('a' = 1)")?
+        let new: Block = Block.new()
+        read_types(q.conns, q.sql, mut new)?
+        std.sync.Shared.with_mutex<Queue, ()>(q.queue, |mut s: Queue| { learn(mut s, new, second); learn(mut s, old, first) })
+        assert same_types(blank(q).0, new)
+        drop_table("live_late")?
+    }
+}

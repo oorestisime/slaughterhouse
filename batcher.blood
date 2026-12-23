@@ -62,6 +62,9 @@ priv linear struct Queue {
     /// A row did not fit the types, so they may be out of date. And when to look again at most.
     doubt: bool,
     look_at: u64,
+    /// Numbers each question about the types, and the last one answered, to ignore late answers.
+    asked: u64,
+    heard: u64,
     /// Copies of `shape` to encode into, kept for their memory.
     blanks: Vec<Block>,
     stats: BatcherStats,
@@ -87,7 +90,7 @@ pub fn Batcher.new<T: Row>(table: str, config: BatcherConfig) -> Batcher<T> need
         }
         .Ok((cols, name)) => {
             let queue: Queue = Queue {
-                next: Batch { block: block.clone(), bytes: 0u64, since: 0u64, waiting: Vec.new_linear() }, spares: [], taken: 0u64, shape: move block, version: 0u64, altered: .None, doubt: false, look_at: 0u64, blanks: [],
+                next: Batch { block: block.clone(), bytes: 0u64, since: 0u64, waiting: Vec.new_linear() }, spares: [], taken: 0u64, shape: move block, version: 0u64, altered: .None, doubt: false, look_at: 0u64, asked: 0u64, heard: 0u64, blanks: [],
                 stats: BatcherStats { waiting: 0u64, waiting_bytes: 0u64, stored: 0u64, lost: 0u64, inserts: 0u64, retries: 0u64, error: .None },
                 finished: false, give_up: std.u64.MAX,
             }
@@ -178,8 +181,15 @@ priv fn Batcher.doubt<T>(q: Batcher<T>) {
     if std.sync.Shared.with_mutex<Queue, bool>(q.queue, |mut s: Queue| -> bool { let first: bool = !s.doubt; s.doubt = true; first }) { q.poke() }
 }
 
-/// Takes note of the types the server just named.
-priv fn learn(mut s: Queue, b: Block) {
+/// Numbers a question about the table's types that is about to go out.
+priv fn ask<T>(q: Batcher<T>) -> u64 {
+    std.sync.Shared.with_mutex<Queue, u64>(q.queue, |mut s: Queue| -> u64 { s.asked = s.asked + 1u64; s.asked })
+}
+
+/// Takes note of the types the server named in answer to question `n`.
+priv fn learn(mut s: Queue, b: Block, n: u64) {
+    if n < s.heard { return }
+    s.heard = n
     s.altered = if same_types(b, s.shape) { .None } else { .Some(b.clone()) }
     if s.next.block.rows == 0u64 { adopt(mut s) }
 }
@@ -290,14 +300,16 @@ pub fn Batcher.run<T: Row>(q: Batcher<T>, lost: |Vec<T>, Error| -> ()) needs { D
         let _ = q.deadline()
         let now: u64 = std.sys.Clock.now()
         let turn: Turn = std.sync.Shared.with_mutex<Queue, Turn>(q.queue, |mut s: Queue| -> Turn {
-            if s.doubt && !s.finished && now >= s.look_at {
+            let none: bool = s.next.block.rows == 0u64
+            if none && s.finished { return .Over }
+            let at: u64 = if none { std.u64.MAX } else { s.next.since + q.config.wait_ms * 1_000_000u64 }
+            if !s.finished && (none || !due(s.next, q.config) && now < at) {
+                // Only while no batch is due, as every insert names the types too.
+                if !s.doubt || now < s.look_at { return .Wait(at - now) }
                 s.doubt = false
                 s.look_at = now + 1_000_000_000u64
                 return .Look
             }
-            if s.next.block.rows == 0u64 { return if s.finished { .Over } else { .Wait(std.u64.MAX) } }
-            let at: u64 = s.next.since + q.config.wait_ms * 1_000_000u64
-            if !s.finished && !due(s.next, q.config) && now < at { return .Wait(at - now) }
             s.taken = s.taken + 1u64
             let empty: Block = s.spares.pop() ?? s.shape.clone()
             let full: Batch = std.mem.replace(mut s.next, move Batch { block: move empty, bytes: 0u64, since: 0u64, waiting: Vec.new_linear() })
@@ -309,10 +321,11 @@ pub fn Batcher.run<T: Row>(q: Batcher<T>, lost: |Vec<T>, Error| -> ()) needs { D
             .Wait(ns) => q.nap(ns),
             .Look => {
                 let b: Block = Block.new()
+                let n: u64 = ask(q)
                 try {
                     read_types(q.conns, q.sql, mut b)?
                     let _ = T.bind(b)?
-                    std.sync.Shared.with_mutex<Queue, ()>(q.queue, |mut s: Queue| { learn(mut s, b) })
+                    std.sync.Shared.with_mutex<Queue, ()>(q.queue, |mut s: Queue| { learn(mut s, b, n) })
                 } catch { _ => {} }
             }
             .Send(batch, n) => {
@@ -381,15 +394,16 @@ priv fn insert_batch<T: Row>(q: Batcher<T>, mut c: Conn, mut b: Block, token: st
     let into: Block = Block.new()
     // Newer servers batch by themselves by default, which would only delay this one.
     let opts: Options = Options { settings: [Pair { name: "insert_deduplication_token", value: token.clone() }, Pair { name: "async_insert", value: "0" }] }
+    let n: u64 = ask(q)
     c.insert_with(q.sql, opts, mut into)?
     if !same_types(into, b) {
         // Someone altered the table. `bind` fails if the struct no longer fits it.
         let cols: Vec<u64> = T.bind(into)?
-        std.sync.Shared.with_mutex<Queue, ()>(q.queue, |mut s: Queue| { learn(mut s, into) })
+        std.sync.Shared.with_mutex<Queue, ()>(q.queue, |mut s: Queue| { learn(mut s, into, n) })
         append_rows<T>(mut into, b.decode<T>()?, cols)?
         let _ = weigh(q, into)?
         b = move into
-    } else { std.sync.Shared.with_mutex<Queue, ()>(q.queue, |mut s: Queue| { learn(mut s, into) }) }
+    } else { std.sync.Shared.with_mutex<Queue, ()>(q.queue, |mut s: Queue| { learn(mut s, into, n) }) }
     c.send(b)?
     c.finish()?
 }
