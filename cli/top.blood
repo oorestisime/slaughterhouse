@@ -237,7 +237,7 @@ pub fn span_text(secs: f64) -> str {
     if n < 3600 { "${n / 60}m${two(n % 60)}s" } else if n < 86_400 { "${n / 3600}h${two(n / 60 % 60)}m" } else { "${n / 86_400}d${two(n / 3600 % 24)}h" }
 }
 
-priv fn percent_text(v: f64) -> str { if v > 1.0 { "100%" } else { "${(v * 100.0).trunc().to_u64()}%" } }
+priv fn percent_text(v: f64) -> str { if v > 1.0 { "100%" } else if v > 0.0 && v < 0.01 { "<1%" } else { "${(v * 100.0).trunc().to_u64()}%" } }
 
 /// `s` in exactly `w` columns.
 priv fn fit(s: str, w: u64, right: bool) -> str {
@@ -349,7 +349,7 @@ pub fn Top.lines(t: Top, width: u64, height: u64) -> Vec<str> {
             l.put("${fit(count_text(std.num.max<u64>(p.read_rows, p.written_rows).to_f64()), 7, true)}  ${fit(count_text(p.rows_rate), 7, true)}  ", "")
             if p.total_rows > 0 && p.read_rows > 0 {
                 let done = p.read_rows.to_f64() / p.total_rows.to_f64()
-                if bar > 0 { l.bar(done, bar); l.put(" ", "") }
+                if bar > 0 { l.fill(done, bar); l.put(" ", "") }
                 l.put(fit(percent_text(done), 4, true), "")
             } else { l.put(" ".repeat(if bar > 0 { bar + 5 } else { 4 }), "") }
             if t.ended != "" && p.id == t.ended { l.put("  ended", "") } else if p.stopping != 0 { l.put("  dying", FRESH) }
@@ -368,7 +368,7 @@ pub fn Top.lines(t: Top, width: u64, height: u64) -> Vec<str> {
             let rest: str = if i + 3 == merge_rows && t.merges.len() > i + 1 { "   and ${t.merges.len() - i - 1} more" } else { "" }
             let l = Strip.new(width, color, "")
             l.put("${margin}${fit(span_text(m.elapsed), 7, true)}  ", "")
-            if bar > 0 { l.bar(m.progress, 8); l.put(" ", "") }
+            if bar > 0 { l.fill(m.progress, 8); l.put(" ", "") }
             l.put("${fit(percent_text(m.progress), 4, true)}  ${fit(size_text(m.bytes.to_f64()), 9, true)}  ${fit(size_text(m.memory.to_f64()), 9, true)}  ${fit("${m.parts}", 5, true)}  ${visible(m.name, false)}", "")
             if m.mutation != 0 { l.put(" (mutation)", RUST) }
             l.put(rest, DIM)
@@ -527,8 +527,9 @@ pub fn run_top(mut s: Session, move o: TopOptions) needs { Shell, Screen } fails
         let lines = t.lines(size.ws_col.to_u64(), size.ws_row.to_u64())
         for i in 0..std.num.min<u64>(lines.len(), size.ws_row.to_u64()) {
             if i > 0 { frame.push_str("\r\n") }
-            frame.push_str(lines[i])
+            // Cleared first: after a line as wide as the screen, this would take its last letter.
             frame.push_str("\x1b[K")
+            frame.push_str(lines[i])
         }
         frame.push_str("\x1b[J\x1b[?2026l")
         if !host.write(frame.view_of()) { break }

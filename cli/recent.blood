@@ -92,7 +92,7 @@ pub fn rate_text(v: f64) -> str {
 }
 
 /// `5ms`, `1.2s`, `3m12s`
-pub fn ms_text(ms: f64) -> str { if ms < 1000.0 { "${ms.round().to_u64()}ms" } else { span_text(ms / 1000.0) } }
+pub fn ms_text(ms: f64) -> str { if ms < 1.0 { "<1ms" } else if ms < 1000.0 { "${ms.round().to_u64()}ms" } else { span_text(ms / 1000.0) } }
 
 pub fn window_text(secs: u64) -> str { if secs < 3600 { "${secs / 60}m" } else { "${secs / 3600}h" } }
 
@@ -135,7 +135,7 @@ pub fn Recent.table(r: Recent, o: TopOptions, width: u64, room: u64, mut out: Ve
         l.put("${fit(count_text(std.num.max<f64>(x.rows_read, x.rows_written)), 6, true)}  ", "")
         l.put("${fit(size_text(x.memory), 8, true)}  ", heat(x.memory, 1.0e9, 1.0e10))
         let load: f64 = if x.all_ms > 0.0 { x.total_ms / x.all_ms } else { 0.0 }
-        if bar > 0 { l.bar(load, bar); l.put(" ", "") }
+        if bar > 0 { l.fill(load, bar); l.put(" ", "") }
         l.put(fit(percent_text(load), 4, true), "")
         if users { l.put("  ${fit(visible(x.user, false), 10, false)}", "") }
         l.put("  ", "")

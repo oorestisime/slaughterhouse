@@ -55,6 +55,8 @@ priv fn colour_of(s: str, p: Piece) -> str {
         .Text => RUST,
         .Number => BONE,
         .Quoted | .Space | .Other => "",
+        // `default.events` is a name, whatever its parts mean elsewhere.
+        .Word if p.to < s.len() && s.byte(p.to) == '.' || p.from > 0 && s.byte(p.from - 1) == '.' => "",
         .Word => if is_keyword(s[p.from..p.to]) { "1;${BLOOD}" } else if p.to < s.len() && s.byte(p.to) == '(' { FLESH } else { "" },
     }
 }

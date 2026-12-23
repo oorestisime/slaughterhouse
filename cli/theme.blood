@@ -46,13 +46,26 @@ pub fn Strip.end(mut l: Strip) -> str {
     l.out.clone()
 }
 
-/// A bar that is `v` full.
+/// A bar that is `v` full, over a track.
 pub fn Strip.bar(mut l: Strip, v: f64, w: u64) {
+    let full = blocks(v, w)
+    let left = w - std.text.str_width(full)
+    l.put(full, BLOOD)
+    l.put("░".repeat(left), DRIED)
+}
+
+/// The same without the track, which would be a wall in a long table.
+pub fn Strip.fill(mut l: Strip, v: f64, w: u64) {
+    let full = blocks(v, w)
+    let left = w - std.text.str_width(full)
+    l.put(full, BLOOD)
+    l.put(" ".repeat(left), "")
+}
+
+priv fn blocks(v: f64, w: u64) -> str {
     let steps = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"]
     let n = (std.num.max<f64>(0.0, std.num.min<f64>(1.0, v)) * (w * 8).to_f64()).round().to_u64()
-    l.put("${"█".repeat(n / 8)}${steps[n % 8]}", BLOOD)
-    let left: u64 = w - (n + 7) / 8
-    l.put("░".repeat(left), DRIED)
+    "${"█".repeat(n / 8)}${steps[n % 8]}"
 }
 
 /// The last `n` values as a row of columns.
