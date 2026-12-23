@@ -1,0 +1,434 @@
+/// `slaughter diff dev prod`: how the tables of two saved connections differ. It reads the statements
+/// that create them, once from each server, and leaves out what depends on where a server runs.
+namespace terminal_client
+
+@derive(slaughter.Row)
+priv struct Made { name: str, engine: str, made: str, query: str,
+    /// A hash of a statement that is not UTF-8, which the text here cannot show.
+    odd: str,
+    /// How many tables there are, as a setting such as `limit` can keep some from arriving.
+    total: u64 }
+
+/// Something that a table can have in common with its counterpart: a column, an index, its sort key.
+@derive(Eq, Show)
+pub struct Fact { what: str, text: str }
+
+pub struct Outline { name: str, facts: Vec<Fact>, columns: Vec<str> }
+
+/// One of the two servers.
+priv struct Side { name: str, database: str, place: str, zone: str, tables: Vec<Made> }
+
+/// Differences of one table when there are several, and lines after which only names follow.
+priv const EACH: u64 = 30
+priv const MOST: u64 = 500
+
+/// Tables whose rows are somewhere else. What is between the parentheses of these says where, and how to log in.
+priv const FAR: str = "AZUREBLOBSTORAGE AZUREQUEUE COSN DELTALAKE DELTALAKEAZURE DELTALAKELOCAL DELTALAKES3 DISTRIBUTED EXECUTABLE EXECUTABLEPOOL EXTERNALDISTRIBUTED FILE FILELOG GCS HDFS HIVE HUDI ICEBERG ICEBERGAZURE ICEBERGHDFS ICEBERGLOCAL ICEBERGS3 JDBC KAFKA MATERIALIZEDPOSTGRESQL MONGODB MYSQL NATS ODBC OSS POSTGRESQL RABBITMQ REDIS S3 S3QUEUE SQLITE URL YTSAURUS"
+
+/// `text` without what may differ for the same table: parentheses that change nothing, and the name of its
+/// own database, if `db` has it, which becomes `{db}`. It does not just go, as `clicks` can be something else
+/// than `shop.clicks`. With `refs` it is a list of tables; else a name counts as one only where a table has
+/// to be, as `shop.a` can also be a column of something called shop.
+pub fn plain(text: str, db: str, refs: bool) -> str {
+    let ps = solid(text)
+    let out = std.bytes.Bytes.new()
+    // Whether each open parenthesis is in the part of a query that names tables.
+    let from: Vec<bool> = [refs]
+    let called = false
+    for i in 1..ps.len() { if word_is(text, ps[i - 1], "AS") && (ps[i].kind is .Word && text[ps[i].from..ps[i].to] == db || ps[i].kind is .Quoted && unquote(text[ps[i].from..ps[i].to]) == db) { called = true } }
+    let done: u64 = 0
+    let i: u64 = 0
+    while i < ps.len() {
+        let p = ps[i]
+        let word: str = text[p.from..p.to].clone()
+        out.push_str(text[done..p.from])
+        done = p.from
+        let last: str = if i > 0 { text[ps[i - 1].from..ps[i - 1].to].clone() } else { "" }
+        if word == "(" { from.push(false) } else if word == ")" && from.len() > 1 { let _ = from.pop() ?? false } else if p.kind is .Word && last != "." && !refs {
+            if word == "FROM" || word == "JOIN" && last != "ARRAY" { from[from.len() - 1] = true } else if one_of("JOIN SELECT WHERE PREWHERE GROUP ORDER HAVING LIMIT SETTINGS ON USING WITH QUALIFY WINDOW UNION", word) && word == std.text.ascii_upper_str(word) { from[from.len() - 1] = false }
+        }
+        let of = i > 1 && last == "(" && ps[i - 2].kind is .Word && (text[ps[i - 2].from..ps[i - 2].to].starts_with("dict") || text[ps[i - 2].from..ps[i - 2].to].starts_with("joinGet"))
+        let named = i + 2 < ps.len() && text[ps[i + 1].from..ps[i + 1].to] == "." && (p.kind is .Word && word == db || p.kind is .Quoted && unquote(word) == db)
+        let table = of || last == "IN" || from[from.len() - 1] && (refs && last != "." || last == "FROM" || last == "JOIN" || last == ",")
+        // `shop.visits.city`, if it reads from shop.visits and nothing in the query is itself called shop.
+        let whole = named && last != "." && !called && i + 4 < ps.len() && text[ps[i + 3].from..ps[i + 3].to] == "." && !(ps[i + 4].kind is .Other) && reads(text, ps, text[p.from..ps[i + 2].to])
+        if db != "" && named && (table || whole) { out.push_str("{db}."); done = ps[i + 1].to; i += 2; continue }
+        if db != "" && of && word.starts_with("'${db}.") { out.push_str("'{db}"); done = p.from + 1 + db.len() }
+        i += 1
+    }
+    out.push_str(text[done..text.len()])
+    loose(out.into_str_lossy())
+}
+
+/// `text` without parentheses around a single expression that stands alone, as in `SELECT (a + 1) AS b`.
+/// Some versions keep them and others do not.
+priv fn loose(text: str) -> str {
+    let ps = solid(text)
+    let deep = depths(text, ps)
+    let gone: Vec<bool> = ps.map({ _ => false })
+    for i in 1..ps.len() {
+        if text.byte(ps[i].from) != '(' || !(ps[i].kind is .Other) || i + 2 >= ps.len() { continue }
+        let last: str = text[ps[i - 1].from..ps[i - 1].to].clone()
+        if last != "(" && last != "," && !(last == std.text.ascii_upper_str(last) && one_of("SELECT DISTINCT WHERE PREWHERE HAVING DEFAULT MATERIALIZED ALIAS", last)) || one_of("SELECT WITH", text[ps[i + 1].from..ps[i + 1].to]) { continue }
+        let k = i + 1
+        // With a comma it is a tuple.
+        let tuple = false
+        while k < ps.len() && deep[k] > deep[i] { if deep[k] == deep[i] + 1 && text.byte(ps[k].from) == ',' { tuple = true }; k += 1 }
+        if tuple || k >= ps.len() || k < i + 3 { continue }
+        let next: str = if k + 1 < ps.len() { text[ps[k + 1].from..ps[k + 1].to].clone() } else { ")" }
+        if next == ")" || next == "," || next == std.text.ascii_upper_str(next) && one_of("AS FROM WHERE PREWHERE GROUP ORDER HAVING LIMIT UNION SETTINGS QUALIFY WINDOW CODEC TTL STATISTICS COMMENT PRIMARY", next) { gone[i] = true; gone[k] = true }
+    }
+    let out = std.bytes.Bytes.new()
+    let done: u64 = 0
+    for i in 0..ps.len() { if gone[i] { out.push_str(text[done..ps[i].from]); done = ps[i].to } }
+    out.push_str(text[done..text.len()])
+    out.into_str_lossy()
+}
+
+/// `AggregateFunction(1, uniq, UInt64)` without the version of its state.
+priv fn unversioned(text: str) -> str {
+    let ps = solid(text)
+    let out = std.bytes.Bytes.new()
+    let done: u64 = 0
+    for i in 0..ps.len() {
+        if i + 4 >= ps.len() || !word_is(text, ps[i], "AggregateFunction") || text.byte(ps[i + 1].from) != '(' || !(ps[i + 2].kind is .Number) || text.byte(ps[i + 3].from) != ',' { continue }
+        out.push_str(text[done..ps[i + 2].from])
+        done = ps[i + 4].from
+    }
+    out.push_str(text[done..text.len()])
+    out.into_str_lossy()
+}
+
+/// Whether two texts say the same. Only newer servers write down the version of a state, so one that is
+/// not there goes with any.
+priv fn alike(a: str, b: str) -> bool { a == b || unversioned(a) == b || a == unversioned(b) }
+
+/// Functions that take an address or a login somewhere in their arguments.
+priv const CALLS: str = "URL URLCLUSTER HEADERS REMOTE REMOTESECURE MYSQL POSTGRESQL MONGODB REDIS ODBC JDBC SQLITE S3 S3CLUSTER GCS COSN OSS HDFS HDFSCLUSTER AZUREBLOBSTORAGE AZUREBLOBSTORAGECLUSTER ICEBERG ICEBERGS3 ICEBERGAZURE ICEBERGHDFS ICEBERGCLUSTER ICEBERGS3CLUSTER ICEBERGAZURECLUSTER DELTALAKE DELTALAKES3 DELTALAKEAZURE DELTALAKECLUSTER HUDI HUDICLUSTER YTSAURUS ARROWFLIGHT ENCRYPT DECRYPT AES_ENCRYPT_MYSQL AES_DECRYPT_MYSQL HMAC"
+
+/// Whether something in `text` is called password, api_key or the like. Functions such as hasToken, and
+/// counts of tokens, are not.
+priv fn names_login(text: str) -> bool {
+    let ps = solid(text)
+    for i in 0..ps.len() {
+        if !(ps[i].kind is .Word | .Quoted) || i + 1 < ps.len() && text.byte(ps[i + 1].from) == '(' { continue }
+        let word: str = text[ps[i].from..ps[i].to].clone()
+        let low = std.text.ascii_lower_str(word)
+        for w in ["passw", "pwd", "secret", "apikey", "api_key", "api-key", "authorization", "credential"] { if low.contains(w) { return true } }
+        if low.contains("token") && !low.contains("tokens") { return true }
+    }
+    false
+}
+
+/// Text for the screen, without what may be a login. It hides too much rather than too little.
+pub fn shown(text: str) -> str { shown_in(text, names_login(text)) }
+
+/// The same, and with `all` without any text in quotes.
+priv fn shown_in(text: str, all: bool) -> str {
+    let ps = solid(text)
+    let deep = depths(text, ps)
+    let out = std.bytes.Bytes.new()
+    let done: u64 = 0
+    let i: u64 = 0
+    while i < ps.len() {
+        let word: str = text[ps[i].from..ps[i].to].clone()
+        if ps[i].kind is .Text | .Quoted {
+            let low = std.text.ascii_lower_str(word)
+            let hide: Option<u64> = if all && ps[i].kind is .Text { .Some(1) } else { .None }
+            if hide is .None && find(word, "://", 0) is .Some(k) {
+                // The host may stay, if there is nothing before it.
+                let end = k + 3
+                while end < word.len() && (is_word_byte(word.byte(end)) || is_digit(word.byte(end)) || word.byte(end) == '.' || word.byte(end) == '-' || word.byte(end) == ':') { end += 1 }
+                hide = .Some(if word.contains("@") { k + 3 } else { end })
+            }
+            for w in ["passw", "pwd", "secret", "token", "apikey", "api_key", "api-key", "bearer ", "authorization"] { if ps[i].kind is .Text && low.contains(w) || low.contains("${w}=") { hide = .Some(1) } }
+            if hide is .Some(k) {
+                if k + 1 < word.len() {
+                    out.push_str(text[done..ps[i].from])
+                    out.push_str("${word[0..k]}…${word[word.len() - 1..word.len()]}")
+                    done = ps[i].to
+                }
+            }
+        } else if ps[i].kind is .Word && one_of(CALLS, word) && i + 1 < ps.len() && text.byte(ps[i + 1].from) == '(' {
+            let k = i + 2
+            while k < ps.len() && deep[k] > deep[i] { k += 1 }
+            if k > i + 2 {
+                out.push_str(text[done..ps[i + 1].to])
+                out.push_str("…")
+                done = if k < ps.len() { ps[k].from } else { text.len() }
+                i = k
+                continue
+            }
+        }
+        i += 1
+    }
+    out.push_str(text[done..text.len()])
+    visible(out.into_str_lossy(), false)
+}
+
+/// Whether a FROM or JOIN names this table.
+priv fn reads(text: str, ps: Vec<Piece>, table: str) -> bool {
+    for i in 1..ps.len() { if (word_is(text, ps[i - 1], "FROM") || word_is(text, ps[i - 1], "JOIN") && !(i > 1 && word_is(text, ps[i - 2], "ARRAY"))) && i + 2 < ps.len() && text[ps[i].from..ps[i + 2].to] == table { return true } }
+    false
+}
+
+/// A column without its comment.
+priv fn column_text(s: str) -> str {
+    let ps = solid(s)
+    let deep = depths(s, ps)
+    for i in 1..ps.len() { if deep[i] == 0 && s[ps[i - 1].from..ps[i - 1].to] == "COMMENT" && ps[i].kind is .Text { return "${s[0..ps[i - 1].from].trim()}${s[ps[i].to..s.len()]}" } }
+    s.clone()
+}
+
+/// Whether this is an index or the like. Columns come in quotes, unless a setting says otherwise, and one
+/// may be called INDEX.
+priv fn is_part(s: str, ps: Vec<Piece>) -> bool {
+    if ps.len() < 4 || !(ps[0].kind is .Word) { return false }
+    let third = s[ps[2].from..ps[2].to]
+    match s[ps[0].from..ps[0].to] {
+        "INDEX" => ps.any({ p => s[p.from..p.to] == "TYPE" }),
+        "PROJECTION" => third == "(" && one_of("SELECT WITH", s[ps[3].from..ps[3].to]) || third == "INDEX",
+        "CONSTRAINT" => third == "CHECK" || third == "ASSUME",
+        _ => false,
+    }
+}
+
+/// The engine with all that it was given, except for where the replicas of a table find each other.
+priv fn engine_fact(engine: str, text: str, db: str) -> str {
+    let made: str = if text.starts_with("= ") { text[2..text.len()].clone() } else { text.clone() }
+    let at = find(made, "(", 0) ?? made.len()
+    let name: str = made[0..at].clone()
+    if one_of(FAR, name) { return name }
+    let args = parts(made[at..made.len()])
+    if name.ends_with("MergeTree") {
+        for w in ["Shared", "Replicated"] { if name.starts_with(w) {
+            name = name[w.len()..name.len()].clone()
+            if args.len() > 1 && args[0].starts_with("'") && args[0].contains("/") && args[1].starts_with("'") { args = args.slice(2, args.len()) }
+        } }
+        // Some versions write SummingMergeTree(n), others SummingMergeTree((n)).
+        if args.len() == 1 { args[0] = key_text(args[0]) }
+    }
+    if (name == "Buffer" || name == "Merge") && args.len() > 0 && db != "" && unquote(args[0]) == db { args[0] = "{db}" }
+    let whole: str = if args.len() == 0 { name } else { "${name}(${std.text.join(args, ", ")})" }
+    if engine == "MaterializedView" { "MaterializedView of ${whole}" } else { whole }
+}
+
+/// Everything there is to compare. `db` is the name of its database if that may differ. What is left out
+/// is left out here by name: comments, who a view runs as, disks, and where rows from elsewhere come from.
+pub fn outline_of(name: str, engine: str, made: str, query: str, db: str) -> Outline {
+    let t = Outline { name: name.clone(), facts: [], columns: [] }
+    // Most tables have these, so without one, it says none.
+    let facts: Vec<Fact> = []
+    for w in ["engine", "sorted by", "primary key", "partition by", "sample by", "TTL", "refresh", "writes to", "query"] { facts.push(Fact { what: w.clone(), text: "" }) }
+    facts[0].text = engine.clone()
+    let add = (query != "", one_of(FAR, engine))
+    let sorted = ""
+    let primary = ""
+    let settings: Vec<str> = []
+    let seen: Vec<str> = []
+    for (what, text) in sections(made) {
+        // A keyword twice, or without anything, may be a name. Whatever it is, it counts.
+        if text == "" || what != "SETTINGS" && seen.any({ x => x == what }) { t.facts.push(Fact { what: "also ${std.text.ascii_lower_str(what)}", text: plain(text, db, false) }); continue }
+        seen.push(what.clone())
+        let size = solid(text).len()
+        match what {
+            "ENGINE" => facts[0].text = plain(engine_fact(engine, text, db), db, false),
+            "ORDER BY" => sorted = key_text(text),
+            "PRIMARY KEY" => primary = if text == "tuple()" { text.clone() } else { key_text(text) },
+            "PARTITION BY" => facts[3].text = plain(key_text(text), db, false),
+            "SAMPLE BY" => facts[4].text = plain(key_text(text), db, false),
+            "TTL" => facts[5].text = plain(text, db, false),
+            "REFRESH" => facts[6].text = plain(text, db, true),
+            "TO" => facts[7].text = plain(written_to(made), db, true),
+            "AS" => if !add.0 { facts[8].text = plain(text, db, false) },
+            "SETTINGS" => for x in parts(if text.starts_with("(") { text.clone() } else { "(${text})" }) { settings.push(x.clone()) },
+            "DEFINER" if size <= 4 => {}
+            "SQL SECURITY" if size == 1 => {}
+            "SOURCE" if after_group(text, solid(text), 0) == size => {}
+            "COMMENT" => {
+                let more: str = text[solid(text)[0].to..text.len()].trim().clone()
+                if more != "" { t.facts.push(Fact { what: "after the comment", text: plain(more, db, false) }) }
+            }
+            "(" => {}
+            _ => t.facts.push(Fact { what: std.text.ascii_lower_str(what), text: plain(if text.starts_with("(") { key_text(text) } else { text.clone() }, db, false) }),
+        }
+    }
+    if add.0 { facts[8].text = plain(query, db, false) }
+    facts[1].text = plain(sorted, db, false)
+    facts[2].text = if primary == sorted { "" } else { plain(primary, db, false) }
+    for f in t.facts { facts.push(f.clone()) }
+    for i in items(made) {
+        let ps = solid(i)
+        if ps.len() == 0 { continue }
+        if !is_part(i, ps) {
+            let column = unquote(i[0..ps[0].to])
+            facts.push(Fact { what: "column ${name_text(column, true)}", text: plain(column_text(i[ps[0].to..i.len()].trim()), db, false) })
+            t.columns.push(move column)
+        } else { facts.push(Fact { what: i[0..ps[1].to].clone(), text: plain(i[ps[1].to..i.len()].trim(), db, false) }) }
+    }
+    if !add.1 {
+        for x in settings {
+            let at = find(x, " = ", 0) ?? x.len()
+            if x == "index_granularity = 8192" || x[0..at] == "storage_policy" || x[0..at] == "disk" { continue }
+            facts.push(Fact { what: "setting ${x[0..at]}", text: if at == x.len() { "" } else { plain(x[at + 3..x.len()], db, false) } })
+        }
+    }
+    // A window view can have two engines. One name for two things would hide the first.
+    t.facts = []
+    let at: Map<str, u64> = Map.new()
+    for f in facts {
+        let i = at.get(f.what) ?? t.facts.len()
+        if i < t.facts.len() { t.facts[i].text = "${t.facts[i].text}; ${f.text}"; continue }
+        let _ = at.insert(f.what.clone(), i)
+        t.facts.push(f.clone())
+    }
+    t
+}
+
+/// Two long texts from a little before the place where they part.
+pub fn parted(a: str, b: str) -> (str, str) {
+    if a.len() <= 200 && b.len() <= 200 { return (a.clone(), b.clone()) }
+    let same: u64 = 0
+    while same < a.len() && same < b.len() && a.byte(same) == b.byte(same) { same += 1 }
+    let from: u64 = if same > 40 { same - 40 } else { 0 }
+    while from > 0 && !a.is_char_boundary(from) { from -= 1 }
+    let dots: str = if from > 0 { "…" } else { "" }
+    ("${dots}${cut_to(visible(a[from..a.len()], false), 160)}", "${dots}${cut_to(visible(b[from..b.len()], false), 160)}")
+}
+
+priv fn only(f: Fact, name: str, color: bool) -> str {
+    "  only in ${paint(name, RUST, color)}: ${shown(f.what)}${if f.what.starts_with("setting ") { " = " } else { " " }}${cut_to(shown_in(f.text, names_login(f.what) || names_login(f.text)), 200)}"
+}
+
+/// `what` with the text of either side below it.
+priv fn both(what: str, x: str, y: str, names: (str, str), color: bool) -> str {
+    let wide = std.num.max<u64>(names.0.len(), names.1.len())
+    let all = names_login(what) || names_login(x) || names_login(y)
+    let (l, r) = parted(shown_in(x, all), shown_in(y, all))
+    let out = "  ${shown(what)}${if l == r { " (in a part that is not shown, as it may be a login)" } else { "" }}"
+    for (name, s) in [(names.0.clone(), l), (names.1.clone(), r)] { out = "${out}\n    ${paint(fit(name, wide, false), RUST, color)}  ${if s == "" { "none" } else { visible(s, false) }}" }
+    out
+}
+
+/// One line or more for everything that differs. Empty if nothing does.
+pub fn differences(a: Outline, b: Outline, names: (str, str), color: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let there: Map<str, u64> = Map.new()
+    for i in 0..b.facts.len() { let _ = there.insert(b.facts[i].what.clone(), i) }
+    let here: Map<str, u64> = Map.new()
+    for f in a.facts {
+        let _ = here.insert(f.what.clone(), 0)
+        let i = there.get(f.what) ?? b.facts.len()
+        if i == b.facts.len() { out.push(only(f, names.0, color)) } else if !alike(f.text, b.facts[i].text) { out.push(both(f.what, f.text, b.facts[i].text, names, color)) }
+    }
+    for f in b.facts { if !here.contains(f.what) { out.push(only(f, names.1, color)) } }
+    // An INSERT without a list of columns goes by their order.
+    let x: Vec<str> = a.columns.filter({ c => there.contains("column ${name_text(c, true)}") })
+    let y: Vec<str> = b.columns.filter({ c => here.contains("column ${name_text(c, true)}") })
+    if x != y { out.push(both("order of columns", std.text.join(x, ", "), std.text.join(y, ", "), names, color)) }
+    out
+}
+
+/// The tables that `what` names on one server, or all in its database.
+priv fn side_of(c: Cli, saved: Saved, t: Scope) -> Side needs { Shell, std.sys.Process } fails { slaughter.Error } {
+    let s = start(c, .Some(saved.clone()), [], false)?
+    defer s.close()
+    // With such settings, the server leaves out rows without a word, and what is missing would look the same.
+    let cut = "getSetting('read_overflow_mode')::String != 'throw' AND (getSetting('max_rows_to_read') > 0 OR getSetting('max_bytes_to_read') > 0) OR getSetting('read_overflow_mode_leaf')::String != 'throw' AND (getSetting('max_rows_to_read_leaf') > 0 OR getSetting('max_bytes_to_read_leaf') > 0) OR getSetting('result_overflow_mode')::String != 'throw' AND (getSetting('max_result_rows') > 0 OR getSetting('max_result_bytes') > 0) OR getSetting('sort_overflow_mode')::String != 'throw' AND (getSetting('max_rows_to_sort') > 0 OR getSetting('max_bytes_to_sort') > 0) OR getSetting('timeout_overflow_mode')::String != 'throw' AND toFloat64(getSetting('max_execution_time')) > 0"
+    let zones = ask<Name>(mut s, "SELECT timezone() AS what, toUInt64(${cut}) AS n", s.options(""))?
+    let short = "the settings of this user can cut a list of tables short: limit, offset, or an overflow mode other than throw. Use a user without them"
+    if zones.len() != 1 || zones[0].n != 0 { fail .Usage(short) }
+    let o = t.options(s)
+    let name: str = if t.like { " AND t.name LIKE {schema_nl:String}" } else if t.name != "" { " AND t.name = {schema_n:String}" } else { "" }
+    let odd = "if(isValidUTF8(t.name) AND isValidUTF8(t.create_table_query), '', hex(SHA256(concat(t.name, replaceOne(t.create_table_query, concat(t.database, '.'), '')))))"
+    let found = ask<Made>(mut s, "SELECT toValidUTF8(t.name) AS name, toString(t.engine) AS engine, toValidUTF8(t.create_table_query) AS made, toValidUTF8(t.as_select) AS query, ${odd} AS odd, count() OVER () AS total FROM system.tables AS t WHERE t.database = ${if t.database == "" { "currentDatabase()" } else { "{schema_d:String}" }}${name} AND NOT startsWith(t.name, '.inner.') AND NOT startsWith(t.name, '.inner_id.') ORDER BY t.name", o)?
+    if found.len() > 0 && found[0].total != found.len() { fail .Usage(short) }
+    let db: str = if t.database == "" { s.cfg.database.clone() } else { t.database.clone() }
+    Side { name: saved.name.clone(), place: visible("${db} on ${s.cfg.host}:${s.cfg.port}", false), database: db, zone: zones[0].what.clone(), tables: move found }
+}
+
+priv fn Made.outline(m: Made, db: str) -> Outline {
+    let t = outline_of(m.name, m.engine, m.made, m.query, db)
+    if m.odd != "" { t.facts.push(Fact { what: "text that is not UTF-8, by its hash", text: m.odd.clone() }) }
+    t
+}
+
+priv fn many(n: u64, what: str) -> str { "${n} ${what}${if n == 1 { "" } else { "s" }}" }
+
+/// Names in one line, up to a length that is still of use.
+priv fn listed(names: Vec<str>) -> str {
+    let out = ""
+    for i in 0..names.len() {
+        if out.len() > 3000 { return "${out} and ${names.len() - i} more" }
+        out = "${out}${if i > 0 { ", " } else { "" }}${name_text(names[i], false)}"
+    }
+    out
+}
+
+/// Compares and prints. True if everything is the same.
+pub fn run_diff(mut c: Cli, look: Look) -> bool needs { Shell, std.sys.Process } fails { slaughter.Error } {
+    let help = "diff takes two saved connections, and a table if you like, as in: slaughter diff dev prod visits"
+    let _ = c.sql.remove(0) ?? ""
+    let one = take_saved(mut c)? ?? fail .Usage(help)
+    let two = take_saved(mut c)? ?? fail .Usage(help)
+    if one.name == two.name { fail .Usage("${one.name} is the same as ${one.name}. ${help}") }
+    let target = Scope.of(std.text.join(c.sql, " "))
+    if target.database.contains("*") || target.database.contains("%") { fail .Usage("diff compares one database at a time, as in: slaughter diff ${one.name} ${two.name} 'shop.*'") }
+    let sides: Vec<Side> = []
+    for x in [one, two] { sides.push(try { side_of(c, x, target)? } catch { e => fail .Usage("${x.name}: ${explain(e, "")}") }) }
+    let a = sides[0]
+    let b = sides[1]
+    if a.tables.len() + b.tables.len() == 0 {
+        fail .Usage("neither user can see ${if target.whole == "" { "any tables" } else { visible(target.whole, false) }} in ${a.place} and ${b.place}")
+    }
+    let names = (a.name.clone(), b.name.clone())
+    let there: Map<str, u64> = Map.new()
+    for i in 0..b.tables.len() { let _ = there.insert(b.tables[i].name.clone(), i) }
+    let here: Map<str, u64> = Map.new()
+    let (left, right, late): (Vec<str>, Vec<str>, Vec<str>) = ([], [], [])
+    let masked: Vec<str> = []
+    let (same, changed, lines): (u64, u64, u64) = (0, 0, 0)
+    let each: u64 = if a.tables.len() == 1 { 1000 } else { EACH }
+    let out = std.bytes.Bytes.new()
+    out.push_str("${paint(a.name, RUST, look.color)} is ${a.place}, ${paint(b.name, RUST, look.color)} is ${b.place}\n")
+    let skip: Map<str, u64> = Map.new()
+    for x in sides { for t in x.tables { if t.made == "" { let _ = skip.insert(t.name.clone(), 0) } } }
+    // Only then does it have to go from the statements.
+    let (mine, yours): (str, str) = if a.database == b.database { ("", "") } else { (a.database.clone(), b.database.clone()) }
+    for t in a.tables {
+        if skip.contains(t.name) { continue }
+        let _ = here.insert(t.name.clone(), 0)
+        let i = there.get(t.name) ?? b.tables.len()
+        if i == b.tables.len() { left.push(t.name.clone()); continue }
+        let (x, y) = (t.outline(mine), b.tables[i].outline(yours))
+        // The server puts this where it sees a password, sometimes for a whole address.
+        if x.facts.any({ f => f.text.contains("[HIDDEN]") }) || y.facts.any({ f => f.text.contains("[HIDDEN]") }) { masked.push(t.name.clone()) }
+        let found = differences(x, y, names, look.color)
+        if found.len() == 0 { same += 1; continue }
+        changed += 1
+        if lines > MOST { late.push(t.name.clone()); continue }
+        let name = name_text(t.name, false)
+        out.push_str("\n${paint(name, "1;${BLOOD}", look.color)}\n")
+        for k in 0..std.num.min<u64>(found.len(), each) { out.push_str(found[k]); out.push_byte('\n'); lines += 1 }
+        if found.len() > each { out.push_str("  and ${many(found.len() - each, "more difference")}: slaughter diff ${a.name} ${b.name} ${if target.database == "" { "" } else { "${name_text(target.database, false)}." }}${name}\n") }
+    }
+    for t in b.tables { if !here.contains(t.name) && !skip.contains(t.name) { right.push(t.name.clone()) } }
+    if late.len() + left.len() + right.len() > 0 { out.push_byte('\n') }
+    if late.len() > 0 { out.push_str("Different too: ${listed(late)}\n") }
+    if left.len() > 0 { out.push_str("Only in ${paint(a.name, RUST, look.color)}: ${listed(left)}\n") }
+    if right.len() > 0 { out.push_str("Only in ${paint(b.name, RUST, look.color)}: ${listed(right)}\n") }
+    let equal = changed + left.len() + right.len() == 0
+    let total: Vec<str> = []
+    if changed > 0 { total.push("${many(changed, "table")} ${if changed == 1 { "differs" } else { "differ" }}") }
+    if left.len() + right.len() > 0 { total.push("${left.len() + right.len()} only on one side") }
+    if same > 0 { total.push("${if equal { many(same, "table") } else { "${same}" }} the same") }
+    if total.len() > 0 { out.push_str("\n${std.text.join(total, ", ")}\n") }
+    if masked.len() > 0 { out.push_str("Compared without what ClickHouse itself hides, such as a password: ${listed(masked)}\n") }
+    if a.zone != b.zone { out.push_str("Without a time zone in the type, times are in ${visible(a.zone, false)} on ${a.name} and ${visible(b.zone, false)} on ${b.name}\n") }
+    let _ = write_out(out.view_of())?
+    for x in sides {
+        let hidden: Vec<str> = x.tables.filter({ t => t.made == "" }).map({ t => t.name.clone() })
+        if hidden.len() > 0 { fail .Usage("not compared, as the user of ${x.name} may not read all their columns: ${listed(hidden)}") }
+    }
+    equal
+}

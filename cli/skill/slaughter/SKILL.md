@@ -1,6 +1,6 @@
 ---
 name: slaughter
-description: Query a ClickHouse database from the shell with the slaughter client. Use it for questions about data in ClickHouse, to look at its tables, to write or speed up ClickHouse SQL, to export or load files, and to see what a ClickHouse server is busy with.
+description: Query a ClickHouse database from the shell with the slaughter client. Use it for questions about data in ClickHouse, to look at its tables, to write or speed up ClickHouse SQL, to export or load files, to compare the tables of two servers, and to see what a ClickHouse server is busy with.
 ---
 
 # slaughter
@@ -22,6 +22,15 @@ slaughter prod --agent claude schema visits     # one table, with sizes and inde
 ```
 
 `sorted by (user_id, time)` is what makes a query fast: filter on the first of these columns if you can, then on the next. A filter on the partition or an indexed column helps too. Anything else reads the whole table. A line at the end names the time zone, which decides where a day or month begins. `--examples` shows real values of one table, which can be personal data, so use it only if you need it.
+
+## Two servers
+
+```sh
+slaughter --agent claude diff dev prod           # how their tables differ
+slaughter --agent claude diff dev prod visits    # one table
+```
+
+Both are saved connections. Exit code 1 means that something differs, 2 that it could not compare. A table that is "only in dev" may also be one that the user of `prod` cannot see. It writes no migration: if you write one, show it to the person and do not run it.
 
 ## Queries
 

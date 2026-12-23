@@ -29,13 +29,13 @@ test "engines without what is only for the server" {
 
 test "what a CREATE statement says" {
     let mv = "CREATE MATERIALIZED VIEW shop.to TO shop.`daily x` (`day` Date) AS SELECT 1 AS day FROM shop.t ORDER BY day"
-    assert written_to(mv) == "shop.`daily x`" && clause(mv, "ORDER", "BY") == "" && clause(mv, "ENGINE", "") == ""
+    assert written_to(mv) == "shop.`daily x`" && clause(mv, "ORDER BY") == "" && clause(mv, "ENGINE") == ""
     assert written_to("CREATE MATERIALIZED VIEW a.r REFRESH EVERY 1 HOUR APPEND TO a.t (`d` Date) AS SELECT 1") == "a.t"
     let own = "CREATE MATERIALIZED VIEW a.d (`to` Date) ENGINE = SummingMergeTree PARTITION BY toYYYYMM(day) ORDER BY (day, x) SETTINGS a = 8192 DEFINER = me SQL SECURITY DEFINER AS SELECT 1"
-    assert written_to(own) == "" && clause(own, "ORDER", "BY") == "(day, x)" && clause(own, "PARTITION", "BY") == "toYYYYMM(day)" && clause(own, "ENGINE", "") == "= SummingMergeTree"
+    assert written_to(own) == "" && clause(own, "ORDER BY") == "(day, x)" && clause(own, "PARTITION BY") == "toYYYYMM(day)" && clause(own, "ENGINE") == "= SummingMergeTree"
     let t = "CREATE TABLE a.t (`index` UInt8, `b` Enum8('INDEX, x' = 1), INDEX i (a, b) TYPE set(9) GRANULARITY 4, CONSTRAINT c CHECK a > 0, PROJECTION p (SELECT a, count() GROUP BY a)) ENGINE = MergeTree ORDER BY a TTL d + toIntervalDay(1) SETTINGS x = 1"
     assert extras(t) == ["INDEX i (a, b) TYPE set(9) GRANULARITY 4", "PROJECTION p (SELECT a, count() GROUP BY a)"]
-    assert clause(t, "TTL", "") == "d + toIntervalDay(1)"
+    assert clause(t, "TTL") == "d + toIntervalDay(1)"
     assert view_params("SELECT {id:UInt64}, {'a': 1}, {id:UInt64} + {d:Array(String)}") == "id = UInt64, d = Array(String)"
     assert key_text("(a, b)") == "a, b" && key_text("tuple()") == "" && key_text("(a, b), c") == "(a, b), c"
 }
