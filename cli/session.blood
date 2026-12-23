@@ -36,7 +36,7 @@ priv fn Session.zone(s: Session, sql: str) -> str {
 priv fn copy_config(c: slaughter.Config) -> slaughter.Config {
     slaughter.Config {
         host: c.host.clone(), port: c.port, tls: c.tls, ca_pem: c.ca_pem.clone(), database: c.database.clone(), user: c.user.clone(),
-        password: c.password.clone(), compress: c.compress, json: c.json, timeout_ms: c.timeout_ms, connect_timeout_ms: c.connect_timeout_ms,
+        password: c.password.clone(), compress: c.compress, json: c.json, timeout_ms: c.timeout_ms, connect_timeout_ms: c.connect_timeout_ms, client_name: c.client_name.clone(),
     }
 }
 

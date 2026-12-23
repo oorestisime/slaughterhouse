@@ -35,6 +35,8 @@ pub struct Config {
     /// The most that connecting may take, with TLS and the login. 0 waits forever. Looking up the
     /// host name has the system's own limit.
     pub connect_timeout_ms: u64 = 10_000u64,
+    /// What the server's own tables, such as `system.processes`, call this program.
+    pub client_name: str = "slaughterhouse",
 }
 
 pub struct Pair { pub name: str, pub value: str }
@@ -116,7 +118,7 @@ priv fn open_conn(cfg: Config, stubborn: bool, login: bool) -> Conn needs { Dial
         timeout_ns: if cfg.timeout_ms == 0u64 { .None } else { .Some(cfg.timeout_ms * 1_000_000u64) },
         buf: std.bytes.Bytes.new(), at: 0u64, end: 0u64, other: std.bytes.Bytes.new(),
         other_at: 0u64, packed: false, tx: std.bytes.Bytes.new(), body: std.bytes.Bytes.new(),
-        scratch: lz4.CompressScratch.new(), unzstd: std.compress.zstd.DecompressScratch.new(), unzstd_out: [], compress: cfg.compress, state: .Ready, json: cfg.json, stubborn, give_up, idle_ns: 0u64, doubt: .None, into: [], progress: Progress {},
+        scratch: lz4.CompressScratch.new(), unzstd: std.compress.zstd.DecompressScratch.new(), unzstd_out: [], compress: cfg.compress, state: .Ready, json: cfg.json, name: cfg.client_name.clone(), stubborn, give_up, idle_ns: 0u64, doubt: .None, into: [], progress: Progress {},
         server: ServerInfo { name: "", major: 0u64, minor: 0u64, patch: 0u64, timezone: "" },
     }
     let failed: Option<Error> = try {
@@ -224,7 +226,7 @@ priv fn tls_setup(cfg: Config) -> (tls.ClientConfig, [u8; 32]) needs { std.sys.R
 
 priv fn hello(mut c: Conn, cfg: Config) needs { Sockets } fails { Error } {
     put_uvarint(mut c.tx, 0u64)
-    put_str(mut c.tx, "slaughterhouse")
+    put_str(mut c.tx, c.name)
     put_uvarint(mut c.tx, VERSION_MAJOR)
     put_uvarint(mut c.tx, VERSION_MINOR)
     put_uvarint(mut c.tx, REVISION)
@@ -361,7 +363,7 @@ pub fn Conn.query_with(mut c: Conn, sql: str, opts: Options) needs { Sockets } f
     c.tx.push_byte(1u8)
     put_str(mut c.tx, "")
     put_str(mut c.tx, "")
-    put_str(mut c.tx, "slaughterhouse")
+    put_str(mut c.tx, c.name)
     put_uvarint(mut c.tx, VERSION_MAJOR)
     put_uvarint(mut c.tx, VERSION_MINOR)
     put_uvarint(mut c.tx, REVISION)

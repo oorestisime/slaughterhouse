@@ -19,6 +19,7 @@ pub struct Cli {
     @cli.Command(value_name: "NAME=VALUE", help: "a setting for every query") set: Vec<str>,
     @cli.Command(value_name: "NAME=VALUE", help: "fills {name:Type} in the SQL") param: Vec<str>,
     @cli.Command(help: "compress what goes over the network") compress: bool,
+    @cli.Command(last_wins: true, value_name: "NAME", help: "for AI agents: short output, and top shows whose queries these are; or SLAUGHTER_AGENT") agent: Option<str>,
     @cli.Command(help: "with top: show the values in queries, which are hidden") values: bool,
     @cli.Command(help: "with top: leave the text of queries on the server") no_text: bool,
     @cli.Command(last_wins: true, default: "2", value_name: "SECONDS", help: "with top: time between refreshes") every: u64,
@@ -107,9 +108,23 @@ priv fn read_url(mut cfg: slaughter.Config, url: str) fails { slaughter.Error } 
     if rest != "" { try { set_host(mut cfg, rest)? } catch { _ => fail .Usage(odd) } }
 }
 
+/// What the client's name begins with when an agent runs it. The rest is the agent's name.
+pub const AGENT: str = "slaughter/"
+
+/// The agent that runs this, or nothing.
+pub fn agent_of(c: Cli) -> str needs { std.sys.Env } fails { slaughter.Error } {
+    let name: str = match c.agent { .Some(v) => v.clone(), .None => std.sys.Env.var("SLAUGHTER_AGENT") ?? "" }
+    let plain = name.len() <= 40
+    for i in 0..name.len() { let b = name.byte(i); if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || is_digit(b) || b == '-' || b == '_' || b == '.') { plain = false } }
+    if !plain { fail .Usage("the name of an agent takes up to 40 letters, digits, - _ and .") }
+    name
+}
+
 /// Later wins: the environment, the URL, then the flags.
 priv fn config_of(c: Cli) -> slaughter.Config needs { std.sys.Env, std.sys.Fs } fails { slaughter.Error } {
-    let cfg = slaughter.Config { host: "localhost", port: 0, compress: c.compress, json: true }
+    let cfg = slaughter.Config { host: "localhost", port: 0, compress: c.compress, json: true, client_name: "slaughter" }
+    let agent = agent_of(c)?
+    if agent != "" { cfg.client_name = "${AGENT}${agent}" }
     if std.sys.Env.var("CLICKHOUSE_HOST") is .Some(v) { set_host(mut cfg, v)? }
     if std.sys.Env.var("CLICKHOUSE_PORT") is .Some(v) { cfg.port = port_of(v)? }
     if std.sys.Env.var("CLICKHOUSE_USER") is .Some(v) { cfg.user = v }

@@ -104,7 +104,7 @@ priv fn Session.post(mut s: Session, sql: str, more: Vec<(str, str)>, length: Op
         e => fail e
     }
     let bad: Option<slaughter.Error> = try {
-        c.send_bytes("POST ${target} HTTP/1.1\r\nHost: ${host}:${cfg.port}\r\nUser-Agent: slaughter\r\nX-ClickHouse-User: ${cfg.user}\r\nX-ClickHouse-Key: ${cfg.password}\r\n${size}\r\n\r\n")?
+        c.send_bytes("POST ${target} HTTP/1.1\r\nHost: ${host}:${cfg.port}\r\nUser-Agent: ${cfg.client_name}\r\nX-ClickHouse-User: ${cfg.user}\r\nX-ClickHouse-Key: ${cfg.password}\r\n${size}\r\n\r\n")?
         .None
     } catch { e => .Some(e) }
     if move bad is .Some(e) { c.close(); fail e }
