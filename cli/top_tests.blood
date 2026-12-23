@@ -195,7 +195,7 @@ test "trouble: worst first, and it says what it could not see" {
     assert t.lines(100, 24).any({ l => l.contains("Nothing is wrong.") })
     t.trouble.take([ill(1, "disk", "a", 900.0), ill(2, "mutation", "b", 5.0), ill(2, "mutation", "c", 60.0)])
     assert t.trouble.list.map({ x => x.name.clone() }) == ["c", "b", "a"]
-    t.trouble.hidden = ["mutations", "disks"]
+    t.trouble.hidden = [("mutations", "mutations"), ("disks", "disks")]
     let lines = t.lines(100, 24)
     assert lines.any({ l => l.contains("2 broken   1 to keep an eye on") }) && lines.any({ l => l.contains("may not see mutations, disks") }) && lines.any({ l => l.contains("GRANT SELECT ON system.mutations TO me") })
     assert !lines.any({ l => l.contains("kill") }) && lines.any({ l => l.contains("running now") })

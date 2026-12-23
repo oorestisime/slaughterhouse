@@ -67,12 +67,36 @@ check("leaves out", ".dict " not in trouble(filter=f"{D} -dictionary"))
 pile("parts", 15)
 check("inserts slow down", any(l.startswith("✗ parts") and "125 parts" in l for l in trouble().split("\n")), trouble())
 
+# A table goes by its own limits, and by the size of its parts and all of them together, as inserts do.
+OWN = {"low": ("parts_to_delay_insert = 10, parts_to_throw_insert = 12", "12 parts in partition 0; inserts slow down at 10 and fail at 12"), "total": ("max_parts_in_total = 10", "10 parts in all; inserts fail at 10"),
+       "large": ("parts_to_delay_insert = 10, parts_to_throw_insert = 12, max_avg_part_size_for_too_many_parts = 1", ""), "inactive": ("inactive_parts_to_delay_insert = 14", "")}
+for name, (settings, note) in OWN.items():
+    theirs(f"CREATE TABLE {D}.{name} (a UInt8) ENGINE = MergeTree PARTITION BY {'a' if name == 'total' else '0 * a'} ORDER BY a SETTINGS {settings}; SYSTEM STOP MERGES {D}.{name}")
+    theirs("".join(f"INSERT INTO {D}.{name} VALUES ({i});" for i in range(12)), False)
+# What is broken comes first, however many others there are.
+theirs("".join(f"CREATE TABLE {D}.w{i} (a UInt8) ENGINE = MergeTree ORDER BY a SETTINGS parts_to_throw_insert = 26; SYSTEM STOP MERGES {D}.w{i};" + "".join(f"INSERT INTO {D}.w{i} VALUES ({k});" for k in range(14)) for i in range(55)))
+lines = [l for l in trouble(filter=f"{D} parts").split("\n") if l[:2] in ("✗ ", "! ")]
+for name, (_, note) in OWN.items():
+    found = [l for l in lines if f".{name} " in l]
+    check(f"parts of {name}", [note in l and l[0] == "✗" for l in found] == ([True] if note else []), found)
+check("the worst first", [l[0] for l in lines] == sorted((l[0] for l in lines), key="✗!".index) and len(lines) == 58, len(lines))
+
+# Names that a terminal or a server would obey.
+odd = "`a\\'; DROP TABLE x --\x1b[31m\n`"
+theirs(f"CREATE TABLE {D}.{odd} (a UInt8, s String) ENGINE = MergeTree ORDER BY tuple(); INSERT INTO {D}.{odd} VALUES (1, 'x'); ALTER TABLE {D}.{odd} UPDATE a = throwIf(s = 'x') WHERE 1 SETTINGS mutations_sync = 0;")
+time.sleep(2)
+out = trouble(filter=f"{D} mutation drop")
+check("odd names", "\x1b" not in out and out.count("\n") == 4 and "✗ mutation" in out, repr(out))
+
 # Someone who may see little is told so. Older servers show such a user an empty table.
 if "CREATE USER" in theirs("SHOW GRANTS") or "ALL" in theirs("SHOW GRANTS"):
     theirs(f"CREATE USER {D}_u IDENTIFIED WITH no_password SETTINGS readonly = 1; GRANT SELECT ON {D}.good TO {D}_u", False)
     if theirs(f"SELECT count() FROM system.users WHERE name = '{D}_u'").strip() == "1":
         out = trouble("--user", f"{D}_u")
         check("sees nothing of others", ".stuck" not in out and SECRET not in out, out)
+        theirs(f"GRANT SELECT ON system.* TO {D}_u; REVOKE SELECT ON system.merge_tree_settings FROM {D}_u", False)
+        out = trouble("--user", f"{D}_u")
+        check("names the table that is missing", "not see" not in out or f"GRANT SELECT ON system.merge_tree_settings TO {D}_u" in out, out)
 
 print(f"{failed} failed" if failed else "all good")
 sys.exit(1 if failed else 0)

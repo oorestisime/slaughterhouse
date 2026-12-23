@@ -12,6 +12,9 @@ pub linear struct Session {
     changed: Vec<(str, str)> = [],
     /// Where the server speaks HTTP, or 0 for the usual port.
     http_port: u16 = 0,
+    /// How the IDs of the queries of `top` begin, and how many there were.
+    run: str = "",
+    asked: u64 = 0,
     /// Whether there was a `SET` or `USE` on this connection.
     moved: bool = false,
     /// Whether a file such as Parquet went to the output already.
@@ -102,6 +105,15 @@ pub fn Session.guards(s: Session) -> Vec<slaughter.Pair> {
     }
     if s.guard.read_only && s.level == 0 { out.push(slaughter.Pair { name: "readonly", value: "1" }) }
     out
+}
+
+/// What the queries of `top` have as the start of their ID, so that it can leave them out.
+pub const TOP_ID: str = "slaughter-top-"
+
+/// The options for a query of `top` itself.
+pub fn Session.own(mut s: Session) -> slaughter.Options {
+    s.asked += 1
+    s.options("${s.run}-${s.asked}")
 }
 
 pub fn Session.options(s: Session, id: str) -> slaughter.Options {

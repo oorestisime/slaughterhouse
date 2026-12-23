@@ -195,6 +195,7 @@ priv fn put_short_rest(mut p: Printer, mut out: std.bytes.Bytes) {
     if plain { out.push_str(", as ${lines} lines of plain text:") }
     out.push_byte('\n')
     out.push_bytes(if plain { text } else { p.short.loose.view_of() })
+    p.short.used = p.short.head.len() + if plain { text.len() } else { p.short.loose.len() }
     if plain { out.push_byte('\n') }
 }
 
@@ -202,6 +203,7 @@ priv fn put_short_rest(mut p: Printer, mut out: std.bytes.Bytes) {
 priv fn put_short_extra(mut p: Printer, what: str, b: slaughter.Block, r: u64, mut out: std.bytes.Bytes) {
     let room: u64 = if p.short.used < SHORT_SIZE { SHORT_SIZE - p.short.used } else { 0 }
     let .Some((line, cut)) = short_row(p, b, r, p.short.value, 3, room) else { return }
+    if line.len() >= room { out.push_str("# ${what}: too long to show\n"); return }
     if cut { p.cut = true }
     p.short.used += line.len()
     out.push_str("# ${what}: ")
