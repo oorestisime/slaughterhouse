@@ -137,7 +137,10 @@ pub fn Troubles.table(t: Troubles, o: TopOptions, f: Filter, user: str, width: u
         l.put("${fit(x.what, 12, false)}  ", if x.level > 1 { "1" } else { "" })
         l.put("${fit(if x.age >= 1.0 { span_text(x.age) } else { "" }, 6, true)}  ", "")
         l.put("${fit(visible(x.name, false), names, false)}  ", "")
-        l.put(visible(x.note, false), if x.level > 1 { FRESH } else { "" })
+        let note = visible(x.note, false)
+        // The bar of the chosen one goes to the edge.
+        let used = names + 28
+        l.put(if mine && width > used { fit(note, width - used, false) } else { note }, if x.level > 1 { FRESH } else { "" })
         out.push(l.end())
     }
     if notes.len() > 0 && room > notes.len() + 1 { out.push(""); for n in notes { out.push(paint(cut_to(if o.once { visible(n.trim(), false) } else { visible(n, false) }, width), DIM, color)) } }

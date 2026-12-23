@@ -227,15 +227,7 @@ mkdir -p ~/.claude/skills && cp -r cli/skill/slaughter ~/.claude/skills/
 
 ### Trouble
 
-```console
-$ slaughter prod top --trouble --once
-prod.example.com  ClickHouse 26.8   2 broken   1 to keep an eye on
-
-  WHAT             FOR  WHERE        PROBLEM
-✗ mutation       3h12m  shop.visits  keeps failing with CANNOT_PARSE_TEXT, 14 parts to go
-✗ dictionary       26m  shop.cities  does not update and has old data: NETWORK_ERROR
-! parts                 shop.events  620 parts in partition 202612; inserts slow down at 1000 and fail at 3000
-```
+<div align="center"><img src="../docs/trouble.png" alt="slaughter top, trouble: a mutation and a refresh that keep failing, a dictionary with old data, and a partition with many parts." width="860"></div>
 
 | It shows | |
 | --- | --- |
