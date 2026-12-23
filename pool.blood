@@ -47,8 +47,10 @@ pub fn Pool.acquire(p: Pool) -> Lease needs { Dial } fails { Error } {
         let (next, old): (Result<pool.AcquireOutcome<Conn>, pool.Error>, Vec<Conn>) =
             std.sync.Shared.with_mutex<pool.Pool<Conn>, (Result<pool.AcquireOutcome<Conn>, pool.Error>, Vec<Conn>)>(p.inner,
                 |mut inner: pool.Pool<Conn>| -> (Result<pool.AcquireOutcome<Conn>, pool.Error>, Vec<Conn>) {
+                    let old: Vec<Conn> = inner.evict_expired(now)
                     let next: Result<pool.AcquireOutcome<Conn>, pool.Error> = try { .Ok(inner.acquire(now)?) } catch { e => .Err(e) }
-                    (move next, inner.drain_retired())
+                    for c in move inner.drain_retired() { old.push(move c) }
+                    (move next, move old)
                 })
         for c in move old { c.close() }
         match move next {

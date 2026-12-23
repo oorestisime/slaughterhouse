@@ -11,9 +11,11 @@ test "type names parse into layouts" {
     let named: Type = Type.parse("Tuple(id UInt64, `odd name(` Array(UInt8), DateTime64(3, 'UTC'))")?
     assert named.kids.len() == 3u64 && named.kids[1u64].kind == .Array && named.kids[2u64].width == 8u64
     assert Type.parse("LowCardinality(Nullable(String))")?.kids[0u64].kind == .String
-    for s in ["", "Array", "Array(", "Array()", "Array(UInt8", "Nope", "FixedString()", "FixedString(0)", "Map(UInt8)", "JSON"] {
+    for s in ["", "Array", "Array(", "Array()", "Array(UInt8", "Nope", "FixedString()", "FixedString(0)", "Map(UInt8)", "Dynamic", "Tuple()"] {
         assert bad_type(s)
     }
+    let json: Type = Type.parse("Array(JSON(max_dynamic_paths=8, a.b UInt32, SKIP REGEXP 'x)'))")?
+    assert json.kids[0u64].kind == .String && json.kids[0u64].name == "JSON"
     let deep: str = "UInt8"
     for _ in 0u64..100u64 { deep = "Array(${deep})" }
     assert bad_type(deep)

@@ -47,10 +47,13 @@ pub fn Conn.rows_with<T: Row>(mut c: Conn, sql: str, opts: Options) -> Vec<T> ne
         let bad: Option<Error> = try { decode_into<T>(b, mut out)?; .None } catch { e => .Some(e) }
         if move bad is .Some(e) {
             // The query itself is fine, so leave the connection ready for the next one.
-            c.cancel() ?? ()
+            let stuck: str = try { c.cancel()?; "" } catch { x => std.text.show(x) }
+            if c.state is .Broken { fail Error.Io("${std.text.show(e)}, and the query could not be stopped: ${stuck}") }
             fail e
         }
     }
+    // Without rows the types are still known, so a struct that does not fit fails here too.
+    if out.len() == 0u64 && b.columns.len() > 0u64 { let _ = T.bind(b)? }
     out
 }
 

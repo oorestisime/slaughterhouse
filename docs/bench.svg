@@ -24,11 +24,11 @@
 <text x="564" y="287" text-anchor="end">clickhouse-go</text><rect x="572" y="275" width="21.9" height="16" rx="3" fill="#8b949e" fill-opacity=".55"/><text x="600.9" y="287">0.97 s</text>
 <text x="564" y="310" text-anchor="end">Rust crate*</text><rect x="572" y="298" width="250.0" height="16" rx="3" fill="#8b949e" fill-opacity=".55"/><text x="829.0" y="310">11.04 s</text>
 <text x="10" y="360" font-weight="600" font-size="14">Insert, 10M rows</text>
-<text x="114" y="386" text-anchor="end" font-weight="600">Slaughterhouse</text><rect x="122" y="374" width="82.2" height="16" rx="3" fill="#dc1f3a"/><text x="211.2" y="386" font-weight="600">0.39 s</text>
-<text x="114" y="409" text-anchor="end">clickhouse-cpp</text><rect x="122" y="397" width="100.5" height="16" rx="3" fill="#8b949e" fill-opacity=".55"/><text x="229.5" y="409">0.47 s</text>
-<text x="114" y="432" text-anchor="end">ch-go</text><rect x="122" y="420" width="123.0" height="16" rx="3" fill="#8b949e" fill-opacity=".55"/><text x="252.0" y="432">0.58 s</text>
-<text x="114" y="455" text-anchor="end">clickhouse-go</text><rect x="122" y="443" width="250.0" height="16" rx="3" fill="#8b949e" fill-opacity=".55"/><text x="379.0" y="455">1.18 s</text>
-<text x="114" y="478" text-anchor="end">Rust crate*</text><rect x="122" y="466" width="124.6" height="16" rx="3" fill="#8b949e" fill-opacity=".55"/><text x="253.6" y="478">0.59 s</text>
+<text x="114" y="386" text-anchor="end" font-weight="600">Slaughterhouse</text><rect x="122" y="374" width="90.2" height="16" rx="3" fill="#dc1f3a"/><text x="219.2" y="386" font-weight="600">0.44 s</text>
+<text x="114" y="409" text-anchor="end">clickhouse-cpp</text><rect x="122" y="397" width="102.8" height="16" rx="3" fill="#8b949e" fill-opacity=".55"/><text x="231.8" y="409">0.50 s</text>
+<text x="114" y="432" text-anchor="end">ch-go</text><rect x="122" y="420" width="124.4" height="16" rx="3" fill="#8b949e" fill-opacity=".55"/><text x="253.4" y="432">0.60 s</text>
+<text x="114" y="455" text-anchor="end">clickhouse-go</text><rect x="122" y="443" width="250.0" height="16" rx="3" fill="#8b949e" fill-opacity=".55"/><text x="379.0" y="455">1.21 s</text>
+<text x="114" y="478" text-anchor="end">Rust crate*</text><rect x="122" y="466" width="133.0" height="16" rx="3" fill="#8b949e" fill-opacity=".55"/><text x="262.0" y="478">0.64 s</text>
 <text x="460" y="360" font-weight="600" font-size="14">5,000 small queries</text>
 <text x="564" y="386" text-anchor="end" font-weight="600">Slaughterhouse</text><rect x="572" y="374" width="234.6" height="16" rx="3" fill="#dc1f3a"/><text x="813.6" y="386" font-weight="600">1.66 s</text>
 <text x="564" y="409" text-anchor="end">clickhouse-cpp</text><rect x="572" y="397" width="240.2" height="16" rx="3" fill="#8b949e" fill-opacity=".55"/><text x="819.2" y="409">1.70 s</text>

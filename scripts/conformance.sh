@@ -3,7 +3,7 @@
 cd "$(dirname "$0")/.."; S=bin/slaughter; P=19000; export SLAUGHTER_CA=$(cat .tmp/ch/ca.pem); T=.tmp/conf; mkdir -p $T; pass=0; fail=0
 port() { case $1 in tls*) echo 19440 ;; *) echo $P ;; esac; }
 ch() { clickhouse client --port $P "$@"; }
-SET="SETTINGS allow_suspicious_low_cardinality_types=1"
+SET="SETTINGS allow_suspicious_low_cardinality_types=1, output_format_binary_write_json_as_string=1"
 same() { if [ -s "$2" ] && cmp -s "$2" "$3"; then pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL $1 ($(stat -c%s "$2") vs $(stat -c%s "$3") bytes)"; fi; }
 read -r -d '' TYPES <<'Q'
 ints|toUInt8(number) a, toUInt16(number*7) b, toUInt32(number*70001) c, number*18446744073709551557 d, toInt8(number) e, toInt16(-number) f, toInt32(-number*99991) g, -toInt64(number*number) h
@@ -18,6 +18,7 @@ nullable|if(number%3=0, NULL, number) a, if(number%4=0, NULL, toString(number)) 
 arrays|range(number%9) a, arrayMap(x->toString(x), range(number%5)) b, arrayMap(x->range(x), range(number%4)) c, CAST([], 'Array(String)') d, arrayMap(x->if(x%2=0,NULL,x), range(number%6)) e
 lowcard|toLowCardinality(toString(number%10)) a, toLowCardinality(toString(number%1000)) b, toLowCardinality(toString(number)) c, toLowCardinality(if(number%3=0, NULL, toString(number%7))) d, arrayMap(x->toLowCardinality(toString(x)), range(number%4)) e
 tuples|(number, toString(number)) a, CAST((number, [1,2]), 'Tuple(id UInt64, `odd name` Array(UInt8))') b, map(toString(number%5), number, 'k', 1) c, map(toLowCardinality('a'), [number]) d
+json|concat('{"id":', toString(number), ',"user":{"name":"é \\"', toString(number%7), '\\"","tags":["a",', toString(number), ']},"ok":true,"none":null}')::JSON a, concat('{"n":', toString(number), ',"k', toString(number%3000), '":1.5}')::JSON(n UInt32, max_dynamic_paths=4) b, arrayMap(x->concat('{"x":', toString(x), '}')::JSON, range(number%3)) c, if(number%2=0, NULL, '{"z":1}')::Nullable(JSON) d, ('{}'::JSON, number) e
 geo|(1.5, number+0.5)::Point a, [(0.,1.),(2.,number/3)]::Ring b, [[(0.,1.)],[(2.,3.)]]::Polygon c
 Q
 while IFS='|' read -r name cols; do for rows in 1 100000; do

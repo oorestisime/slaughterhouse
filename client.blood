@@ -4,6 +4,8 @@ namespace slaughter
 /// The protocol revision we announce. Both sides use the lower one, so the server sends only the
 /// fields that existed at this revision. 54460 is the first with everything used here.
 priv const REVISION: u64 = 54_460u64
+/// How long a server that may have hung up gets to answer.
+priv const PING_NS: u64 = 2_000_000_000u64
 priv const VERSION_MAJOR: u64 = 0u64
 priv const VERSION_MINOR: u64 = 1u64
 
@@ -25,15 +27,20 @@ pub struct Config {
     pub password: str = "",
     /// LZ4 for results and inserts.
     pub compress: bool = false,
+    /// Read `JSON` columns, as text. This changes a setting on every query, which the server
+    /// refuses for users with `readonly = 1`. Inserting JSON works without it.
+    pub json: bool = false,
     /// Fail when the server sends or accepts nothing for this long. 0 waits forever.
     pub timeout_ms: u64 = 300_000u64,
-    /// The most that connecting may take, TLS included. 0 waits forever.
+    /// The most that connecting may take, with TLS and the login. 0 waits forever. Looking up the
+    /// host name has the system's own limit.
     pub connect_timeout_ms: u64 = 10_000u64,
 }
 
 pub struct Pair { pub name: str, pub value: str }
 
 /// Per-query extras. `params` fill `{name:Type}` placeholders on the server, never in the text.
+/// Values are taken literally, so write a null as `NULL` in the SQL.
 pub struct Options { pub id: str = "", pub settings: Vec<Pair> = [], pub params: Vec<Pair> = [] }
 
 pub struct Block { pub rows: u64, pub columns: Vec<Column> }
@@ -73,10 +80,14 @@ pub fn Conn.open(cfg: Config) -> Conn needs { Dial } fails { Error } {
         timeout_ns: if cfg.timeout_ms == 0u64 { .None } else { .Some(cfg.timeout_ms * 1_000_000u64) },
         buf: std.bytes.Bytes.new(), at: 0u64, end: 0u64, other: std.bytes.Bytes.new(),
         other_at: 0u64, packed: false, tx: std.bytes.Bytes.new(), body: std.bytes.Bytes.new(),
-        scratch: lz4.CompressScratch.new(), compress: cfg.compress, state: .Ready,
+        scratch: lz4.CompressScratch.new(), compress: cfg.compress, state: .Ready, json: cfg.json, give_up, doubt: .None, into: [],
         server: ServerInfo { name: "", major: 0u64, minor: 0u64, patch: 0u64, timezone: "" },
     }
-    let failed: Option<Error> = try { hello(mut c, cfg)?; .None } catch { err => .Some(err) }
+    let failed: Option<Error> = try {
+        hello(mut c, cfg)?
+        c.give_up = std.u64.MAX
+        .None
+    } catch { err => .Some(err) }
     if move failed is .Some(e) {
         c.close()
         fail e
@@ -210,14 +221,82 @@ priv fn put_pair(mut b: std.bytes.Bytes, name: str, flags: u64, value: str) {
     put_str(mut b, value)
 }
 
-/// Quotes a parameter value the way the server unquotes it.
-priv fn quote_param(v: str) -> str {
+/// Whether the server reads a parameter as tab-separated text, from its `{name:Type}` in the SQL.
+/// It reads names, and lists such as `['a', 'b']`, as they are.
+priv fn param_is_text(sql: str, p: Pair) -> bool fails { Error } {
+    let text: bool = false
+    let plain: bool = false
+    let i: u64 = 0u64
+    while i < sql.len() {
+        let next: u64 = skip_quoted(sql, i)
+        if next > i { i = next; continue }
+        i = i + 1u64
+        if sql.byte(i - 1u64) != '{' { continue }
+        let at: u64 = skip_spaces(sql, i)
+        if !has_at(sql, at, p.name) { continue }
+        at = skip_spaces(sql, at + p.name.len())
+        if !has_at(sql, at, ":") { continue }
+        at = skip_spaces(sql, at + 1u64)
+        while has_at(sql, at, "Nullable(") { at = skip_spaces(sql, at + 9u64) }
+        let list: bool = false
+        for t in ["Array", "Tuple", "Map", "Nested", "Identifier"] { if has_at(sql, at, t) { list = true } }
+        if list { plain = true } else { text = true }
+    }
+    let special: bool = false
+    for k in 0u64..p.value.len() { match p.value.byte(k) { '\\' | '\t' | '\n' | '\r' => special = true, _ => {} } }
+    if text && plain && special { fail Error.Usage("parameter ${p.name} is used with two types that read it differently") }
+    !plain
+}
+
+/// Where the quoted text or comment that starts at `from` ends, or `from` if none does.
+priv fn skip_quoted(s: str, from: u64) -> u64 {
+    let i: u64 = from
+    let q: u8 = s.byte(from)
+    if q == '\'' || q == '"' || q == '`' {
+        i = i + 1u64
+        while i < s.len() && s.byte(i) != q { i = i + if s.byte(i) == '\\' { 2u64 } else { 1u64 } }
+        return std.num.min<u64>(i + 1u64, s.len())
+    }
+    if has_at(s, from, "--") || has_at(s, from, "# ") || has_at(s, from, "#!") {
+        while i < s.len() && s.byte(i) != '\n' { i = i + 1u64 }
+        return i
+    }
+    if has_at(s, from, "/*") {
+        i = i + 2u64
+        while i < s.len() && !has_at(s, i, "*/") { i = i + 1u64 }
+        return std.num.min<u64>(i + 2u64, s.len())
+    }
+    from
+}
+
+priv fn skip_spaces(s: str, from: u64) -> u64 {
+    let i: u64 = from
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\n' || s.byte(i) == '\t' || s.byte(i) == '\r') { i = i + 1u64 }
+    i
+}
+
+priv fn has_at(s: str, at: u64, what: str) -> bool {
+    if at + what.len() > s.len() { return false }
+    for i in 0u64..what.len() { if s.byte(at + i) != what.byte(i) { return false } }
+    true
+}
+
+/// Escapes a parameter value. The server undoes this for the quoted string it travels in and, if
+/// `text`, once more as tab-separated text, so there a tab, newline or backslash needs both.
+priv fn quote_param(v: str, text: bool) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(v.len() + 2u64)
     out.push_byte('\'')
     for i in 0u64..v.len() {
-        let b: u8 = v.byte(i)
-        if b == '\'' || b == '\\' { out.push_byte('\\') }
-        out.push_byte(b)
+        match v.byte(i) {
+            '\\' if !text => out.push_str("\\\\"),
+            '\t' | '\n' | '\r' if !text => out.push_byte(v.byte(i)),
+            '\\' => out.push_str("\\\\\\\\"),
+            '\t' => out.push_str("\\\\t"),
+            '\n' => out.push_str("\\\\n"),
+            '\r' => out.push_str("\\\\r"),
+            '\'' => out.push_str("\\'"),
+            b => out.push_byte(b),
+        }
     }
     out.push_byte('\'')
     out.into_str_lossy()
@@ -230,6 +309,8 @@ pub fn Conn.query(mut c: Conn, sql: str) needs { Sockets } fails { Error } {
 
 pub fn Conn.query_with(mut c: Conn, sql: str, opts: Options) needs { Sockets } fails { Error } {
     must_be(c, .Ready)?
+    let params: Vec<(str, str)> = []
+    for p in opts.params { params.push((p.name.clone(), quote_param(p.value, param_is_text(sql, p)?))) }
     c.state = .Broken
     put_uvarint(mut c.tx, 1u64)
     put_str(mut c.tx, opts.id)
@@ -248,14 +329,17 @@ pub fn Conn.query_with(mut c: Conn, sql: str, opts: Options) needs { Sockets } f
     put_uvarint(mut c.tx, REVISION)
     // Quota key, distributed depth, patch, no trace, no parallel replicas.
     for _ in 0u64..7u64 { c.tx.push_byte(0u8) }
+    // Flag 0 lets servers from before this setting ignore it.
+    if c.json { put_pair(mut c.tx, "output_format_native_write_json_as_string", 0u64, "1") }
     for s in opts.settings { put_pair(mut c.tx, s.name, 1u64, s.value) }
+    c.doubt = if opts.settings.len() > 0u64 { .Settings } else if c.json { .Json } else { .None }
     put_str(mut c.tx, "")
     // No interserver secret. Run to completion.
     put_str(mut c.tx, "")
     put_uvarint(mut c.tx, 2u64)
     put_uvarint(mut c.tx, if c.compress { 1u64 } else { 0u64 })
     put_str(mut c.tx, sql)
-    for p in opts.params { put_pair(mut c.tx, p.name, 2u64, quote_param(p.value)) }
+    for (name, value) in params { put_pair(mut c.tx, name, 2u64, value) }
     put_str(mut c.tx, "")
     // An empty block ends the external tables.
     write_block(mut c, Block.new())?
@@ -294,8 +378,10 @@ pub fn Conn.exec(mut c: Conn, sql: str) needs { Sockets } fails { Error } {
 /// Asks the server to stop the running query, then skips what it had already sent.
 pub fn Conn.cancel(mut c: Conn) needs { Sockets } fails { Error } {
     must_be(c, .Reading)?
+    c.state = .Broken
     put_uvarint(mut c.tx, 3u64)
     flush(mut c)?
+    c.state = .Reading
     let b: Block = Block.new()
     while c.next(mut b)? {}
 }
@@ -308,6 +394,8 @@ pub fn Conn.insert(mut c: Conn, sql: str, mut b: Block) needs { Sockets } fails 
     while true {
         let packet: u64 = read_packet(mut c, mut b)?
         if packet == 1u64 {
+            c.into = []
+            for col in b.columns { c.into.push((col.name.clone(), col.ty.text.clone())) }
             c.state = .Inserting
             return
         }
@@ -318,8 +406,14 @@ pub fn Conn.insert(mut c: Conn, sql: str, mut b: Block) needs { Sockets } fails 
     }
 }
 
+/// Sends the rows in `b`. Its columns must have the names and types `insert` gave, in any order:
+/// the server would fill a missing column with defaults and cut a number that does not fit.
 pub fn Conn.send(mut c: Conn, b: Block) needs { Sockets } fails { Error } {
     must_be(c, .Inserting)?
+    if b.columns.len() != c.into.len() { fail Error.Usage("the insert takes ${c.into.len()} columns, not ${b.columns.len()}") }
+    for (name, ty) in c.into {
+        if !b.columns.any({ col => col.name == name && col.ty.text == ty }) { fail Error.Usage("the insert needs a column ${name} of type ${ty}") }
+    }
     for col in b.columns { check_column(col, b.rows)? }
     if b.rows == 0u64 { return }
     c.state = .Broken
@@ -357,17 +451,33 @@ priv fn read_packet(mut c: Conn, mut b: Block) -> u64 needs { Sockets } fails { 
         11u64 => { let _ = read_str(mut c)?; let _ = read_str(mut c)? }
         _ => fail Error.Unsupported("server packet ${packet}"),
     }
+    c.doubt = .None
     packet
 }
 
-/// Reads a server exception and always fails with it. The connection stays usable.
+priv fn answers_ping(mut c: Conn) -> bool needs { Sockets } {
+    c.give_up = std.sys.Clock.now() + PING_NS
+    put_uvarint(mut c.tx, 4u64)
+    let ok: bool = try { flush(mut c)?; read_uvarint(mut c)? == 4u64 } catch { _ => false }
+    c.give_up = std.u64.MAX
+    ok
+}
+
+/// Reads a server exception and always fails with it. The connection usually stays usable.
 priv fn read_exception(mut c: Conn) needs { Sockets } fails { Error } {
     let code: u32 = read_u32(mut c)?
     let name: str = read_str(mut c)?
     let message: str = read_str(mut c)?
     let _stack: str = read_str(mut c)?
     if read_u8(mut c)? != 0u8 { fail Error.Protocol("nested exception") }
-    c.state = .Ready
+    // After refusing a setting the server hangs up or loses its place, so ask before calling this
+    // connection good. 115 is a setting it does not know, where it always loses its place.
+    let good: bool = match c.doubt {
+        .None => true,
+        .Json => answers_ping(mut c),
+        .Settings => code != 115u32 && answers_ping(mut c),
+    }
+    c.state = if good { .Ready } else { .Broken }
     fail Error.Server { code, name, message }
 }
 
@@ -407,9 +517,12 @@ priv fn read_block(mut c: Conn, mut b: Block, may_pack: bool) needs { Sockets } 
     if packed { set_packed(mut c, false)? }
 }
 
-/// Every dictionary column in the tree puts a version number ahead of the column's data.
+/// Every dictionary and JSON column in the tree puts a version number ahead of the column's data.
 priv fn read_state(mut c: Conn, ty: Type) needs { Sockets } fails { Error } {
     if ty.kind is .LowCardinality && read_u64(mut c)? != 1u64 { fail Error.Unsupported("dictionary version") }
+    if ty.name == "JSON" && read_u64(mut c)? != 1u64 {
+        fail Error.Unsupported("a JSON column needs `json: true` in the Config, or a cast in the query, as in x::String")
+    }
     for k in ty.kids { read_state(mut c, k)? }
 }
 
@@ -477,7 +590,8 @@ priv fn write_block(mut c: Conn, b: Block) needs { Sockets } fails { Error } {
 }
 
 priv fn put_state(mut b: std.bytes.Bytes, ty: Type) {
-    if ty.kind is .LowCardinality { b.push_u64_le(1u64) }
+    // Version 1 of either: a shared dictionary, or JSON as text.
+    if ty.kind is .LowCardinality || ty.name == "JSON" { b.push_u64_le(1u64) }
     for k in ty.kids { put_state(mut b, k) }
 }
 

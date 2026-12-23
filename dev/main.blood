@@ -10,7 +10,7 @@ priv fn tool(args: Vec<str>) needs { slaughter.Dial, std.sys.Stdio, std.sys.Env 
     let cfg: slaughter.Config = slaughter.Config {
         host: std.sys.Env.var("CH_HOST") ?? "localhost", port, database: std.sys.Env.var("CH_DATABASE") ?? "default",
         user: std.sys.Env.var("CH_USER") ?? "default", password: std.sys.Env.var("CH_PASSWORD") ?? "", compress: mode.ends_with("lz4"), tls: mode.starts_with("tls"),
-        ca_pem: std.sys.Env.var("SLAUGHTER_CA") ?? "", timeout_ms: 3_000u64,
+        ca_pem: std.sys.Env.var("SLAUGHTER_CA") ?? "", timeout_ms: 3_000u64, json: true,
     }
     let c: slaughter.Conn = slaughter.Conn.open(cfg)?
     defer c.close()

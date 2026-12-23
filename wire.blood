@@ -3,7 +3,7 @@ namespace slaughter
 
 priv const READ_CHUNK: u64 = 131_072u64
 /// The host services an open connection uses.
-pub bundle Sockets = { std.sys.Net, std.sys.Poll }
+pub bundle Sockets = { std.sys.Net, std.sys.Poll, std.sys.Clock }
 /// What connecting needs on top: name lookup, a deadline, and keys and roots for TLS.
 pub bundle Dial = { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
 
@@ -33,6 +33,9 @@ pub enum Error {
 @derive(Copy, Eq, Show)
 priv enum State { Ready, Reading, Inserting, Broken }
 
+@derive(Copy, Eq, Show)
+priv enum Doubt { None, Json, Settings }
+
 priv linear enum Link { Plain(std.os.Fd), Tls(tls.io.Stream) }
 
 pub linear struct Conn {
@@ -54,6 +57,13 @@ pub linear struct Conn {
     priv scratch: lz4.CompressScratch,
     priv compress: bool,
     priv state: State,
+    priv json: bool,
+    /// When to stop waiting, on top of `timeout_ns`. The highest value means never.
+    priv give_up: u64,
+    /// Settings the running query sent, until the server's first answer. It may refuse them.
+    priv doubt: Doubt,
+    /// The name and type of each column the running insert takes.
+    priv into: Vec<(str, str)>,
     pub server: ServerInfo,
 }
 
@@ -65,6 +75,8 @@ priv fn is_would_block(err: std.sys.IoError) -> bool {
 
 /// Waits until the socket is ready, or fails once nothing has happened for the timeout.
 priv fn wait_ready(mut c: Conn, want: std.sys.Interest) needs { Sockets } fails { Error } {
+    let left: Option<u64> = time_left(c.give_up)?
+    let wait: Option<u64> = if left is .Some(ns) { .Some(std.num.min<u64>(ns, c.timeout_ns ?? ns)) } else { c.timeout_ns }
     try {
         let token: std.sys.Token = std.sys.Token { raw: 1u64 }
         match c.link {
@@ -72,7 +84,7 @@ priv fn wait_ready(mut c: Conn, want: std.sys.Interest) needs { Sockets } fails 
             .Tls(s) => std.sys.Poll.modify_fd(mut c.poll, s.borrow_fd(), token, want)?,
         }
         c.events.clear()
-        if std.sys.Poll.wait(mut c.poll, mut c.events, c.timeout_ns)? > 0u64 { return }
+        if std.sys.Poll.wait(mut c.poll, mut c.events, wait)? > 0u64 { return }
     } catch { err => { if err.is_interrupted() { return }; fail Error.Io(std.text.show(err)) } }
     fail Error.Io("timed out waiting for the server")
 }

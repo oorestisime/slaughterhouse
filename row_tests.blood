@@ -69,3 +69,30 @@ test "rows: a wrong struct is refused, never misread" {
     assert why<Text>("v", "FixedString(4)").contains("cannot hold")
     assert why<Text>("v", "String").contains("not UTF-8")
 }
+
+test "columns: a value of the wrong width or kind is refused, even if the bytes add up" {
+    let two: Column = Column.new("a", "UInt16")?
+    two.push_u8(1u8)
+    two.push_u8(2u8)
+    two.push_u32(3u32)
+    let text: Column = Column.new("b", "UInt32")?
+    text.push_str("abc")
+    let raw: Column = Column.new("c", "FixedString(2)")?
+    raw.push_raw(b"abc")
+    raw.push_raw(b"d")
+    let scalar: Column = Column.new("e", "UInt8")?
+    scalar.push_u8(1u8)
+    scalar.end_row()
+    let key: Column = Column.new("f", "LowCardinality(Nullable(String))")?
+    key.push_str("x")
+    key.push_u32(0u32)
+    check_column(key, 2u64)?
+    for (c, rows) in [(two, 3u64), (text, 1u64), (raw, 2u64), (scalar, 1u64)] {
+        assert try { check_column(c, rows)?; false } catch { _ => true }
+    }
+    let ok: Column = Column.new("d", "UInt16")?
+    ok.push_u8(1u8)
+    ok.clear()
+    ok.push_u16(7u16)
+    check_column(ok, 1u64)?
+}

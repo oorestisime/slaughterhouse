@@ -1,7 +1,7 @@
 /// Native-protocol ClickHouse client. Pinned to Blood 0.0.19.
 Package {
     name: "slaughter"
-    version: "0.0.1"
+    version: "0.0.2"
     caps: [.Net, .Clock, .Random, .Fs]
     test_caps: [.Net, .Clock, .Random, .Fs, .Env, .Stdio, .Scheduler]
     deps: [

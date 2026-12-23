@@ -6,6 +6,7 @@ namespace slaughter
 pub enum Kind {
     /// `width` bytes per value, little-endian.
     Fixed,
+    /// Also `JSON`, which travels as text.
     String,
     /// One null flag per row, then every value of the only child.
     Nullable,
@@ -112,6 +113,7 @@ priv fn parse_type(text: str, depth: u64) -> Type fails { Error } {
         return Type { kind, width: 0u64, text: text.clone(), name: name.clone(), nullable, kids: [move kid] }
     }
     if name == "Tuple" || name == "Map" {
+        if args.len() == 0u64 { fail Error.Unsupported("empty tuple; leave it out of the query") }
         let kids: Vec<Type> = []
         for a in args { kids.push(parse_type(tuple_field_type(a), depth + 1u64)?) }
         let pair: Type = Type { kind: .Tuple, width: 0u64, text: text.clone(), name: name.clone(), nullable: false, kids: move kids }
@@ -133,7 +135,8 @@ priv fn parse_type(text: str, depth: u64) -> Type fails { Error } {
         t.text = text.clone()
         return t
     }
-    if name == "String" { return Type { kind: .String, width: 0u64, text: text.clone(), name: name.clone(), nullable: false, kids: [] } }
+    // The arguments of `JSON(a UInt32, SKIP b)` only matter to the server.
+    if name == "String" || name == "JSON" { return Type { kind: .String, width: 0u64, text: text.clone(), name: name.clone(), nullable: false, kids: [] } }
     let width: u64 = fixed_width(name)
     if name == "FixedString" || name == "Decimal" {
         if args.len() == 0u64 { fail Error.Protocol("malformed type ${text}") }
@@ -142,6 +145,6 @@ priv fn parse_type(text: str, depth: u64) -> Type fails { Error } {
             else if n <= 9u64 { 4u64 } else if n <= 18u64 { 8u64 } else if n <= 38u64 { 16u64 } else { 32u64 }
         if n == 0u64 || width > 16_777_216u64 { fail Error.Protocol("malformed type ${text}") }
     }
-    if width == 0u64 { fail Error.Unsupported("column type ${text}") }
+    if width == 0u64 { fail Error.Unsupported("column type ${text}; cast it in the query, as in x::String") }
     Type { kind: .Fixed, width, text: text.clone(), name: name.clone(), nullable: false, kids: [] }
 }

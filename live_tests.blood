@@ -223,3 +223,202 @@ test "live: a pool reuses TLS connections" {
         assert p.stats().misses == 1u64
     }
 }
+
+@derive(slaughter.Row)
+priv struct Event { id: u64, body: str, parts: Vec<str>, name: Option<str> }
+
+test "live: JSON columns are text" {
+    provide { std.sys.Host } {
+        for compress in [false, true] {
+            let c: Conn = Conn.open(Config { port: 19_000u16, compress, json: true })?
+            defer c.close()
+            c.exec("DROP TABLE IF EXISTS live_json")?
+            c.exec("CREATE TABLE live_json (id UInt64, body JSON(n UInt32), parts Array(JSON)) ENGINE = Memory")?
+            let b: Block = Block.new()
+            c.insert("INSERT INTO live_json VALUES", mut b)?
+            b.columns[0u64].push_u64(1u64)
+            b.columns[1u64].push_str("{\"n\": 7, \"user\": {\"name\": \"é\"}}")
+            b.columns[2u64].child_mut(0u64) { mut v => v.push_str("{}"); v.push_str("{\"a\":[1,2]}") }
+            b.columns[2u64].end_row()
+            b.rows = 1u64
+            c.send(b)?
+            c.finish()?
+            let got: Vec<Event> = c.rows<Event>("SELECT *, body.user.name.:String AS name FROM live_json")?
+            assert got.len() == 1u64 && got[0u64].body == "{\"n\":7,\"user\":{\"name\":\"é\"}}"
+            assert got[0u64].parts == ["{}", "{\"a\":[1,2]}"] && got[0u64].name == .Some("é")
+            // Bad JSON is the server's error, and the connection carries on.
+            c.insert("INSERT INTO live_json (body) VALUES", mut b)?
+            b.columns[0u64].push_str("{nope")
+            b.rows = 1u64
+            c.send(b)?
+            let code: u32 = try { c.finish()?; 0u32 } catch { e => code_of(e) }
+            assert code == 117u32
+            c.exec("DROP TABLE live_json")?
+        }
+    }
+}
+
+test "live: JSON without the switch says what to do" {
+    provide { std.sys.Host } {
+        // The server refuses every query from this user if the switch is on. Inserts never need it.
+        let c: Conn = Conn.open(Config { port: 19_000u16, user: "live_ro" })?
+        defer c.close()
+        let got: Vec<One> = c.rows<One>("SELECT '{\"v\":3}'::JSON.v::UInt64 AS v")?
+        assert got[0u64].v == 3u64
+        let why: str = try { c.exec("SELECT '{}'::JSON")?; "" } catch { e => std.text.show(e) }
+        assert why.contains("json: true")
+
+        let w: Conn = local(false)?
+        defer w.close()
+        w.exec("CREATE OR REPLACE TABLE live_json2 (body JSON) ENGINE = Memory")?
+        let b: Block = Block.new()
+        w.insert("INSERT INTO live_json2 VALUES", mut b)?
+        b.columns[0u64].push_str("{\"v\":4}")
+        b.rows = 1u64
+        w.send(b)?
+        w.finish()?
+        let back: Vec<One> = w.rows<One>("SELECT body.v::UInt64 AS v FROM live_json2")?
+        assert back[0u64].v == 4u64
+        w.exec("DROP TABLE live_json2")?
+    }
+}
+
+test "live: every parameter arrives as it was given" {
+    provide { std.sys.Host } {
+        let c: Conn = local(false)?
+        defer c.close()
+        for v in ["C:\\new\\test", "\\N", "a\tb\nc\rd", "it's \\' \"q\"", "", "\\"] {
+            let got: Vec<Name> = c.rows_with<Name>("SELECT {p:String} AS name", Options { params: [Pair { name: "p", value: v.clone() }] })?
+            assert got[0u64].name == v
+        }
+        let list: Vec<Name> = c.rows_with<Name>("SELECT { p : Array(String) }[2] AS name", Options { params: [Pair { name: "p", value: "['a', 'b\\\\c']" }] })?
+        assert list[0u64].name == "b\\c"
+        // Only real placeholders count, not ones in comments or quotes.
+        for sql in ["/* {p:Array(String)} */ SELECT {p:String} AS name", "SELECT assumeNotNull({p:Nullable(String)}) AS name, '\\'{p:Array(String)}' AS x -- {p:Map(String, String)}"] {
+            let got: Vec<Name> = c.rows_with<Name>(sql, Options { params: [Pair { name: "p", value: "a\\tb" }] })?
+            assert got[0u64].name == "a\\tb"
+        }
+        let two: bool = try { c.query_with("SELECT {p:String}, {p:Array(String)}", Options { params: [Pair { name: "p", value: "['\\\\']" }] })?; false } catch { e => e is .Usage(_) }
+        assert two
+        let table: Vec<Name> = c.rows_with<Name>("SELECT name FROM system.{t:Identifier} WHERE name = 'numbers' LIMIT 1", Options { params: [Pair { name: "t", value: "tables" }] })?
+        assert table[0u64].name == "numbers"
+    }
+}
+
+@derive(slaughter.Row)
+priv struct Name { name: str }
+
+test "live: an insert that does not match its table is refused" {
+    provide { std.sys.Host } {
+        let c: Conn = local(false)?
+        defer c.close()
+        c.exec("CREATE OR REPLACE TABLE live_fit (a UInt8, b String) ENGINE = Memory")?
+        let shape: Block = Block.new()
+        for sql in ["SELECT 8::UInt8 AS x, 'y' AS b", "SELECT 300::UInt64 AS a, 'y' AS b", "SELECT 1::UInt8 AS a"] {
+            let d: Conn = local(false)?
+            defer d.close()
+            let b: Block = Block.new()
+            d.query(sql)?
+            assert d.next(mut b)?
+            c.insert("INSERT INTO live_fit VALUES", mut shape)?
+            let refused: bool = try { c.send(b)?; false } catch { e => e is .Usage(_) }
+            assert refused
+            c.finish()?
+        }
+        // The other way round is fine, since columns go by name.
+        let b: Block = Block.new()
+        c.query("SELECT 'y' AS b, 8::UInt8 AS a")?
+        assert c.next(mut b)?
+        let kept: Block = Block { rows: 1u64, columns: [Column.new("b", "String")?, Column.new("a", "UInt8")?] }
+        kept.columns[0u64].push_str("y")
+        kept.columns[1u64].push_u8(8u8)
+        while c.next(mut b)? {}
+        c.insert("INSERT INTO live_fit VALUES", mut shape)?
+        c.send(kept)?
+        c.finish()?
+        let got: Vec<Name> = c.rows<Name>("SELECT concat(toString(a), b) AS name FROM live_fit")?
+        assert got.len() == 1u64 && got[0u64].name == "8y"
+        c.exec("DROP TABLE live_fit")?
+    }
+}
+
+test "live: a dictionary column can be filled again after a read" {
+    provide { std.sys.Host } {
+        let c: Conn = local(false)?
+        defer c.close()
+        c.exec("CREATE OR REPLACE TABLE live_dict (l LowCardinality(String)) ENGINE = Memory")?
+        let b: Block = Block.new()
+        c.query("SELECT toLowCardinality(toString(number)) AS l FROM numbers(3)")?
+        while c.next(mut b)? {}
+        c.insert("INSERT INTO live_dict VALUES", mut b)?
+        b.columns[0u64].push_str("again")
+        b.rows = 1u64
+        c.send(b)?
+        c.finish()?
+        let got: Vec<Name> = c.rows<Name>("SELECT l AS name FROM live_dict")?
+        assert got[0u64].name == "again"
+        c.exec("DROP TABLE live_dict")?
+    }
+}
+
+test "live: a refused setting ends the connection, other errors do not" {
+    provide { std.sys.Host } {
+        let bad: Vec<Pair> = [Pair { name: "no_such_setting", value: "1" }]
+        let good: Vec<Pair> = [Pair { name: "max_threads", value: "2" }]
+        let odd: Vec<Pair> = [Pair { name: "max_threads", value: "many" }]
+        for (settings, sql, alive) in [(bad, "SELECT 1", false), (odd, "SELECT 1", false), (good.clone(), "SELECT nope", true), (good, "SELECT throwIf(number = 9) FROM numbers(10)", true)] {
+            let c: Conn = local(false)?
+            defer c.close()
+            let b: Block = Block.new()
+            c.query_with(sql, Options { settings: settings.clone() })?
+            let code: u32 = try { while c.next(mut b)? {}; 0u32 } catch { e => code_of(e) }
+            assert code != 0u32
+            assert (c.state is .Ready) == alive
+            if alive { c.exec("SELECT 1")? }
+        }
+    }
+}
+
+test "live: a struct that does not fit fails without rows too" {
+    provide { std.sys.Host } {
+        let c: Conn = local(false)?
+        defer c.close()
+        let refused: bool = try { let _ = c.rows<One>("SELECT 'wrong' AS v WHERE 0")?; false } catch { e => e is .Usage(_) }
+        assert refused
+        assert c.rows<One>("SELECT 1::UInt64 AS v WHERE 0")?.len() == 0u64
+        // An empty tuple takes a byte of its own on the wire, so it must not be guessed at.
+        let why: str = try { c.exec("SELECT tuple() AS t, 3 AS n")?; "" } catch { e => std.text.show(e) }
+        assert why.contains("empty tuple")
+    }
+}
+
+priv fn both(p: Pool) needs { Dial } fails { Error } {
+    let a: Lease = p.acquire()?
+    defer p.release(move a)
+    let b: Lease = p.acquire()?
+    defer p.release(move b)
+}
+
+test "live: a pool closes idle connections it is not using" {
+    provide { std.sys.Host } {
+        let p: Pool = Pool.new(PoolConfig { conn: Config { port: 19_000u16 }, size: 2u64, idle_ms: 200u64 })?
+        defer p.close()
+        both(p)?
+        assert p.stats().idle == 2u64
+        std.sys.Clock.sleep(std.time.millis(120))
+        lend(p, "SELECT 1", false)?
+        std.sys.Clock.sleep(std.time.millis(120))
+        lend(p, "SELECT 1", false)?
+        assert p.stats().idle == 1u64
+    }
+}
+
+test "live: an unknown name inside a query does not end the connection" {
+    provide { std.sys.Host } {
+        let c: Conn = Conn.open(Config { port: 19_000u16, json: true })?
+        defer c.close()
+        let code: u32 = try { c.exec("SELECT getSetting('does_not_exist')")?; 0u32 } catch { e => code_of(e) }
+        assert code == 115u32
+        c.exec("SELECT 1")?
+    }
+}

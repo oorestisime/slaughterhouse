@@ -24,7 +24,7 @@ for v in c.rows<Visit>("SELECT * FROM visits LIMIT 10")? {
 - **Fast.** Beats or matches the C++, Go and Rust clients in [11 of 12 benchmarks](#benchmarks), and uses the least CPU of them all against ClickHouse Cloud.
 - **Rows become structs.** Derive `Row`, and columns land in fields by name, with the types checked.
 - **Pooling that can't leak.** Forget to return a connection and your program doesn't compile.
-- **Correct.** 156 checks match ClickHouse's own client, byte for byte.
+- **Correct.** 168 checks match ClickHouse's own client, byte for byte.
 - **Tough.** Over 10,000 corrupted server responses. Zero crashes, zero hangs.
 
 ## Quick start
@@ -37,7 +37,7 @@ Package {
     entry: "app.main"
     deps: [Dep {
         name: "slaughter"
-        source: .Git { url: "https://github.com/oorestisime/slaughterhouse", tag: "v0.0.1" }
+        source: .Git { url: "https://github.com/oorestisime/slaughterhouse", tag: "v0.0.2" }
         caps: [.Clock, .Fs, .Net, .Random]
     }]
     grants: [
@@ -57,7 +57,7 @@ blood run dev.tour.main -- 9000
 
 ### Pass values safely
 
-Use parameters. The server fills them in, so they are never read as SQL.
+Use parameters. The server fills them in, so they are never read as SQL, and arrive exactly as you gave them.
 
 ```rust
 let visits = c.rows_with<Visit>("SELECT * FROM visits WHERE page = {page:String}", slaughter.Options {
@@ -94,7 +94,7 @@ c.send(b)?
 c.finish()?
 ```
 
-Call `send` once per block, then `finish`. If the columns disagree on their number of rows, `send` refuses the block before anything goes out.
+Call `send` once per block, then `finish`. `send` refuses a block whose names, types or row counts don't match the table, before anything goes out.
 
 ### Share connections
 
@@ -162,6 +162,7 @@ Elapsed time is mostly the network's, so there everyone is close.
 | `Option<T>` | `Nullable(T)` |
 | `Vec<T>`, `Vec<(K, V)>` | `Array(T)`, `Map(K, V)` |
 | `(A, B)`, `(A, B, C)` | `Tuple` |
+| `str` | `JSON`, as text |
 | `u16`, `i32` | `Date`, `Date32`: days since 1970 |
 | `u32`, `i64` | `DateTime`, `DateTime64`: seconds or ticks since 1970 |
 | `i8`, `i16` | `Enum8`, `Enum16`: the number |
@@ -169,6 +170,19 @@ Elapsed time is mostly the network's, so there everyone is close.
 | `std.bytes.Bytes` | `String` or any fixed-width type, such as `UUID`: raw bytes |
 
 `LowCardinality(T)` reads as `T`. When a column has another name, say so on the field: `@slaughter.Row(column: "user id")`.
+
+### JSON
+
+Set `json: true` in the `Config`, and `JSON` columns read as text:
+
+```rust
+@derive(slaughter.Row)
+struct Event { id: u64, body: str, user: Option<str> }
+
+let events = c.rows<Event>("SELECT id, body, body.user.name.:String AS user FROM events")?
+```
+
+The server does the parsing, so you can pull single paths out in SQL, like `user` here. ClickHouse writes `1.0` as `1`, so declare a type, as in `JSON(price Float64)`, where that matters. To insert, `push_str` the JSON. The switch changes a server setting, so leave it off for users with `readonly = 1`.
 
 ## TLS
 
@@ -182,7 +196,7 @@ TLS 1.3, with the certificate always checked against `host`. Set `ca_pem` to tru
 
 | Error | Meaning | Connection |
 |---|---|---|
-| `Server` | ClickHouse refused the query, with its code and message | Still good |
+| `Server` | ClickHouse refused the query, with its code and message | Still good, unless it refused a setting |
 | `Usage` | A mistake in the calling code, such as a field of the wrong type | Still good |
 | `Io`, `Protocol` | The network failed, or the server sent nonsense | Close it |
 | `Unsupported` | A type or feature we can't read | Close it |
@@ -191,7 +205,7 @@ Retries are yours to decide.
 
 ## Not yet
 
-- `JSON`, `Variant`, `Dynamic` and `AggregateFunction` columns
+- `Variant`, `Dynamic` and `AggregateFunction` columns
 - ZSTD
 - Inserting from structs
 - Failover between hosts
