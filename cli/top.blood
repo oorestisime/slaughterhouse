@@ -2,7 +2,7 @@
 /// `recent.blood` has its other view.
 namespace terminal_client
 
-pub struct TopOptions { every_ns: u64, values: bool, text: bool, once: bool, look: Look, recent: bool = false }
+pub struct TopOptions { every_ns: u64, values: bool, text: bool, once: bool, look: Look, recent: bool = false, filter: str = "" }
 
 @derive(slaughter.Row)
 pub struct Process {
@@ -58,6 +58,9 @@ pub struct Top {
     memories: Vec<f64> = [],
     looks: u64 = 0,
     recent: Recent = Recent {},
+    filter: Filter = Filter {},
+    /// The filter while it is being written.
+    typing: Option<str> = .None,
     /// Queries started since the server did, when that was read, and how many a second since.
     started: u64 = 0,
     started_ns: u64 = 0,
@@ -127,7 +130,7 @@ priv fn Top.look(mut t: Top, mut s: Session) needs { slaughter.Dial } {
     let bad: Option<slaughter.Error> = try {
         if !s.conn.ready() { s.reopen()? }
         if t.options.recent {
-            t.recent.look(mut s, t.options)?
+            t.recent.look(mut s, t.options, t.filter)?
             t.looks += 1
             return
         }
@@ -150,7 +153,9 @@ priv fn Top.look(mut t: Top, mut s: Session) needs { slaughter.Dial } {
             t.before = move fresh
             t.before_ns = now
         }
-        t.take(move list)
+        let some: Vec<Process> = []
+        for p in list { if t.filter.fits(p) { some.push(p.clone()) } }
+        t.take(move some)
         if !soon { t.pulse() }
         .None
     } catch { e => .Some(e) }
@@ -278,7 +283,7 @@ priv fn Top.head(t: Top, width: u64, height: u64, mut out: Vec<str>) {
     if note != "" { under[rows - 1] = paint(cut_to("  ${visible(note, false)}", width), "1;${RUST}", color) }
     for l in under { out.push(l.clone()) }
     if t.options.recent {
-        out.push(t.recent.summary(width, color))
+        out.push(t.recent.summary(t.filter, width, color))
         if height >= 20 { out.push("") }
         return
     }
@@ -296,6 +301,7 @@ priv fn Top.head(t: Top, width: u64, height: u64, mut out: Vec<str>) {
         l.put("   ${t.merges.len()}", "1")
         l.put(if t.merges.len() == 1 { " merge" } else { " merges" }, DIM)
     }
+    if t.filter.text != "" { l.put("   only ", DIM); l.put(visible(t.filter.text, false), "1;${RUST}") }
     out.push(l.end())
     if height >= 20 { out.push("") }
 }
@@ -310,9 +316,9 @@ pub fn Top.lines(t: Top, width: u64, height: u64) -> Vec<str> {
     let out: Vec<str> = []
     let (n, memory, rate) = t.sums()
     if once && t.options.recent {
-        out.push(paint(cut_to("${t.title}   ${t.recent.summary(200, false).trim()}", width), "1", color))
+        out.push(paint(cut_to("${t.title}   ${t.recent.summary(t.filter, 200, false).trim()}", width), "1", color))
         out.push("")
-        t.recent.table(t.options, width, 50, mut out)
+        t.recent.table(t.options, t.filter, width, 50, mut out)
         return out
     }
     if once {
@@ -328,7 +334,7 @@ pub fn Top.lines(t: Top, width: u64, height: u64) -> Vec<str> {
     let bar: u64 = if !text { std.num.min<u64>(24, if width > 96 { width - 88 } else { 0 }) } else if width >= 100 { 8 } else { 0 }
     let margin: str = if once { "" } else { "  " }
     if t.options.recent {
-        if t.open && t.recent.held is .Some(x) { t.scrolled(t.recent.details(x, t.options, width), room + 1, mut out) } else if t.note == "" { t.recent.table(t.options, width, room, mut out) }
+        if t.open && t.recent.held is .Some(x) { t.scrolled(t.recent.details(x, t.options, width), room + 1, mut out) } else if t.note == "" { t.recent.table(t.options, t.filter, width, room, mut out) }
     } else if t.open {
         t.details(width, room + 1, mut out)
     } else {
@@ -356,7 +362,7 @@ pub fn Top.lines(t: Top, width: u64, height: u64) -> Vec<str> {
             if text { l.put("  ", ""); l.sql(one_line(p.query)) }
             out.push(l.end())
         }
-        if t.list.len() == 0 && t.note == "" { out.push(paint("${margin}${if once { "Nothing is running." } else { "The floor is clean: nothing is running. Tab shows what just finished." }}", DIM, color)) }
+        if t.list.len() == 0 && t.note == "" { out.push(paint("${margin}${if t.filter.text != "" { "Nothing like that is running." } else if once { "Nothing is running." } else { "The floor is clean: nothing is running. Tab shows what just finished." }}", DIM, color)) }
     }
     if merge_rows > 0 {
         if !once { while out.len() + merge_rows + 1 < height { out.push("") } } else { out.push("") }
@@ -384,12 +390,21 @@ pub fn Top.lines(t: Top, width: u64, height: u64) -> Vec<str> {
         out.push(l.end())
         return out
     }
+    if t.typing is .Some(what) {
+        let l = Strip.new(width, color, BADGE)
+        l.put("  Only: ${visible(what, false)}▏", "")
+        l.put("   ${FILTER_HELP}   enter apply   esc clear", "")
+        out.push(l.end())
+        return out
+    }
     let past = t.options.recent
     let keys: Vec<(str, str)> = [("q", "quit"), ("tab", if past { "running now" } else { "recent queries" }), ("↑↓", "choose"), ("enter", if t.open { "back" } else { "details" })]
     if text && !past && !(t.ended != "" && t.ended == t.chosen) { keys.push(("k", "kill")) }
+    keys.push(("/", "filter"))
+    if past { keys.push(("f", if t.filter.errors { "slow" } else if t.filter.slower is .Some(_) { "all" } else { "errors" })) }
     if past { keys.push(("w", "last ${window_text(t.recent.window)}")) }
     keys.push(("s", "by ${if past { match t.recent.by { .Load => "load", .Runs => "runs", .Slow => "p95", .Errors => "errors" } } else { match t.sort { .Time => "time", .Memory => "memory", .Rows => "rows/s" } }}"))
-    if text { keys.push(("v", if t.options.values { "hide values" } else { "show values" })) }
+    if text { keys.push(("v", if t.options.values { "hide values" } else { "values" })) }
     keys.push(("space", if t.paused { "go on" } else { "pause" }))
     let l = Strip.new(width, color, "")
     for k in keys { l.put("  ${k.0}", FRESH); l.put(" ${k.1} ", DIM) }
@@ -496,6 +511,7 @@ pub fn run_top(mut s: Session, move o: TopOptions) needs { Shell, Screen } fails
     let t = Top { title: "${visible(s.cfg.host, false)}  ClickHouse ${s.conn.server.major}.${s.conn.server.minor}", options: move o }
     t.recent.cloud = s.cfg.host.ends_with(".clickhouse.cloud")
     t.recent.wide = t.recent.cloud
+    t.filter = Filter.of(t.options.filter)
     if t.options.once {
         t.look(mut s)
         if t.note != "" { fail .Usage(t.note.clone()) }
@@ -559,6 +575,17 @@ pub fn read_keys(mut host: terminal.Host, mut keys: terminal.InputStream, mut pe
     n >= 0
 }
 
+/// Shows only what fits `text`.
+priv fn Top.narrow(mut t: Top, text: str, mut s: Session) needs { slaughter.Dial } {
+    t.typing = .None
+    t.filter = Filter.of(text)
+    t.open = false
+    t.chosen = ""
+    t.recent.chosen = ""
+    t.note = ""
+    t.look(mut s)
+}
+
 /// Handles a key that means something else among the recent queries. False if it does not.
 priv fn Top.recent_key(mut t: Top, code: u32, mut s: Session) -> bool needs { slaughter.Dial } {
     let at = t.recent.position()
@@ -570,6 +597,7 @@ priv fn Top.recent_key(mut t: Top, code: u32, mut s: Session) -> bool needs { sl
             t.scroll = 0
             if t.open { t.open = false } else if at < n { t.recent.held = .Some(t.recent.list[at].clone()); t.recent.chosen = t.recent.list[at].id.clone(); t.open = true }
         }
+        'f' => { let f = t.filter.next(); t.narrow(f.text, mut s) }
         'w' => { t.recent.window = match t.recent.window { 60 => 300, 300 => 900, 900 => 3600, _ => 60 }; t.look(mut s) }
         's' => { t.recent.by = match t.recent.by { .Load => .Runs, .Runs => .Slow, .Slow => .Errors, .Errors => .Load }; t.look(mut s) }
         'k' => {}
@@ -598,6 +626,22 @@ priv fn Top.key(mut t: Top, code: u32, mods: u8, mut s: Session) -> bool needs {
         }
         return false
     }
+    if t.typing is .Some(what) {
+        let now = what.clone()
+        match code {
+            x if x == terminal.KEY_ENTER => t.narrow(now, mut s),
+            x if x == terminal.KEY_ESCAPE => t.narrow("", mut s),
+            x if x == terminal.KEY_BACKSPACE => { let n = prev_char(now, now.len()); t.typing = .Some(now[0..n].clone()) }
+            _ => if (code >= 32 && code < 0xe000 || code > 0xf8ff && code < 0x110000) && now.len() < 200 {
+                let b = std.bytes.Bytes.new()
+                let _ = b.push_scalar(code)
+                t.typing = .Some("${now}${b.into_str_lossy()}")
+            }
+        }
+        return false
+    }
+    if code == '/' { t.typing = .Some(if t.filter.text == "" { "" } else { "${t.filter.text} " }); return false }
+    if code == terminal.KEY_ESCAPE && !t.open && t.filter.text != "" { t.narrow("", mut s); return false }
     if code == terminal.KEY_TAB {
         t.options.recent = !t.options.recent
         t.open = false
@@ -633,7 +677,7 @@ priv fn Top.key(mut t: Top, code: u32, mods: u8, mut s: Session) -> bool needs {
             if !t.options.values {
                 for i in 0..t.list.len() { t.list[i].query = "" }
                 for i in 0..t.recent.list.len() { t.recent.list[i].query = "" }
-                if t.recent.held is .Some(h) { let bare = h.clone(); bare.query = ""; t.recent.held = .Some(bare) }
+                if t.recent.held is .Some(h) { let bare = h.clone(); bare.query = ""; bare.message = ""; t.recent.held = .Some(bare) }
             }
             t.look(mut s)
         }

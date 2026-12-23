@@ -66,6 +66,18 @@ It tells CSV, TSV and JSON apart by itself, and notices a first line with column
 - **Running now** has every query at this moment, with its memory, speed and progress, and the merges. `k` stops a query. One that you have chosen stays on the screen when it ends.
 - **Recent queries** has what finished in the last minute, by the shape of the query: runs a second, errors, median and 95th percentile time, and its share of all the time spent. Queries of a few milliseconds only show up here. `w` looks further back, up to an hour. `--recent` starts with this view.
 
+`/` narrows either view, and `--filter` does the same from the start:
+
+| Filter | Shows |
+| --- | --- |
+| `events` | queries with that word, or from a user with it in the name |
+| `-insert` | queries without it |
+| `user:grafana` | one user's queries |
+| `>500ms`, `>2s`, `>1m` | runs that took at least that long |
+| `errors` | runs that failed, with the name of the last error |
+
+They combine: `user:grafana -now64 >1s`. All numbers then count only the runs that fit. Among recent queries, `f` goes from everything to errors to slow ones and back.
+
 Enter shows a query in full and `s` changes the order. Values in queries are replaced by `?` on the server, so nobody's email ends up on your screen; `v` or `--values` shows them. `--no-text` leaves out queries altogether, along with the key that stops them. `--once` prints one look and ends.
 
 It reads four tables, and this user can do nothing else:
