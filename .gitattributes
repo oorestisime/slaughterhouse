@@ -1,0 +1,3 @@
+# GitHub does not know Blood, so without this it calls the project Python.
+bench/** linguist-vendored
+scripts/** linguist-vendored
