@@ -50,6 +50,36 @@ test "live: the connection survives server errors and cancelling" {
     }
 }
 
+test "live: a long query can be watched and stopped before it has any rows" {
+    provide { std.sys.Host } {
+        for compress in [false, true] {
+            let c: Conn = local(compress)?
+            defer c.close()
+            let b: Block = Block.new()
+            c.query("SELECT count() FROM numbers(1000000000000) WHERE sipHash64(number) = 1")?
+            let waited: bool = false
+            let last: u64 = 0u64
+            while c.progress.rows < 10_000_000u64 {
+                let s: Step = c.step(mut b, 1u64)?
+                if s is .Waiting { waited = true }
+                assert s is .Waiting | .News
+                assert c.progress.rows >= last
+                last = c.progress.rows
+            }
+            assert waited && c.progress.bytes == c.progress.rows * 8u64
+            c.stop()?
+            while !(c.step(mut b, 1_000u64)? is .End) {}
+            c.query("SELECT number FROM numbers(200000)")?
+            assert c.progress.rows == 0u64
+            let rows: u64 = 0u64
+            loop {
+                match c.step(mut b, 1_000u64)? { .Rows => rows = rows + b.rows, .End => break, _ => {} }
+            }
+            assert rows == 200_000u64 && c.ready()
+        }
+    }
+}
+
 test "live: building rows for an insert" {
     provide { std.sys.Host } {
         for compress in [false, true] {
