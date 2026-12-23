@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Checks `slaughter schema` with bin/slaughter against a server: what it shows of many kinds of tables, to whom, and at what cost.
-Usage: cli-schema.py [PORT]. Needs a user that may create databases, users and row policies."""
+Usage: cli-schema.py [PORT]. To check users with few rights, it has to be allowed to create one."""
 import atexit, os, subprocess, sys
 
 PORT = sys.argv[1] if len(sys.argv) > 1 else "9000"
@@ -16,10 +16,10 @@ def theirs(sql):
 # Names of our own, so that nothing of yours is touched.
 D = f"schema_py_{os.getpid()}_{os.urandom(4).hex()}"
 FEW, MANY, EMPTY, USER = D, D + "_many", D + "_empty", D + "_user"
+users = subprocess.run(THEIRS + [f"CREATE USER {USER} IDENTIFIED WITH no_password SETTINGS readonly = 1"], capture_output=True).returncode == 0
 def drop():
-    theirs(f"DROP USER IF EXISTS {USER}")
-    for t in ("hidden", "visits"):
-        theirs(f"DROP ROW POLICY IF EXISTS {USER} ON {FEW}.{t}; DROP ROW POLICY IF EXISTS {USER}_all ON {FEW}.{t}")
+    if users:
+        theirs(f"DROP USER {USER}; DROP ROW POLICY IF EXISTS {USER} ON {FEW}.hidden; DROP ROW POLICY IF EXISTS {USER}_all ON {FEW}.hidden")
     for d in (FEW, MANY, EMPTY):
         theirs(f"DROP DATABASE IF EXISTS {d}")
 atexit.register(drop)
@@ -55,7 +55,8 @@ INSERT INTO {FEW}.users SELECT number, 'a@b.c', 1700000000, 1, NULL, ['x', 'it\\
 INSERT INTO {FEW}.hidden SELECT number, 'x' FROM numbers(20000000);""")
 theirs(";".join(f"CREATE TABLE {MANY}.t{i} (a UInt8, b String) ENGINE = {'MergeTree ORDER BY a' if i % 2 else 'Memory'}" for i in range(500)))
 theirs(f"INSERT INTO {MANY}.t77 SELECT number, 'x' FROM numbers(1000)")
-theirs(f"""CREATE USER {USER} IDENTIFIED WITH no_password SETTINGS readonly = 1; GRANT SELECT(user_id, city) ON {FEW}.visits TO {USER}; GRANT SELECT ON {FEW}.hidden TO {USER};
+if users:
+    theirs(f"""GRANT SELECT(user_id, city) ON {FEW}.visits TO {USER}; GRANT SELECT ON {FEW}.hidden TO {USER};
 CREATE ROW POLICY {USER} ON {FEW}.hidden USING s = 'y' TO {USER}; CREATE ROW POLICY {USER}_all ON {FEW}.hidden USING 1 TO ALL EXCEPT {USER};""")
 
 V = f"{FEW}.visits"
@@ -87,15 +88,20 @@ check(f"{FEW}.zz*", ["no table"], code=1)
 check(f"{FEW}.x'y", ["there is no table"], code=1)
 check(f"--examples {FEW}", ["one table"], code=1)
 # Few rights, and no settings.
-check(f"--examples {V}", ["user_id UInt64", "city LowCardinality(String)", "e.g. 'Athens'"], ["-u", USER], never=["day Date", "raw String"])
-check(FEW, [f"{V}  "], ["-u", USER], never=[f"{FEW}.users"])
-check(f"{FEW}.users", ["there is no table"], ["-u", USER], code=1)
-check(f"--examples {FEW}.hidden", ["sorted by (id)", "no examples"], ["-u", USER], code=1)
+if users:
+    check(f"--examples {V}", ["user_id UInt64", "city LowCardinality(String)", "e.g. 'Athens'"], ["-u", USER], never=["day Date", "raw String"])
+    check(FEW, [f"{V}  "], ["-u", USER], never=[f"{FEW}.users"])
+    check(f"{FEW}.users", ["there is no table"], ["-u", USER], code=1)
+    check(f"--examples {FEW}.hidden", ["sorted by (id)", "no examples"], ["-u", USER], code=1)
+else:
+    print("not checked: users with few rights, as this server lets nobody create one")
 # The examples of a large table come from a few rows.
 check(f"--examples {FEW}.hidden", ["20.0M rows", "e.g. 0, 1, 2"])
 theirs("SYSTEM FLUSH LOGS")
-read = theirs(f"SELECT max(read_rows) FROM system.query_log WHERE type = 'QueryFinish' AND user != '{USER}' AND query LIKE '%AS row FROM `{FEW}`.`hidden`%' AND query NOT LIKE '%query_log%'")
-if not 0 < int(read) < 100000: failed += 1; print("FAILED: examples read", read)
+# Not every server keeps a log of queries.
+if theirs("EXISTS system.query_log") == "1\n":
+    read = theirs(f"SELECT max(read_rows) FROM system.query_log WHERE type = 'QueryFinish' AND user != '{USER}' AND query LIKE '%AS row FROM `{FEW}`.`hidden`%' AND query NOT LIKE '%query_log%'")
+    if not 0 < int(read) < 100000: failed += 1; print("FAILED: examples read", read)
 
 print("all good" if not failed else f"{failed} failed")
 sys.exit(failed > 0)
