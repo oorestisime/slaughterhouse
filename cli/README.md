@@ -105,8 +105,15 @@ It tells CSV, TSV and JSON apart by itself, and notices a first line with column
 | `user:grafana` | one user's queries |
 | `>500ms`, `>2s`, `>1m` | runs that took at least that long |
 | `errors` | recent runs that failed, with the name of the last error |
+| `agents` or `agent` | what AI agents run |
+| `agent:claude` | one agent, by a part of its name |
+| `-agent` | everything that is not from an agent |
 
 They combine: `user:grafana -now64 >1s`. All numbers then count only the runs that fit. Among recent queries, `f` goes from everything to errors to slow ones and back.
+
+Queries from AI agents carry the agent's name, as they run `slaughter --agent claude` or set `SLAUGHTER_AGENT`. Once there is one, both views have a column for it, and a query that an agent and a person both run is two rows among the recent ones. `slaughter top --filter agents` shows what agents are doing to your server. The name is what the client says it is, so it is a label, not proof.
+
+`agent`, `agents`, `error` and `errors` are filters, not words to look for. To find them in a query, leave out the first letter: `gent`, `rror`.
 
 Enter shows a query in full and `s` changes the order. Values in queries are replaced by `?` on the server, so nobody's email ends up on your screen; `v` or `--values` shows them. Where a query has a syntax error, its whole text is held back, as nobody can tell which part is a value. `--no-text` leaves out queries altogether, along with the key that stops them. `--once` prints one look and ends.
 
