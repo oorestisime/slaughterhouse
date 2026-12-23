@@ -65,7 +65,7 @@ pub fn Scope.sql(t: Scope, d: str, n: str) -> str {
     "${from}${if t.like { " AND ${n} LIKE {schema_nl:String}" } else { "" }}${if t.whole.contains(".inner") { "" } else { " AND NOT startsWith(${n}, '.inner')" }}"
 }
 
-priv fn Scope.options(t: Scope, s: Session) -> slaughter.Options {
+pub fn Scope.options(t: Scope, s: Session) -> slaughter.Options {
     let o = s.options("")
     for (name, value) in [("schema_w", t.whole.clone()), ("schema_d", t.database.clone()), ("schema_n", t.name.clone()), ("schema_dl", like_text(t.database)), ("schema_nl", like_text(t.name))] { o.params.push(slaughter.Pair { name: name.clone(), value: value.clone() }) }
     o
@@ -128,8 +128,8 @@ pub fn written_to(sql: str) -> str {
     ""
 }
 
-/// The indexes and projections among the columns of a CREATE statement.
-pub fn extras(sql: str) -> Vec<str> {
+/// What is between the parentheses of a CREATE statement: columns, indexes and the like.
+pub fn items(sql: str) -> Vec<str> {
     let out: Vec<str> = []
     let depth: u64 = 0
     let from: Option<u64> = .None
@@ -137,12 +137,17 @@ pub fn extras(sql: str) -> Vec<str> {
     for i in 0..ps.len() {
         let p = ps[i]
         let b: u8 = if p.kind is .Other { sql.byte(p.from) } else { 0 }
+        // Without a list of columns, those are the parentheses of a query or an engine.
+        if depth == 0 && (word_is(sql, p, "AS") || word_is(sql, p, "ENGINE")) && !(i > 0 && sql.byte(ps[i - 1].from) == '.') { break }
         if depth == 1 && (b == ',' || b == ')') { if from is .Some(a) { out.push(sql[a..p.from].trim().clone()) }; from = .None }
         if b == '(' { depth += 1 } else if b == ')' && depth > 0 { depth -= 1; if depth == 0 { break } }
-        if depth == 1 && (b == '(' || b == ',') && i + 1 < ps.len() && (word_is(sql, ps[i + 1], "INDEX") || word_is(sql, ps[i + 1], "PROJECTION")) { from = .Some(ps[i + 1].from) }
+        if depth == 1 && (b == '(' || b == ',') && i + 1 < ps.len() { from = .Some(ps[i + 1].from) }
     }
     out
 }
+
+/// The indexes and projections among them.
+pub fn extras(sql: str) -> Vec<str> { items(sql).filter({ x => x.starts_with("INDEX ") || x.starts_with("PROJECTION ") }) }
 
 /// `{id:UInt64}` in the query of a view, as `id = UInt64`.
 priv fn view_params(sql: str) -> str {
@@ -181,24 +186,29 @@ priv fn key_text(key: str) -> str {
 }
 
 /// `ReplacingMergeTree(updated)`, as the server has it. For a materialized view, of what it keeps its rows in.
-priv fn TableInfo.made_engine(t: TableInfo) -> str {
-    let e = clause(t.made, "ENGINE", "")
+priv fn made_engine(made: str) -> str {
+    let e = clause(made, "ENGINE", "")
     if e.starts_with("= ") { e[2..e.len()].clone() } else { e }
+}
+
+/// The kind of table, given its engine and the statement that creates it.
+priv fn engine_of(engine: str, sql: str) -> str {
+    let made = made_engine(sql)
+    if engine == "MaterializedView" { return if made == "" { engine.clone() } else { "MaterializedView of ${engine_text(made)}" } }
+    engine_text(if engine.ends_with("MergeTree") && made != "" { made } else { engine })
 }
 
 /// The line with the name.
 priv fn TableInfo.title(t: TableInfo, name: str, color: bool) -> str {
-    let made = t.made_engine()
-    let engine: str = if t.engine == "MaterializedView" { if made == "" { t.engine.clone() } else { "MaterializedView of ${engine_text(made)}" } } else { engine_text(if t.engine.ends_with("MergeTree") && made != "" { made } else { t.engine }) }
     let much = rows_and_size(t)
-    "${paint(name, "1;${BLOOD}", color)}  ${visible(engine, false)}${if much != "" { "  ${much}" } else { "" }}"
+    "${paint(name, "1;${BLOOD}", color)}  ${visible(engine_of(t.engine, t.made), false)}${if much != "" { "  ${much}" } else { "" }}"
 }
 
 priv fn note(s: str, most: u64, color: bool) -> str { if s == "" { "" } else { "  ${paint("-- ${cut_to(one_line(s), most)}", DIM, color)}" } }
 
 /// How the rows are laid out, or where they come from.
 priv fn TableInfo.layout(t: TableInfo, cols: Vec<ColumnInfo>, most: u64, color: bool) -> Vec<str> {
-    let made = t.made_engine()
+    let made = made_engine(t.made)
     let args = type_args(made)
     let out: Vec<str> = []
     if made.contains("MergeTree") && t.engine == "MaterializedView" || t.engine.ends_with("MergeTree") {

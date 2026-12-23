@@ -1,6 +1,6 @@
 # slaughter
 
-A small ClickHouse client for the terminal: queries, inserts from files and pipes, a prompt with completion, tables and columns at a glance, and a live view of what the server is doing. One file of a little over 3 MB, ready in a millisecond. [AI agents](#ai-agents) can use it safely too.
+A small ClickHouse client for the terminal: queries, inserts from files and pipes, a prompt with completion, tables and columns at a glance, a comparison of two servers, and a live view of what the server is doing. One file of a little over 3 MB, ready in a millisecond. [AI agents](#ai-agents) can use it safely too.
 
 <div align="center"><img src="../docs/prompt.png" alt="The slaughter prompt: a dripping red logo, a coloured query with its result, an error that names the right column, and a list of columns to complete." width="820"></div>
 
@@ -101,6 +101,41 @@ The biggest tables come first. Above 30 tables, each gets one line without its c
 `--examples` adds up to three values to each column of one table. They are real values, maybe of real people, so it is off unless you ask. They come from the first 100 rows the server finds, and it gives up early where a row policy hides nearly everything, so this is cheap on a table of any size.
 
 A user sees the tables and columns they may read, and needs no other rights; `readonly = 1` is fine. The definition of a view is shown as it is, so a password that someone wrote into one is too.
+
+## Compare two servers
+
+`slaughter diff` shows how the tables of two [saved connections](#saved-connections) differ. It only reads.
+
+```console
+$ slaughter diff dev prod
+dev is shop_dev on localhost:9000, prod is shop on abc.eu-west-1.aws.clickhouse.cloud:9440
+
+visits
+  column city
+    dev   LowCardinality(String)
+    prod  String
+  sorted by
+    dev   user_id, time
+    prod  user_id
+  only in dev: column referrer String DEFAULT ''
+
+Only in dev: signups
+Only in prod: visits_old
+
+1 table differs, 2 only on one side, 11 the same
+```
+
+```sh
+slaughter diff dev prod visits     # one table
+slaughter diff dev prod 'vis*'     # tables that match
+slaughter diff dev prod 'logs.*'   # another database than the ones the connections name
+```
+
+It compares columns with their types, defaults, codecs and TTLs, and their order; engines, sort keys, partitions, indexes, projections, constraints and settings; the queries of views; and dictionaries. The same table counts as the same if it is a `MergeTree` here and a `SharedMergeTree` on ClickHouse Cloud, if the two databases have different names, or if two versions of ClickHouse write it down differently.
+
+It leaves out what is not about the shape of the data: comments, who a view runs as, which disks a table is on, and where dictionaries and tables such as `Kafka`, `URL` or `Distributed` get their rows.
+
+The exit code is 0 if all is the same, 1 if something differs and 2 if it could not compare, so it can stop a deployment. Both users need `SELECT` on the tables. A table that one of them cannot see at all looks like one that is not there.
 
 ## Query
 

@@ -1,0 +1,231 @@
+/// `slaughter diff dev prod`: how the tables of two saved connections differ. It reads the statements
+/// that create them, once from each server, and leaves out what depends on where a server runs.
+namespace terminal_client
+
+@derive(slaughter.Row)
+priv struct Made { name: str, engine: str, made: str, query: str }
+
+/// Something that a table can have in common with its counterpart: a column, an index, its sort key.
+@derive(Eq, Show)
+pub struct Fact { what: str, text: str }
+
+pub struct Outline { name: str, facts: Vec<Fact>, columns: Vec<str> }
+
+/// One of the two servers.
+priv struct Side { name: str, place: str, zone: str, tables: Vec<Outline>,
+    /// Tables whose statement this user may not see.
+    hidden: Vec<str> }
+
+/// Differences of one table when there are several, and lines after which only names follow.
+priv const EACH: u64 = 30
+priv const MOST: u64 = 500
+
+/// `text` without what may differ for the same table: the name of its own database, as the two can have
+/// different ones, and the version of an aggregate's state, which only newer servers write down.
+pub fn plain(text: str, db: str) -> str {
+    let ps = pieces(text)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < ps.len() {
+        let p = ps[i]
+        let word = text[p.from..p.to]
+        let dot = i + 1 < ps.len() && text.byte(ps[i + 1].from) == '.'
+        let after = i > 0 && text.byte(ps[i - 1].from) == '.'
+        if dot && !after && (p.kind is .Word && word == db || p.kind is .Quoted && unquote(word) == db) { i += 2; continue }
+        // As in dictGet('shop.names', ...).
+        if p.kind is .Text && word.starts_with("'${db}.") { out.push_byte('\''); out.push_str(word[db.len() + 2..word.len()]); i += 1; continue }
+        out.push_str(word)
+        i += 1
+        // AggregateFunction(1, uniq, UInt64)
+        if p.kind is .Word && word == "AggregateFunction" && i + 3 < ps.len() && text.byte(ps[i].from) == '(' && ps[i + 1].kind is .Number && text.byte(ps[i + 2].from) == ',' {
+            out.push_byte('(')
+            i += if ps[i + 3].kind is .Space { 4 } else { 3 }
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// A column or dictionary attribute without its comment.
+priv fn without_comment(s: str) -> str {
+    let ps = solid(s)
+    let depth: u64 = 0
+    for i in 0..ps.len() {
+        if ps[i].kind is .Other { if s.byte(ps[i].from) == '(' { depth += 1 } else if s.byte(ps[i].from) == ')' && depth > 0 { depth -= 1 } }
+        if depth == 0 && word_is(s, ps[i], "COMMENT") && i + 1 < ps.len() && ps[i + 1].kind is .Text { return "${s[0..ps[i].from].trim()}${s[ps[i + 1].to..s.len()]}" }
+    }
+    s.clone()
+}
+
+/// When a refreshable view runs, as in `EVERY 1 HOUR APPEND`.
+priv fn refreshed(made: str) -> str {
+    let s = clause(made, "REFRESH", "")
+    for p in solid(s) { if word_is(s, p, "TO") || word_is(s, p, "ENGINE") || word_is(s, p, "EMPTY") || s.byte(p.from) == '(' { return s[0..p.from].trim().clone() } }
+    s
+}
+
+/// What there is to compare. What is not here is not compared: comments, the size of anything, where
+/// other tables and dictionaries get their rows, who a view runs as and which disks a table is on.
+pub fn outline_of(name: str, engine: str, made: str, query: str, db: str) -> Outline {
+    let t = Outline { name: name.clone(), facts: [], columns: [] }
+    let kind = engine_of(engine, made)
+    // Some versions write SummingMergeTree(n), others SummingMergeTree((n)).
+    if find(kind, "(", 0) is .Some(at) { let args = key_text(kind[at + 1..kind.len() - 1].clone()); kind = "${kind[0..at].clone()}(${args})" }
+    t.facts.push(Fact { what: "engine", text: kind.clone() })
+    let sorted = key_text(clause(made, "ORDER", "BY"))
+    let primary = key_text(clause(made, "PRIMARY", "KEY"))
+    let partition = key_text(clause(made, "PARTITION", "BY"))
+    for (what, text) in [
+        ("sorted by", sorted.clone()), ("primary key", if primary == sorted { "" } else { primary }), ("partition by", partition), ("sample by", clause(made, "SAMPLE", "BY")), ("TTL", clause(made, "TTL", "")),
+        ("layout", key_text(clause(made, "LAYOUT", ""))), ("lifetime", key_text(clause(made, "LIFETIME", ""))), ("range", key_text(clause(made, "RANGE", ""))),
+        ("refresh", refreshed(made)), ("writes to", written_to(made)),
+    ] { t.facts.push(Fact { what: what.clone(), text: plain(text, db) }) }
+    for i in items(made) {
+        let ps = solid(i)
+        if ps[0].kind is .Quoted {
+            let column = unquote(i[0..ps[0].to])
+            t.facts.push(Fact { what: "column ${name_text(column, true)}", text: plain(without_comment(i[ps[0].to..i.len()].trim()), db) })
+            t.columns.push(move column)
+        } else if ps.len() > 1 { t.facts.push(Fact { what: "${i[0..ps[0].to]} ${i[ps[1].from..ps[1].to]}", text: plain(i[ps[1].to..i.len()].trim(), db) }) }
+    }
+    // Those of others say where a stream comes from.
+    if kind.contains("MergeTree") || engine == "MaterializedView" {
+        for x in type_args("(${clause(made, "SETTINGS", "")})") {
+            let at = find(x, " = ", 0) ?? x.len()
+            if x == "index_granularity = 8192" || at == x.len() || x[0..at] == "storage_policy" || x[0..at] == "disk" { continue }
+            t.facts.push(Fact { what: "setting ${x[0..at]}", text: plain(x[at + 3..x.len()], db) })
+        }
+    }
+    t.facts.push(Fact { what: "query", text: plain(query, db) })
+    t
+}
+
+/// Two long texts from a little before the place where they part.
+pub fn parted(a: str, b: str) -> (str, str) {
+    if a.len() <= 200 && b.len() <= 200 { return (a.clone(), b.clone()) }
+    let same: u64 = 0
+    while same < a.len() && same < b.len() && a.byte(same) == b.byte(same) { same += 1 }
+    let from: u64 = if same > 40 { same - 40 } else { 0 }
+    while from > 0 && !a.is_char_boundary(from) { from -= 1 }
+    let dots: str = if from > 0 { "…" } else { "" }
+    ("${dots}${cut_to(visible(a[from..a.len()], false), 160)}", "${dots}${cut_to(visible(b[from..b.len()], false), 160)}")
+}
+
+priv fn only(f: Fact, name: str, color: bool) -> str {
+    "  only in ${paint(name, RUST, color)}: ${visible(f.what, false)}${if f.what.starts_with("setting ") { " = " } else { " " }}${cut_to(visible(f.text, false), 200)}"
+}
+
+/// `what` with the text of either side below it.
+priv fn both(what: str, x: str, y: str, names: (str, str), color: bool) -> str {
+    let wide = std.num.max<u64>(names.0.len(), names.1.len())
+    let (l, r) = parted(x, y)
+    let out = "  ${visible(what, false)}"
+    for (name, s) in [(names.0.clone(), l), (names.1.clone(), r)] { out = "${out}\n    ${paint(fit(name, wide, false), RUST, color)}  ${if s == "" { "none" } else { visible(s, false) }}" }
+    out
+}
+
+/// One line or more for everything that differs. Empty if nothing does.
+pub fn differences(a: Outline, b: Outline, names: (str, str), color: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let there: Map<str, u64> = Map.new()
+    for i in 0..b.facts.len() { let _ = there.insert(b.facts[i].what.clone(), i) }
+    let here: Map<str, u64> = Map.new()
+    for f in a.facts {
+        let _ = here.insert(f.what.clone(), 0)
+        let i = there.get(f.what) ?? b.facts.len()
+        if i == b.facts.len() { out.push(only(f, names.0, color)) } else if b.facts[i].text != f.text { out.push(both(f.what, f.text, b.facts[i].text, names, color)) }
+    }
+    for f in b.facts { if !here.contains(f.what) { out.push(only(f, names.1, color)) } }
+    // An INSERT without a list of columns goes by their order.
+    let x: Vec<str> = a.columns.filter({ c => there.contains("column ${name_text(c, true)}") })
+    let y: Vec<str> = b.columns.filter({ c => here.contains("column ${name_text(c, true)}") })
+    if x != y { out.push(both("order of columns", std.text.join(x, ", "), std.text.join(y, ", "), names, color)) }
+    out
+}
+
+/// The tables that `what` names on one server, or all in its database.
+priv fn side_of(c: Cli, saved: Saved, t: Scope) -> Side needs { Shell, std.sys.Process } fails { slaughter.Error } {
+    let s = start(c, .Some(saved.clone()), [], false)?
+    defer s.close()
+    let o = t.options(s)
+    let name: str = if t.like { " AND t.name LIKE {schema_nl:String}" } else if t.name != "" { " AND t.name = {schema_n:String}" } else { "" }
+    let found = ask<Made>(mut s, "SELECT toValidUTF8(t.name) AS name, toString(t.engine) AS engine, toValidUTF8(t.create_table_query) AS made, toValidUTF8(t.as_select) AS query FROM system.tables AS t WHERE t.database = ${if t.database == "" { "currentDatabase()" } else { "{schema_d:String}" }}${name} AND NOT startsWith(t.name, '.inner') ORDER BY t.name", o)?
+    let db: str = if t.database == "" { s.cfg.database.clone() } else { t.database.clone() }
+    let side = Side { name: saved.name.clone(), place: visible("${db} on ${s.cfg.host}:${s.cfg.port}", false), zone: "", tables: [], hidden: [] }
+    for x in found {
+        if x.made == "" { side.hidden.push(x.name.clone()); continue }
+        side.tables.push(outline_of(x.name, x.engine, x.made, x.query, db))
+    }
+    for z in ask<Name>(mut s, "SELECT timezone() AS what, toUInt64(0) AS n", s.options(""))? { side.zone = z.what.clone() }
+    side
+}
+
+priv fn many(n: u64, what: str) -> str { "${n} ${what}${if n == 1 { "" } else { "s" }}" }
+
+/// Names in one line, up to a length that is still of use.
+priv fn listed(names: Vec<str>) -> str {
+    let out = ""
+    for i in 0..names.len() {
+        if out.len() > 3000 { return "${out} and ${names.len() - i} more" }
+        out = "${out}${if i > 0 { ", " } else { "" }}${name_text(names[i], false)}"
+    }
+    out
+}
+
+/// Compares and prints. True if everything is the same.
+pub fn run_diff(mut c: Cli, look: Look) -> bool needs { Shell, std.sys.Process } fails { slaughter.Error } {
+    let help = "diff takes two saved connections, and a table if you like, as in: slaughter diff dev prod visits"
+    let _ = c.sql.remove(0) ?? ""
+    let one = take_saved(mut c)? ?? fail .Usage(help)
+    let two = take_saved(mut c)? ?? fail .Usage(help)
+    if one.name == two.name { fail .Usage("${one.name} is the same as ${one.name}. ${help}") }
+    let target = Scope.of(std.text.join(c.sql, " "))
+    if target.database.contains("*") || target.database.contains("%") { fail .Usage("diff compares one database at a time, as in: slaughter diff ${one.name} ${two.name} 'shop.*'") }
+    let sides: Vec<Side> = []
+    for x in [one, two] { sides.push(try { side_of(c, x, target)? } catch { e => fail .Usage("${x.name}: ${explain(e, "")}") }) }
+    let a = sides[0]
+    let b = sides[1]
+    if a.tables.len() + a.hidden.len() + b.tables.len() + b.hidden.len() == 0 {
+        fail .Usage("neither user can see ${if target.whole == "" { "any tables" } else { visible(target.whole, false) }} in ${a.place} and ${b.place}")
+    }
+    let names = (a.name.clone(), b.name.clone())
+    let there: Map<str, u64> = Map.new()
+    for i in 0..b.tables.len() { let _ = there.insert(b.tables[i].name.clone(), i) }
+    let here: Map<str, u64> = Map.new()
+    let (left, right, late): (Vec<str>, Vec<str>, Vec<str>) = ([], [], [])
+    let (same, changed, lines): (u64, u64, u64) = (0, 0, 0)
+    let each: u64 = if a.tables.len() == 1 { 1000 } else { EACH }
+    let out = std.bytes.Bytes.new()
+    out.push_str("${paint(a.name, RUST, look.color)} is ${a.place}, ${paint(b.name, RUST, look.color)} is ${b.place}\n")
+    let skip: Map<str, u64> = Map.new()
+    for x in a.hidden { let _ = skip.insert(x.clone(), 0) }
+    for x in b.hidden { let _ = skip.insert(x.clone(), 0) }
+    for t in a.tables {
+        if skip.contains(t.name) { continue }
+        let _ = here.insert(t.name.clone(), 0)
+        let i = there.get(t.name) ?? b.tables.len()
+        if i == b.tables.len() { left.push(t.name.clone()); continue }
+        let found = differences(t, b.tables[i], names, look.color)
+        if found.len() == 0 { same += 1; continue }
+        changed += 1
+        if lines > MOST { late.push(t.name.clone()); continue }
+        let name = name_text(t.name, false)
+        out.push_str("\n${paint(name, "1;${BLOOD}", look.color)}\n")
+        for k in 0..std.num.min<u64>(found.len(), each) { out.push_str(found[k]); out.push_byte('\n'); lines += 1 }
+        if found.len() > each { out.push_str("  and ${many(found.len() - each, "more difference")}: slaughter diff ${a.name} ${b.name} ${if target.database == "" { "" } else { "${name_text(target.database, false)}." }}${name}\n") }
+    }
+    for t in b.tables { if !here.contains(t.name) && !skip.contains(t.name) { right.push(t.name.clone()) } }
+    if late.len() + left.len() + right.len() > 0 { out.push_byte('\n') }
+    if late.len() > 0 { out.push_str("Different too: ${listed(late)}\n") }
+    if left.len() > 0 { out.push_str("Only in ${paint(a.name, RUST, look.color)}: ${listed(left)}\n") }
+    if right.len() > 0 { out.push_str("Only in ${paint(b.name, RUST, look.color)}: ${listed(right)}\n") }
+    let equal = changed + left.len() + right.len() == 0
+    let total: Vec<str> = []
+    if changed > 0 { total.push("${many(changed, "table")} ${if changed == 1 { "differs" } else { "differ" }}") }
+    if left.len() + right.len() > 0 { total.push("${left.len() + right.len()} only on one side") }
+    if same > 0 { total.push("${if equal { many(same, "table") } else { "${same}" }} the same") }
+    if total.len() > 0 { out.push_str("\n${std.text.join(total, ", ")}\n") }
+    if a.zone != b.zone { out.push_str("Without a time zone in the type, times are in ${visible(a.zone, false)} on ${a.name} and ${visible(b.zone, false)} on ${b.name}\n") }
+    let _ = write_out(out.view_of())?
+    for x in sides { if x.hidden.len() > 0 { fail .Usage("not compared, as the user of ${x.name} may not read all their columns: ${listed(x.hidden)}") } }
+    equal
+}

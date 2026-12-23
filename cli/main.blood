@@ -1,9 +1,9 @@
 /// `slaughter`: queries, inserts and a live view of a ClickHouse server, from the terminal.
 namespace terminal_client
 
-pub const VERSION: str = "slaughter 0.4.0"
+pub const VERSION: str = "slaughter 0.5.0"
 
-/// A small ClickHouse client: runs SQL, opens a prompt without any, `slaughter schema` shows tables and columns, and `slaughter top` watches the server.
+/// A small ClickHouse client: runs SQL, opens a prompt without any, `slaughter schema` shows tables and columns, `slaughter diff` compares two servers, and `slaughter top` watches the server.
 @derive(cli.Command)
 pub struct Cli {
     @cli.Command(last_wins: true, value_name: "URL", help: "all of it at once: clickhouse://user:password@host:9440/database?tls=1") url: Option<str>,
@@ -28,7 +28,7 @@ pub struct Cli {
     @cli.Command(help: "with top: begin with the queries that have finished, by shape") recent: bool,
     @cli.Command(last_wins: true, default: "", value_name: "TEXT", help: "with top: only these, as in 'errors', '>500ms', 'user:me', 'agents' or a word of the query") filter: str,
     @cli.Command(help: "with schema NAME: up to 3 values of each column, off as they can be personal data") examples: bool,
-    @cli.Command(positional: true, value_name: "SQL", help: "what to run, or top, or schema [NAME] for tables and columns, or connections to list the saved ones. The name of a saved connection goes before any of these") sql: Vec<str>,
+    @cli.Command(positional: true, value_name: "SQL", help: "what to run, or top, or schema [NAME] for tables and columns, or diff A B [NAME] for how the tables of two saved connections differ, or connections to list the saved ones. The name of a saved connection goes before any of these") sql: Vec<str>,
 }
 
 /// `a=b`, as in `--set max_threads=4`.
@@ -187,9 +187,12 @@ priv fn start(c: Cli, saved: Option<Saved>, move params: Vec<(str, str)>, json: 
 
 priv fn work(move c: Cli, look: Look) -> u8 needs { Shell, Screen, std.sys.Signals, std.sys.Process } fails { slaughter.Error } {
     if c.sql.len() == 1 && c.sql[0] == "connections" { list_connections(look)?; return 0 }
+    // As with the diff that everyone knows, 1 is for a difference and 2 for trouble.
+    if c.sql.len() > 0 && c.sql[0] == "diff" { return try { if run_diff(mut c, look)? { 0 } else { 1 } } catch { e => { std.sys.Stdio.eprintln("slaughter: ${explain(e, "")}"); 2 } } }
     let saved = take_saved(mut c)?
     let format: Option<Format> = match c.format { .Some(f) if far_format(f) is .Some(_) => .None, .Some(f) => .Some(Format.named(f) ?? fail .Usage("there is no format ${f}, only ${FORMATS}")), .None => .None }
     let given = std.text.join(c.sql, " ")
+    if given == "diff" || given.starts_with("diff ") { fail .Usage("the word diff comes first, as in: slaughter diff dev prod") }
     if given == "top" {
         if c.every == 0 || c.every > 86_400 { fail .Usage("--every takes 1 second to a day") }
         let s = start(c, saved, [], true)?

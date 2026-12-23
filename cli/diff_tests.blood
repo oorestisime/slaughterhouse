@@ -1,0 +1,50 @@
+namespace terminal_client
+
+priv fn drawn(made: str) -> Outline { outline_of("t", if made.starts_with("CREATE VIEW") { "View" } else if made.starts_with("CREATE MAT") { "MaterializedView" } else { "MergeTree" }, made, "", "shop") }
+priv fn told(a: str, b: str) -> Vec<str> { differences(drawn(a), drawn(b), ("dev", "prod"), false) }
+
+test "what depends on the server is no difference" {
+    let own = "CREATE TABLE shop.t (`a` UInt8, `u` AggregateFunction(uniq, UInt64) COMMENT 'x' CODEC(ZSTD(1))) ENGINE = ReplacingMergeTree(a) ORDER BY (a, u) SETTINGS index_granularity = 8192"
+    let cloud = "CREATE TABLE shop.t (`a` UInt8 COMMENT 'it\\'s (', `u` AggregateFunction(1, uniq, UInt64) CODEC(ZSTD(1))) ENGINE = SharedReplacingMergeTree('/clickhouse/tables/{uuid}/{shard}', '{replica}', (a)) PRIMARY KEY (a, u) ORDER BY (a, u) SETTINGS storage_policy = 's3', index_granularity = 8192 COMMENT 'hello'"
+    assert told(own, cloud) == []
+}
+
+test "the name of its own database goes, and nothing else" {
+    assert plain("SELECT shop.x, `shop`.t.a, b.shop.c FROM shop.t WHERE a = 'shop' AND dictGet('shop.d', 'x', 1)", "shop") == "SELECT x, t.a, b.shop.c FROM t WHERE a = 'shop' AND dictGet('d', 'x', 1)"
+    assert plain("shopping.t, my_shop.t, 'shopping.x'", "shop") == "shopping.t, my_shop.t, 'shopping.x'"
+    assert plain("Map(String, AggregateFunction(2, sum, Int8))", "shop") == "Map(String, AggregateFunction(sum, Int8))" && plain("AggregateFunction(quantiles(0.5, 0.9), Int8)", "") == "AggregateFunction(quantiles(0.5, 0.9), Int8)"
+}
+
+test "each kind of difference" {
+    let a = "CREATE TABLE shop.t (`a` UInt8, `b` String DEFAULT 'x, (' TTL d + 1, `c` Int8, INDEX i a TYPE minmax GRANULARITY 1) ENGINE = MergeTree PARTITION BY a ORDER BY (a, b) TTL d + 5 SETTINGS x = 1"
+    assert told(a, a) == []
+    assert told(a, a.replace("`a` UInt8", "`a` UInt16")) == ["  column a\n    dev   UInt8\n    prod  UInt16"]
+    assert told(a, a.replace(" TTL d + 1", "")) == ["  column b\n    dev   String DEFAULT 'x, (' TTL d + 1\n    prod  String DEFAULT 'x, ('"]
+    assert told(a, a.replace("`c` Int8, ", "")) == ["  only in dev: column c Int8"]
+    assert told(a.replace("INDEX i a", "INDEX j a"), a) == ["  only in dev: INDEX j a TYPE minmax GRANULARITY 1", "  only in prod: INDEX i a TYPE minmax GRANULARITY 1"]
+    assert told(a, a.replace(" TTL d + 5", "")) == ["  TTL\n    dev   d + 5\n    prod  none"]
+    assert told(a, a.replace("ORDER BY (a, b)", "ORDER BY b")) == ["  sorted by\n    dev   a, b\n    prod  b"]
+    assert told(a, a.replace("ORDER BY (a, b)", "PRIMARY KEY a ORDER BY (a, b)")) == ["  primary key\n    dev   none\n    prod  a"]
+    assert told(a, a.replace("PARTITION BY a ", "")) == ["  partition by\n    dev   a\n    prod  none"]
+    assert told(a, a.replace("x = 1", "x = 2, y = 'z, q'")) == ["  setting x\n    dev   1\n    prod  2", "  only in prod: setting y = 'z, q'"]
+    assert told(a, a.replace("= MergeTree", "= SummingMergeTree((c, d))")) == ["  engine\n    dev   MergeTree\n    prod  SummingMergeTree(c, d)"]
+    assert told(a, a.replace("`a` UInt8, ", "").replace("`c` Int8,", "`c` Int8, `a` UInt8,")) == ["  order of columns\n    dev   a, b, c\n    prod  b, c, a"]
+}
+
+test "views and dictionaries" {
+    // No list of columns, so these are the parentheses of the query.
+    assert items("CREATE VIEW shop.v AS SELECT f(a, b) FROM t") == [] && items("CREATE TABLE shop.v ENGINE = Merge('a', 'b')") == []
+    let m = "CREATE MATERIALIZED VIEW shop.m REFRESH EVERY 1 HOUR APPEND TO shop.t (`a` UInt8) DEFINER = me SQL SECURITY DEFINER AS SELECT 1 AS a"
+    assert told(m, m.replace("= me", "= you")) == []
+    assert told(m, m.replace("1 HOUR APPEND", "2 HOUR")) == ["  refresh\n    dev   EVERY 1 HOUR APPEND\n    prod  EVERY 2 HOUR"]
+    assert told(m, m.replace("TO shop.t", "TO shop.u")) == ["  writes to\n    dev   t\n    prod  u"]
+    let d = "CREATE DICTIONARY shop.d (`id` UInt64, `n` String DEFAULT 'a') PRIMARY KEY id SOURCE(HTTP(URL 'x')) LIFETIME(MIN 0 MAX 9) LAYOUT(FLAT())"
+    assert told(d, d.replace("'x'", "'y'")) == []
+    assert told(d, d.replace("FLAT()", "HASHED()").replace("'a'", "'b'")) == ["  layout\n    dev   FLAT()\n    prod  HASHED()", "  column n\n    dev   String DEFAULT 'a'\n    prod  String DEFAULT 'b'"]
+}
+
+test "long texts begin near the difference" {
+    let (a, b) = parted("${"é".repeat(300)}one${"z".repeat(500)}", "${"é".repeat(300)}two")
+    assert a.starts_with("…éé") && a.contains("éonez") && a.ends_with("z…") && b.ends_with("étwo") && std.text.str_width(a) < 170
+    assert parted("a", "") == ("a", "")
+}

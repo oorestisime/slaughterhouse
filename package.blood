@@ -1,7 +1,7 @@
 /// Native-protocol ClickHouse client. Pinned to Blood 0.0.19.
 Package {
     name: "slaughter"
-    version: "0.4.0"
+    version: "0.5.0"
     src: "src"
     // No `caps`: in a workspace, what this package lists would also limit cli/. Programs that use
     // the library decide what it may do in their own Dep line.
