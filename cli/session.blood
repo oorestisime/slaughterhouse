@@ -153,6 +153,7 @@ pub fn Outcome.summary(o: Outcome, ms: u64, color: bool) -> str {
 
 pub fn Session.run(mut s: Session, st: Statement, format: Option<Format>, look: Look, signals: Option<view std.sys.SignalWatcher>) -> Outcome needs { Shell, std.sys.Signals, std.os.Libc } fails { slaughter.Error } {
     if has_outfile(st.sql) { fail .Usage("INTO OUTFILE is for clickhouse client; here, leave it out and add > file to the command") }
+    if has_infile(st.sql) { fail .Usage("FROM INFILE is for clickhouse client; here, leave it out and add < file to the command") }
     let (sql, named) = take_format(st.sql)
     let f: Format = format ?? if look.tty { .Table } else { .Tsv }
     if named is .Some(n) { f = Format.named(n) ?? fail .Usage("cannot write ${n}; there is ${FORMATS}") }

@@ -16,6 +16,7 @@ test "a trailing format comes off, and only there" {
     assert a.contains("SETTINGS max_threads = 1") && !a.contains("csv") && f == .Some("csv")
     assert take_format("SELECT format FROM t") == ("SELECT format FROM t", .None)
     assert take_format("SELECT format('{}', a) FROM t") == ("SELECT format('{}', a) FROM t", .None)
+    assert has_infile("INSERT INTO t FROM INFILE 'x' FORMAT CSV") && !has_infile("SELECT a FROM infile WHERE b = 'x'")
     assert has_outfile("SELECT 1 INTO OUTFILE 'x'") && !has_outfile("INSERT INTO outfile SELECT 1")
 }
 

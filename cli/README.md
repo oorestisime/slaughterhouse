@@ -96,6 +96,8 @@ GRANT SELECT ON system.events TO watcher;      -- queries a second
 - A ClickHouse Cloud service has several replicas. What is running is from the one you are connected to. Recent queries are from all of them if the user may read those, which takes `GRANT READ ON REMOTE`, and the top of the view says which it is.
 - ClickHouse writes its query log every few seconds, so recent queries are a little behind.
 - `Variant`, `Dynamic` and `AggregateFunction` columns need a cast in the query, as in `x::String`.
+- `WITH TOTALS` and `extremes` give the rows without the totals or extremes; `WITH ROLLUP` has them as rows.
+- `INTO OUTFILE` and `FROM INFILE` are `> file` and `< file` here.
 - When you stop a query, ClickHouse sends its full text back. `top` drops it.
 - ClickHouse's own `input_format_csv_detect_header=0` and `input_format_tsv_detect_header=0`, with `--set`, keep a first line that looks like column names. A second line that looks like their types has to match the table; if it is a row, name the format, as in `FORMAT CSVWithNames`.
 - Rows are read on this side, so ClickHouse's `input_format_*` settings do not apply. The few that do are the header ones above, `format_csv_delimiter` and `input_format_null_as_default`; the rest are refused.

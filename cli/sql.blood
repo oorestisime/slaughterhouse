@@ -194,6 +194,13 @@ pub fn has_outfile(sql: str) -> bool {
     false
 }
 
+/// `INSERT INTO t FROM INFILE 'file'`: `clickhouse client` reads the file, the server does not.
+pub fn has_infile(sql: str) -> bool {
+    let ps = solid(sql)
+    for i in 0..ps.len() { if i + 2 < ps.len() && word_is(sql, ps[i], "FROM") && word_is(sql, ps[i + 1], "INFILE") && ps[i + 2].kind is .Text { return true } }
+    false
+}
+
 /// An insert whose rows come from this side.
 @derive(Eq, Show)
 pub struct Insert {
