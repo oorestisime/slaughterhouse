@@ -44,6 +44,8 @@ priv fn put_any(mut t: std.Tape, mut c: Column) {
         .Array => { for _ in 0u64..t.pick(4u64) { put_any(mut t, mut c.kids[0u64]) }; c.end_row() }
         .Tuple => { for i in 0u64..c.kids.len() { put_any(mut t, mut c.kids[i]) }; c.rows = c.rows + 1u64 }
         .LowCardinality => if c.ty.nullable && t.bool() { push_null_key(mut c) } else { c.push_str(a_string(mut t)) },
+        // Not among the types that are made here, and nothing can be put into one.
+        .Variant => {}
     }
 }
 

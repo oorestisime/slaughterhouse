@@ -8,7 +8,7 @@ priv fn as_written(ty: str, v: i64) -> str needs { std.sys.Fs } fails { slaughte
     raw.truncate(c.ty.width)
     c.push_raw(raw)
     let out = std.bytes.Bytes.new()
-    put_cell(Plan.of(c.ty, "UTC")?, c, 0, .Plain, mut out)
+    put_cell(Plan.of(c, "UTC")?, c, 0, .Plain, mut out)
     out.into_str_lossy()
 }
 

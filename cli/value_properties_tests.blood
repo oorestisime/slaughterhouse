@@ -61,6 +61,8 @@ priv fn put_made(mut t: std.Tape, mut c: slaughter.Column, wild: bool) fails { s
         .Array => { for _ in 0..t.pick(4) { put_child(mut t, mut c, 0, wild)? }; c.end_row() }
         .Tuple => { for i in 0..c.ty.kids.len() { put_child(mut t, mut c, i, wild)? }; c.rows += 1 }
         .LowCardinality => if c.ty.nullable && c.child(0).rows > 0 && t.bool() { c.push_u32(0) } else { c.push_str(a_word(mut t)) },
+        // Not among the types that are made here, and a block of them cannot be built by hand.
+        .Variant => {}
     }
 }
 
@@ -90,7 +92,7 @@ priv fn sent_rows(b: slaughter.Block, f: Rows) -> std.bytes.Bytes needs { std.sy
         out.push_str(if i > 0 { ", (" } else { "(" })
         for k in 0..b.columns.len() {
             let c = b.columns[k]
-            let p = Plan.of(c.ty, "Europe/Athens")?
+            let p = Plan.of(c, "Europe/Athens")?
             let v = std.bytes.Bytes.new()
             put_cell(p, c, i, .Plain, mut v)
             if k > 0 { out.push_str(", ") }
@@ -126,7 +128,7 @@ priv fn read_back(mut c: slaughter.Conn, like: slaughter.Block, f: Rows, text: s
 }
 
 /// A value as an insert should pass it on: its text, and maps as lists of pairs.
-priv fn wanted(p: Plan, c: slaughter.Column, i: u64) -> std.bytes.Bytes {
+priv fn expected(p: Plan, c: slaughter.Column, i: u64) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     put_cell(p, c, i, .Plain, mut out)
     if !has_map(c.ty) { return out }
@@ -153,12 +155,12 @@ test "prop: values that are printed read back the same" (seed: u64) {
                 let b = read_back(mut c, a, f, text, t.pick(text.len() + 1))?
                 let bad: str = if b.rows == a.rows { "" } else { "${b.rows} rows" }
                 for k in 0..a.columns.len() {
-                    let p = Plan.of(a.columns[k].ty, "Europe/Athens")?
+                    let p = Plan.of(a.columns[k], "Europe/Athens")?
                     for i in 0..std.num.min<u64>(a.rows, b.rows) {
                         let x = b.columns[k]
                         let simple = x.ty.kind is .Nullable
                         let null = row_is_null(p, a.columns[k], i)
-                        let want = wanted(p, a.columns[k], i)
+                        let want = expected(p, a.columns[k], i)
                         if simple && x.is_null(i) != null { bad = "column ${k}, row ${i}: null or not" } else if !null {
                             let got: [u8] = if simple { x.child(0).bytes_at(i) } else { x.bytes_at(i) }
                             if got != want.view_of() && !(f is .Values && !simple && text_from(got) == blank_of(a.columns[k].ty)) { bad = "column ${k}, row ${i}: ${text_from(want.view_of())} became ${text_from(got)}" }
