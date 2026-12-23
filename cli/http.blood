@@ -283,6 +283,7 @@ pub fn Session.fetch(mut s: Session, sql: str, format: str) -> bool needs { Shel
         if out.len() > 0 { s.wrote = true }
         if out.len() >= KEEP + 1_048_576 {
             if !write_out(out.view_of()[0..out.len() - KEEP])? { return false }
+            s.file_size += out.len() - KEEP
             out.consume(out.len() - KEEP)
         }
         if r.done { break }
@@ -296,6 +297,7 @@ pub fn Session.fetch(mut s: Session, sql: str, format: str) -> bool needs { Shel
         let whole = cut is .None && ends_well(format, out.view_of())
         if find(end, mark, 0) is .Some(i) { if !whole || mark != "DB::Exception: " { fail far_error(end[if mark == "DB::Exception: " { 0 } else { i }..end.len()]) } }
         if !whole { fail .Io("the server stopped halfway, so the ${format} file is not complete") }
+        s.file_size += out.len()
         return write_out(out.view_of())?
     }
     // Even without rows, there is a file.

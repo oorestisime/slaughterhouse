@@ -65,7 +65,7 @@ slaughter connections               # what there is
 | `max_time` | `"30s"`, `"5m"`, `"1h"` |
 | `max_rows_read` | how many rows a query may read |
 
-ClickHouse enforces the limits, for every query. With `read_only`, nothing in the SQL or `--set` can change them. **Without `read_only`, a query can raise them**, with `SET` or `SETTINGS`. A misspelt key or a value that makes no sense is an error, so a limit is never off by accident.
+ClickHouse enforces the limits, for every query. With `read_only`, nothing in the SQL or `--set` can change them, and `SET` takes only a `ROLE` or `param_` values. **Without `read_only`, a query can raise them**, with `SET` or `SETTINGS`. A misspelt key or a value that makes no sense is an error, and so is a file that others can change, so a limit is never off by accident.
 
 A saved connection takes nothing from the `CLICKHOUSE_*` variables. `-d` and the like still work; `--host`, `--port`, `--user` and `--url` do not go with it.
 
@@ -98,7 +98,7 @@ The biggest tables come first. Above 30 tables, each gets one line without its c
 
 `--examples` adds up to three values to each column of one table. They are real values, maybe of real people, so it is off unless you ask. They come from the first 100 rows the server finds, and it gives up early where a row policy hides nearly everything, so this is cheap on a table of any size.
 
-A user sees the tables and columns they may read, and needs no other rights; `readonly = 1` is fine.
+A user sees the tables and columns they may read, and needs no other rights; `readonly = 1` is fine. The definition of a view is shown as it is, so a password that someone wrote into one is too.
 
 ## Query
 
@@ -161,6 +161,8 @@ An agent that can run commands can use `slaughter` as it is. Four things make th
 - **`slaughter schema`** tells it [all about the tables](#tables-and-columns) in one go.
 - **`slaughter top --filter agents`** shows you [what agents are running](#watch-the-server).
 
+Limits come with the name of the connection. An agent that leaves out `prod` gets whatever the `CLICKHOUSE_*` variables point at, without any, so do not have those point at production.
+
 A [skill](skill/slaughter/SKILL.md) teaches it the rest. For Claude Code:
 
 ```sh
@@ -182,7 +184,7 @@ mkdir -p ~/.claude/skills && cp -r cli/skill/slaughter ~/.claude/skills/
 
 | Filter | Shows |
 | --- | --- |
-| `events` | queries with that word, also in a hidden value, or from a user with it in the name |
+| `events` | queries with that word, also in a hidden value, or from a user or agent with it in the name |
 | `-insert` | queries without it |
 | `user:grafana` | one user's queries |
 | `>500ms`, `>2s`, `>1m` | runs that took at least that long |

@@ -40,7 +40,7 @@ def refuses(why, *args, **more):
     check(args, code != 0 and why in err and "hunter2" not in err, f"{code} {out!r} {err}")
 
 def drop():
-    for sql in (f"DROP TABLE IF EXISTS {ME}", f"DROP TABLE IF EXISTS {ME}_json", f"DROP USER IF EXISTS {ME}_1, {ME}_2, {ME}_pw", f"DROP SETTINGS PROFILE IF EXISTS {ME}"):
+    for sql in (f"DROP TABLE IF EXISTS {ME}", f"DROP TABLE IF EXISTS {ME}_json", f"DROP USER IF EXISTS {ME}_1, {ME}_2, {ME}_pw, {ME}_break", f"DROP SETTINGS PROFILE IF EXISTS {ME}"):
         subprocess.run(["clickhouse", "client", "--port", PORT, "-q", sql], capture_output=True)
     shutil.rmtree(DIR, ignore_errors=True)
 atexit.register(drop)
@@ -50,6 +50,8 @@ theirs(f"INSERT INTO {ME} SELECT number FROM numbers(1000)")
 theirs(f"CREATE TABLE {ME}_json (j JSON) ENGINE = Memory")
 theirs(f"INSERT INTO {ME}_json VALUES ('{{\"a\":1}}')")
 theirs(f"CREATE SETTINGS PROFILE {ME} SETTINGS max_memory_usage = 0")
+theirs(f"CREATE USER {ME}_break SETTINGS read_overflow_mode = 'break', timeout_overflow_mode = 'break'")
+theirs(f"GRANT SELECT ON *.* TO {ME}_break")
 theirs(f"CREATE USER {ME}_1 SETTINGS readonly = 1")
 theirs(f"CREATE USER {ME}_2 SETTINGS readonly = 2")
 theirs(f"CREATE USER {ME}_pw IDENTIFIED BY 'hunter2'")
@@ -65,6 +67,8 @@ FULL = f"""
 [lim]\n{at}{limits}
 [tight]\n{at}read_only = true\nmax_rows_read = 1\nmax_time = "1s"\nmax_memory = "20MB"
 [ro]\n{at}read_only = true
+[quiet]\n{at}user = "{ME}_break"\nread_only = true\nmax_rows_read = 1_000_000
+[quiet-time]\n{at}user = "{ME}_break"\nmax_time = "1s"
 [one]\n{at}user = "{ME}_1"\nread_only = true
 [one-lim]\n{at}user = "{ME}_1"\n{limits}
 [two]\n{at}user = "{ME}_2"\nread_only = true
@@ -250,6 +254,33 @@ for name, label in (("prod", "prod (read-only) default ❯"), ("lim", "lim defau
     os.close(p.fd)
     os.waitpid(p.pid, 0)
 check("the table is as it was after the prompt", theirs(f"SELECT count() FROM {ME}") == "6001\n")
+
+# A profile that says to stop at a limit without a word would make this a wrong count that looks right.
+write(FULL)
+for args in (("quiet", "SELECT count() FROM numbers(300000000) WHERE number % 3 = 1"), ("quiet-time", "SELECT count() FROM numbers(300000000000) WHERE sipHash64(number) = 1"),
+             ("quiet", "-f", "parquet", "SELECT count() FROM numbers(300000000) WHERE number % 3 = 1")):
+    refuses("stops queries", *args)
+gives("5\n", "quiet", "SELECT count() FROM numbers(5)")
+
+# Names with escapes, and SET in general.
+for sql in ("SET \"pr\\x6ffile\" = 'p'", "SET param_a = 1, max_threads = 1", "SET max_threads = 1", "SET DEFAULT ROLE NONE TO x"):
+    refuses("is read-only", "ro", sql)
+gives("2\n", "ro", "SET param_a = 1, param_b = 2; SELECT {b:UInt8}")
+gives("0\n", "ro", "SELECT number AS default_value FROM numbers(3) WHERE toString(number) = defaultValueOfTypeName('UInt8')::String LIMIT 1 OFFSET 0")
+
+# Who can write there decides what runs.
+for mode in (0o666, 0o620, 0o602):
+    write(FULL, mode)
+    refuses("chmod 600", "ro", "SELECT 1")
+write("\ufeff" + FULL)
+gives("1\n", "ro", "SELECT 1")
+
+# A URL with a mistake in it.
+for url in ("clickhouse://default:hunter2#127.0.0.1:1", "clickhouse://default:hunter2:127.0.0.1:1", "clickhouse://default:hunter2 127.0.0.1"):
+    write(f'[bad]\nurl = "{url}"\n')
+    refuses("", "bad", "SELECT 1")
+    refuses("", "connections")
+    refuses("", "--url", url, "SELECT 1")
 
 print("all good" if not failed else f"{failed} failed")
 sys.exit(failed > 0)

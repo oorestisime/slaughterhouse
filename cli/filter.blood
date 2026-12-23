@@ -1,7 +1,7 @@
 /// What `/` narrows the lists of `slaughter top` to.
 namespace terminal_client
 
-/// `grafana -now64 user:me >500ms errors`: words that have to be in the query or its user, a word that
+/// `grafana -now64 user:me >500ms errors`: words that have to be in the query, its user or its agent, a word that
 /// must not, a user, how slow at least, and only what failed. `agent` is what any AI agent runs, `agent:claude`
 /// what one of them does, and `-agent` the rest. `-user:` and `-agent:` leave one out.
 pub struct Filter { text: str = "", words: Vec<str> = [], without: Vec<str> = [], users: Vec<str> = [], agents: Vec<str> = [], not_users: Vec<str> = [], not_agents: Vec<str> = [], people: bool = false, slower: Option<f64> = .None, errors: bool = false }
@@ -57,8 +57,8 @@ pub fn Filter.sql(f: Filter, running: bool, mut params: Vec<slaughter.Pair>) -> 
     if f.errors { out = if running { "${out} AND 0" } else { "${out} AND q.type != 'QueryFinish'" } }
     if f.slower is .Some(ms) { out = "${out} AND ${if running { "q.elapsed * 1000" } else { "q.query_duration_ms" }} >= ${ms.round().to_u64()}" }
     let k: u64 = 0
-    for w in f.words { params.push(slaughter.Pair { name: "top_${k}", value: w.clone() }); out = "${out} AND (positionCaseInsensitive(q.query, {top_${k}:String}) > 0 OR positionCaseInsensitive(q.user, {top_${k}:String}) > 0)"; k += 1 }
-    for w in f.without { params.push(slaughter.Pair { name: "top_${k}", value: w.clone() }); out = "${out} AND positionCaseInsensitive(q.query, {top_${k}:String}) = 0 AND positionCaseInsensitive(q.user, {top_${k}:String}) = 0"; k += 1 }
+    for w in f.words { params.push(slaughter.Pair { name: "top_${k}", value: w.clone() }); out = "${out} AND (positionCaseInsensitive(q.query, {top_${k}:String}) > 0 OR positionCaseInsensitive(q.user, {top_${k}:String}) > 0 OR positionCaseInsensitive(${agent_sql()}, {top_${k}:String}) > 0)"; k += 1 }
+    for w in f.without { params.push(slaughter.Pair { name: "top_${k}", value: w.clone() }); out = "${out} AND positionCaseInsensitive(q.query, {top_${k}:String}) = 0 AND positionCaseInsensitive(q.user, {top_${k}:String}) = 0 AND positionCaseInsensitive(${agent_sql()}, {top_${k}:String}) = 0"; k += 1 }
     for w in f.users { params.push(slaughter.Pair { name: "top_${k}", value: w.clone() }); out = "${out} AND positionCaseInsensitive(q.user, {top_${k}:String}) > 0"; k += 1 }
     for w in f.agents { params.push(slaughter.Pair { name: "top_${k}", value: w.clone() }); out = "${out} AND ${agent_sql()} != '' AND positionCaseInsensitive(${agent_sql()}, {top_${k}:String}) > 0"; k += 1 }
     for w in f.not_users { params.push(slaughter.Pair { name: "top_${k}", value: w.clone() }); out = "${out} AND positionCaseInsensitive(q.user, {top_${k}:String}) = 0"; k += 1 }

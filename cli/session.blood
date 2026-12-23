@@ -16,6 +16,8 @@ pub linear struct Session {
     moved: bool = false,
     /// Whether a file such as Parquet went to the output already.
     wrote: bool = false,
+    /// How large it was.
+    file_size: u64 = 0,
     /// The most rows of a compact result, if someone said.
     max_rows: Option<u64> = .None,
     /// What the saved connection does not allow.
@@ -33,7 +35,7 @@ pub fn Session.effective(s: Session, sql: str) -> Vec<(str, str)> {
 }
 
 /// The time zone of dates in the result of `sql`.
-priv fn Session.zone(s: Session, sql: str) -> str {
+pub fn Session.zone(s: Session, sql: str) -> str {
     let z = ""
     for (name, value) in s.effective(sql) { if name == "session_timezone" { z = value.clone() } }
     if z == "" { s.conn.server.timezone.clone() } else { z }
@@ -92,7 +94,12 @@ priv fn Session.measure(mut s: Session) needs { slaughter.Dial } fails { slaught
 /// whatever SET seemed to do.
 pub fn Session.guards(s: Session) -> Vec<slaughter.Pair> {
     let out: Vec<slaughter.Pair> = []
-    for l in s.guard.limits { if s.guard.read_only || !s.changed.any({ x => x.0 == l.setting }) { out.push(slaughter.Pair { name: l.setting.clone(), value: l.value.clone() }) } }
+    for l in s.guard.limits {
+        if s.guard.read_only || !s.changed.any({ x => x.0 == l.setting }) { out.push(slaughter.Pair { name: l.setting.clone(), value: l.value.clone() }) }
+        // The user's profile may say to stop there without a word, and then a count is wrong and looks right.
+        let mode = match l.key { "max_time" => "timeout_overflow_mode", "max_rows_read" => "read_overflow_mode", _ => "" }
+        if mode != "" && (s.guard.read_only || !s.changed.any({ x => x.0 == mode })) { out.push(slaughter.Pair { name: mode, value: "throw" }) }
+    }
     if s.guard.read_only && s.level == 0 { out.push(slaughter.Pair { name: "readonly", value: "1" }) }
     out
 }
@@ -296,13 +303,13 @@ pub fn Session.own_limit(s: Session, e: slaughter.Error, sql: str) -> str {
 priv fn Session.hint(s: Session, e: slaughter.Error, sql: str) -> str {
     let (code, message): (u32, str) = match e { .Server { code, message, .. } => (code, message.clone()), _ => return "" }
     if code == 164 && s.guard.read_only {
-        let own = message.contains("'readonly'") || s.guard.limits.any({ l => message.contains("'${l.setting}'") })
+        let own = message.contains("'readonly'") || message.contains("_overflow_mode'") || s.guard.limits.any({ l => message.contains("'${l.setting}'") })
         return "${s.guard.name} is read-only${if own { ", which keeps its limits as they are" } else if message.contains("Cannot modify") { ", so SQL cannot change settings. --set can" } else { "" }}"
     }
     let advice: str = match code {
         241 if message.contains("(total)") => return "The whole server is short of memory, not only this query. Try again later",
         241 if message.contains("User memory limit") || message.contains("(for user)") => return "This is the limit for all queries of the user together. Try again when fewer run",
-        241 => "Filter more rows, group by fewer values, or use uniq instead of uniqExact",
+        241 => "Filter more rows, group by fewer values, or use IN instead of JOIN. To count distinct numbers, groupBitmap is exact and small; uniq takes any type and is usually within 1%",
         159 if message.contains("Timeout exceeded: elapsed") => "Filter more rows, or read fewer columns",
         158 if message.contains("max_rows_to_read") || message.contains("rows or bytes to read") => "Filter by the columns that the table is ordered by, so that it reads less",
         _ => return "",

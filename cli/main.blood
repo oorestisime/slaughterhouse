@@ -49,6 +49,8 @@ priv fn port_of(s: str) -> u16 fails { slaughter.Error } {
 
 /// Splits `host:port`, leaving a bare IPv6 address whole.
 priv fn set_host(mut cfg: slaughter.Config, s: str) fails { slaughter.Error } {
+    // It may be a URL with a mistake in it, password and all, so the error does not repeat it.
+    for i in 0..s.len() { match s.byte(i) { '#' | '@' | '/' | '?' | ' ' | '&' | '=' => fail .Usage("that is not a host, which looks like db.local, db.local:9000 or [::1]:9000"), _ => {} } }
     if s.starts_with("[") {
         let .Some(end) = find(s, "]", 0) else { fail .Usage("not a host: ${s}") }
         cfg.host = s[1..end].clone()
@@ -56,7 +58,12 @@ priv fn set_host(mut cfg: slaughter.Config, s: str) fails { slaughter.Error } {
         return
     }
     let .Some(at) = find(s, ":", 0) else { cfg.host = s.clone(); return }
-    if find(s, ":", at + 1) is .Some(_) { cfg.host = s.clone(); return }
+    if find(s, ":", at + 1) is .Some(_) {
+        let end = find(s, "%", 0) ?? s.len()
+        for i in 0..end { let b = s.byte(i); if !(is_digit(b) || b >= 'a' && b <= 'f' || b >= 'A' && b <= 'F' || b == ':' || b == '.') { fail .Usage("that is not a host, which looks like db.local, db.local:9000 or [::1]:9000") } }
+        cfg.host = s.clone()
+        return
+    }
     cfg.host = s[0..at].clone()
     cfg.port = port_of(s[at + 1..s.len()])?
 }
@@ -246,11 +253,17 @@ priv fn one(mut s: Session, st: Statement, c: Cli, format: Option<Format>, look:
         let (sql, named) = take_format(st.sql)
         let far: Option<str> = match named { .Some(n) => far_format(n), .None => if gives_rows(sql) { asked.clone() } else { .None } }
         if far is .Some(name) {
-            if !look.tty && !has_outfile(st.sql) { return s.fetch(sql, name)? }
+            if !look.tty && !has_outfile(st.sql) {
+                let more = s.fetch(sql, name)?
+                if more && agent_of(c)? != "" { std.sys.Stdio.eprintln("# ${size_text(s.file_size.to_f64())} of ${name} in ${took(t.elapsed_ms())}") }
+                return more
+            }
             if look.tty { fail .Usage("${name} is not for reading on a screen; add > file to the command") }
         }
         let r = s.run(st, format, look, .None)?
         if look.tty && !r.piped_away && !r.said { std.sys.Stdio.eprintln(r.summary(t.elapsed_ms(), look.color)) }
+        // An agent cannot see that a file is complete, and would count its rows with another query.
+        if !look.tty && !r.piped_away && !r.said && r.columns > 0 && agent_of(c)? != "" { std.sys.Stdio.eprintln("# ${r.summary(t.elapsed_ms(), false)}") }
         return !r.piped_away
     }
     let named: Option<str> = if i.format is .Some(f) { .Some(f.clone()) } else { c.format.clone() }

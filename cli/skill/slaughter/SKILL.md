@@ -11,7 +11,7 @@ Put `--agent NAME` in every command, with your own name, such as `claude` or `co
 
 `slaughter connections` lists the saved ones. Name one first: `slaughter prod --agent claude "SELECT 1"`. If there are several and it is not clear which one is meant, ask. Without a saved connection, `slaughter --agent claude "SELECT 1"` uses the `CLICKHOUSE_*` variables, or localhost.
 
-Do not open the connections file or look for passwords. If a connection is read-only or stops a query at a limit, that is on purpose: change the query, and do not look for a way around it.
+Do not open the connections file or look for passwords. If a connection is read-only or stops a query at a limit, that is on purpose: change the query, and do not look for a way around it. `--set` may change how a query runs, as below, but not the limits.
 
 ## Before the first query
 
@@ -21,7 +21,7 @@ slaughter prod --agent claude schema shop       # another database
 slaughter prod --agent claude schema visits     # one table, with sizes and indexes
 ```
 
-`sorted by (user_id, time)` is what makes a query fast: filter on the first of these columns if you can, then on the next. A filter on the partition helps too. Anything else reads the whole table. `--examples` shows real values of one table, which can be personal data, so use it only if you need it.
+`sorted by (user_id, time)` is what makes a query fast: filter on the first of these columns if you can, then on the next. A filter on the partition or an indexed column helps too. Anything else reads the whole table. The last line names the time zone, which decides where a day or month begins. `--examples` shows real values of one table, which can be personal data, so use it only if you need it.
 
 ## Queries
 
@@ -29,11 +29,14 @@ slaughter prod --agent claude schema visits     # one table, with sizes and inde
 slaughter prod --agent claude "SELECT city, count() FROM visits WHERE time > now() - INTERVAL 1 DAY GROUP BY city ORDER BY 2 DESC"
 ```
 
-The first line has names and types, and the last line, after `#`, says how many rows there are and how much was read. It also says so if rows, columns or parts of values were left out: do not count or add up what you see then, but let ClickHouse do that. `--rows 500` shows more.
+The first line has names and types, and the last line, after `#`, says how many rows there are and how much was read. It also says so if rows, columns or parts of values were left out: do not count or add up what you see then, but let ClickHouse do that. `--rows 500` shows more. A `FORMAT` in the query turns all of this off and prints everything, so keep that for files.
 
 - Let the server do the work: `count()`, `GROUP BY`, `quantile(0.95)(ms)`, `topK(10)(url)`. Name the columns you need rather than `*`.
 - If the last line says that far more was read than you need, look at the sort key again.
-- Stopped for memory: filter more, group by fewer values, `uniq` instead of `uniqExact`, the smaller table on the right of a `JOIN`.
+- Stopped for memory? In this order:
+  - Filter more, group by fewer values, name fewer columns. `IN (SELECT ...)` takes less than a `JOIN`; else put the smaller table on the right of it.
+  - To count distinct whole numbers, `groupBitmap(user_id)` is as exact as `uniqExact` and far smaller. `uniq` takes any type, but is only close, usually within 1%, so say so.
+  - Grouping by the first columns of the sort key needs almost no memory with `--set optimize_aggregation_in_order=1 --set max_threads=1 --set max_block_size=8192`. It is slower.
 - Values from outside go in as parameters: `--param "name=O'Hara" "SELECT * FROM users WHERE name = {name:String}"`.
 - An exit code other than 0 means it failed, and what was printed before is not complete.
 
@@ -41,8 +44,10 @@ The first line has names and types, and the last line, after `#`, says how many 
 
 ```sh
 slaughter prod --agent claude -f csvwithnames "SELECT ..." > out.csv     # everything; also jsonl, parquet
-slaughter dev --agent claude "INSERT INTO visits" < visits.csv           # CSV, TSV, JSON or Parquet
+slaughter --agent claude "INSERT INTO visits" < visits.csv               # CSV, TSV, JSON or Parquet
 ```
+
+When a file is complete, its size or number of rows goes to stderr, after `#`.
 
 ## What the server is doing
 
@@ -50,6 +55,7 @@ slaughter dev --agent claude "INSERT INTO visits" < visits.csv           # CSV, 
 slaughter prod --agent claude top --once                   # running now
 slaughter prod --agent claude top --once --recent          # the last minute, by kind of query
 slaughter prod --agent claude top --once --recent --filter ">1s"
+slaughter prod --agent claude top --once --recent --filter agent:claude    # your own
 ```
 
 Values in these queries are hidden on purpose, so leave `--values` out unless the person asks for it.

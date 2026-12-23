@@ -366,10 +366,10 @@ priv fn unknown(mut s: Session, t: Scope, asked: str) needs { slaughter.Dial } f
     if t.like { fail .Usage("no table that this user can see matches ${visible(t.whole, false)}. For the tables of the current database: ${asked}") }
     let far = "editDistance(lower(x.word), lower({schema_n:String}))"
     let near: Vec<Name> = try {
-        ask<Name>(mut s, "SELECT toValidUTF8(x.full) AS what, toUInt64(x.kind) AS n FROM (SELECT concat(t.database, '.', t.name) AS full, t.name AS word, 0 AS kind, t.database = {schema_d:String} AS here FROM system.tables AS t WHERE t.database NOT IN ${OWN} AND NOT startsWith(t.name, '.inner') UNION ALL SELECT d.name, d.name, 1, d.name = {schema_w:String} FROM system.databases AS d) AS x WHERE ${far} <= intDiv(length({schema_n:String}), 3) OR length({schema_n:String}) > 2 AND position(lower(x.word), lower({schema_n:String})) > 0 ORDER BY ${far}, x.here DESC, x.full LIMIT 5", t.options(s))?
+        ask<Name>(mut s, "SELECT toValidUTF8(x.full) AS what, toUInt64(x.kind) AS n FROM (SELECT concat(t.database, '\n', t.name) AS full, t.name AS word, 0 AS kind, t.database = {schema_d:String} AS here FROM system.tables AS t WHERE t.database NOT IN ${OWN} AND NOT startsWith(t.name, '.inner') UNION ALL SELECT d.name, d.name, 1, d.name = {schema_w:String} FROM system.databases AS d) AS x WHERE ${far} <= intDiv(length({schema_n:String}), 3) OR length({schema_n:String}) > 2 AND position(lower(x.word), lower({schema_n:String})) > 0 ORDER BY ${far}, x.here DESC, x.full LIMIT 5", t.options(s))?
     } catch { _ => [] }
     if t.database == "" && near.any({ x => x.n == 1 && x.what == t.whole }) { return }
-    let names: Vec<str> = near.map({ x => visible(x.what, false) })
+    let names: Vec<str> = near.map({ x => std.text.join(x.what.split("\n").map({ p => name_text(p, false) }), ".") })
     fail .Usage("there is no ${what} that this user can see. ${if names.len() > 0 { "Did you mean ${std.text.join(names, ", ")}?" } else { "For the tables of the current database: ${asked}" }}")
 }
 
@@ -377,7 +377,7 @@ priv fn unknown(mut s: Session, t: Scope, asked: str) needs { slaughter.Dial } f
 pub fn run_schema(mut s: Session, what: str, examples: bool, look: Look, asked: str) needs { Shell } fails { slaughter.Error } {
     let target = Scope.of(what)
     let few = "(count() OVER () <= ${FEW} OR t.name = {schema_w:String})"
-    let sql = "SELECT toValidUTF8(t.database) AS database, toValidUTF8(t.name) AS name, toString(t.engine) AS engine, toValidUTF8(t.comment) AS comment, toValidUTF8(t.sorting_key) AS sorted, toValidUTF8(t.primary_key) AS primary, toValidUTF8(t.partition_key) AS partition, toValidUTF8(t.sampling_key) AS sampled, t.total_rows AS rows, if(t.engine = 'Merge', NULL, t.total_bytes) AS bytes, toUInt8(t.database = currentDatabase()) AS mine, if(${few}, toValidUTF8(t.create_table_query), '') AS made, if(${few}, toValidUTF8(t.as_select), '') AS query, arrayMap((d, n) -> toValidUTF8(concat(d, '.', n)), t.dependencies_database, t.dependencies_table) AS feeds FROM system.tables AS t WHERE ${target.sql("t.database", "t.name")} ORDER BY ifNull(bytes, 0) DESC, t.database, t.name"
+    let sql = "SELECT toValidUTF8(t.database) AS database, toValidUTF8(t.name) AS name, toString(t.engine) AS engine, toValidUTF8(t.comment) AS comment, toValidUTF8(t.sorting_key) AS sorted, toValidUTF8(t.primary_key) AS primary, toValidUTF8(t.partition_key) AS partition, toValidUTF8(t.sampling_key) AS sampled, t.total_rows AS rows, if(t.engine IN ('Merge', 'URL', 'S3', 'File'), NULL, t.total_bytes) AS bytes, toUInt8(t.database = currentDatabase()) AS mine, if(${few}, toValidUTF8(t.create_table_query), '') AS made, if(${few}, toValidUTF8(t.as_select), '') AS query, arrayMap((d, n) -> toValidUTF8(concat(d, '.', n)), t.dependencies_database, t.dependencies_table) AS feeds FROM system.tables AS t WHERE ${target.sql("t.database", "t.name")} ORDER BY ifNull(bytes, 0) DESC, t.database, t.name"
     let list = ask<TableInfo>(mut s, sql, target.options(s))?
     let out: Vec<str> = []
     // A name in the current database wins over a database with that name.
@@ -416,8 +416,10 @@ pub fn run_schema(mut s: Session, what: str, examples: bool, look: Look, asked: 
         let widths = ask<Name>(mut s, "SELECT toValidUTF8(concat(c.database, '\\n', c.table)) AS what, count() AS n FROM system.columns AS c WHERE ${target.sql("c.database", "c.table")} GROUP BY c.database, c.table", target.options(s))?
         out = many_tables(list, widths, asked, look.color)
     }
+    // It decides where a day or a month begins.
+    if list.len() > 0 { out.push("\nTimes are in ${visible(s.zone(""), false)} unless the type names a zone.") }
     if after != "" { out.push(after) }
-    if names.len() > 0 { out.push("${if list.len() > 0 { "\n" } else { "" }}Other databases: ${std.text.join(names, ", ")}") }
+    if names.len() > 0 { out.push("${""}Other databases: ${std.text.join(names, ", ")}") }
     let text = std.bytes.Bytes.new()
     for l in out { text.push_str(l); text.push_byte('\n') }
     let _ = write_out(text.view_of())?

@@ -71,7 +71,9 @@ priv fn quoted(s: str, at: u64, line: u64) -> (str, u64) fails { slaughter.Error
 pub fn read_connections(text: str) -> Vec<Saved> fails { slaughter.Error } {
     let out: Vec<Saved> = []
     let n: u64 = 0
-    for raw in text.split("\n") {
+    // Some editors on Windows begin a file with a mark that nobody sees.
+    let whole: str = if text.starts_with("\u{feff}") { text[3..text.len()].clone() } else { text.clone() }
+    for raw in whole.split("\n") {
         n += 1
         let l: str = raw.trim().clone()
         if l == "" || l.starts_with("#") { continue }
@@ -274,10 +276,23 @@ pub fn resets_setting(sql: str) -> bool {
         // ClickHouse skips the blanks of Unicode as well.
         while k < low.len() && (low.byte(k) <= 32 || low.byte(k) >= 0x80) { k += 1 }
         let rest = low[k..low.len()]
-        if rest.starts_with("default") { return true }
+        // Not `= default_value`.
+        if rest.starts_with("default") { if rest.len() == 7 || !in_word(rest.byte(7)) || rest.byte(7) >= 0x80 { return true } }
         if (rest.starts_with("--") || rest.starts_with("//") || rest.starts_with("/*") || rest.starts_with("#")) && find(low, "default", k) is .Some(_) { return true }
     }
     false
+}
+
+/// `SET ROLE x` or `SET param_a = 1, param_b = 2`
+priv fn harmless_set(sql: str, ps: Vec<Piece>) -> bool {
+    if ps.len() > 1 && word_is(sql, ps[1], "ROLE") { return true }
+    let any = false
+    for i in 1..ps.len() {
+        if !(ps[i].kind is .Other) || sql.byte(ps[i].from) != '=' { continue }
+        if !(ps[i - 1].kind is .Word) || !sql[ps[i - 1].from..ps[i - 1].to].starts_with("param_") { return false }
+        any = true
+    }
+    any
 }
 
 /// On a read-only connection, fails for a statement that does more than read. The server refuses most
@@ -293,7 +308,8 @@ pub fn Guard.allow(g: Guard, sql: str) fails { slaughter.Error } {
     if !g.read_only { return }
     if first != "(" && !one_of(READERS, first) { fail .Usage("${g.name} is read-only. It runs SELECT, SHOW, DESCRIBE, EXPLAIN and the like, not ${cut_to(visible(first, false), 40)}") }
     if resets_setting(sql) { fail .Usage("${g.name} is read-only, and = DEFAULT could turn that off. Leave it out, or give text that has it with --param") }
-    if set.contains("profile") { fail .Usage("${g.name} is read-only, so its settings profile stays as it is") }
+    // The server refuses most settings, but not a profile, which can hold any, also under a name with escapes.
+    if set != "" && !harmless_set(sql, ps) { fail .Usage("${g.name} is read-only. SET takes only a ROLE or param_ values there; settings go in --set") }
 }
 
 /// `prod (read-only) `, for the prompt.
@@ -315,12 +331,14 @@ priv fn load_connections(path: str) -> Vec<Saved> needs { std.sys.Fs } fails { s
         std.sys.IoError { kind, .. } => { if kind is .NotFound { return [] }; fail .Usage("cannot read ${shown}: ${kind.message()}") }
         _ => fail .Usage("${shown} is not UTF-8 text")
     }
+    let mode = try { std.sys.Fs.stat(path)?.mode } catch { _ => fail .Usage("cannot tell who may change ${shown}") }
+    // Who can write there can take a limit away, or have you run a command.
+    if mode & 0o022 != 0 { fail .Usage("others can change ${shown}. Run: chmod 600 ${shown}") }
     let list = try { read_connections(text)? } catch { slaughter.Error.Usage(why) => fail .Usage("${shown}, ${why}"), e => fail e }
     for s in list {
         let cfg = slaughter.Config {}
         s.fill(mut cfg)?
         if cfg.password == "" { continue }
-        let mode = try { std.sys.Fs.stat(path)?.mode } catch { _ => fail .Usage("cannot tell who may read ${shown}") }
         if mode & 0o044 != 0 { fail .Usage("${shown} has a password in it and others can read it. Run: chmod 600 ${shown}") }
     }
     list

@@ -528,7 +528,7 @@ pub fn run_prompt(mut s: Session, format: Option<Format>, look: Look) needs { Sh
         }
         let line: str = text.trim().replace(";", "")
         if line == "\\d" || line.starts_with("\\d ") {
-            try { run_schema(mut s, line[2..line.len()].trim(), false, view, "\\d")? } catch { x => std.sys.Stdio.eprintln(oops(explain(x, ""), look.color)) }
+            try { run_schema(mut s, line[2..line.len()].trim(), false, view, "\\d")? } catch { x => std.sys.Stdio.eprintln(oops(s.why(x, ""), look.color)) }
             std.sys.Stdio.eprintln("")
             quiet_since = std.sys.Clock.now()
             continue
