@@ -11,4 +11,5 @@ Package {
     ]
     // None of its own: this lets it hand the C library to the terminal package.
     ffi: Ffi { symbols: [] }
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

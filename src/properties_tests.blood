@@ -1,0 +1,238 @@
+/// Properties of the wire format, over made-up types and values. They need no server.
+/// More trials: `blood test -k prop: --seeds 100:1000`. Each seed is a run of its own.
+namespace slaughter
+
+/// Fails with all that is known, which a plain assert would cut short.
+priv fn holds(p: verify.Proof<()>) needs { std.test.Asserts } {
+    if p is .Violated { detail, .. } { let _ = dbg(detail.clone()) }
+    p.assert_ok()
+}
+
+priv const PLAIN: str = "UInt8 Int8 UInt16 Int16 UInt32 Int32 UInt64 Int64 UInt128 Int128 UInt256 Int256 Float32 Float64 BFloat16 Bool Date Date32 DateTime DateTime64(3,'UTC') Time Time64(6) UUID IPv4 IPv6 FixedString(5) IntervalDay Decimal(9,2) Decimal(18,0) Decimal(38,5) Decimal(76,76) Enum8('a'=-128,'b,('=0,'it\\'s'=127) Enum16('x'=-32768,'y'=300) String JSON"
+
+priv fn a_type(mut t: std.Tape, deep: u64) -> str {
+    let plain: Vec<str> = PLAIN.split(" ")
+    match t.pick(if deep == 0u64 { 4u64 } else { 10u64 }) {
+        0u64 | 1u64 => plain[t.pick(plain.len())].clone(),
+        2u64 => if t.bool() { "LowCardinality(String)" } else { "LowCardinality(Nullable(String))" },
+        3u64 => "Nullable(${plain[t.pick(plain.len())]})",
+        4u64 | 5u64 => "Array(${a_type(mut t, deep - 1u64)})",
+        6u64 => "Map(${if t.bool() { "String" } else { "LowCardinality(String)" }}, ${a_type(mut t, deep - 1u64)})",
+        7u64 => "Tuple(a ${a_type(mut t, deep - 1u64)}, `b c)` ${a_type(mut t, deep - 1u64)})",
+        8u64 => "Nullable(Tuple(${a_type(mut t, deep - 1u64)}, UInt8))",
+        _ => "SimpleAggregateFunction(anyLast, ${a_type(mut t, deep - 1u64)})",
+    }
+}
+
+/// Text of a length that takes one byte, two or more to write.
+priv fn a_string(mut t: std.Tape) -> str {
+    match t.pick(12u64) { 0u64 => "", 1u64 => "é".repeat(t.uint_span(60u64, 70u64)), 2u64 => "ab".repeat(t.uint_span(8_185u64, 8_200u64)), _ => t.utf8(9u64) }
+}
+
+/// Appends a value to a column.
+priv fn put_any(mut t: std.Tape, mut c: Column) {
+    match c.ty.kind {
+        .Fixed => {
+            let v: std.bytes.Bytes = std.bytes.Bytes.new()
+            let edge: u64 = t.pick(5u64)
+            for i in 0u64..c.ty.width { v.push_byte(match edge { 0u64 => 0u8, 1u64 => 255u8, 2u64 => if i + 1u64 == c.ty.width { 128u8 } else { 0u8 }, _ => t.draw<u8>() }) }
+            if c.ty.name.starts_with("Enum") || c.ty.name == "Decimal" { v.clear(); for _ in 0u64..c.ty.width { v.push_byte(0u8) }; if c.ty.name == "Enum16" { v.clear(); v.push_u16_le(if t.bool() { 300u16 } else { 0x8000u16 }) } else { v.set(0u64, if c.ty.name == "Decimal" { t.draw<u8>() } else { [0u8, 127u8, 128u8][t.pick(3u64)] }) } }
+            c.push_raw(v)
+        }
+        .String => if c.ty.name == "JSON" { c.push_str(if t.bool() { "{}" } else { "{\"a\":\"é\"}" }) } else if t.pick(4u64) == 0u64 { c.push_bytes(t.bytes(5u64)) } else { c.push_str(a_string(mut t)) },
+        .Nullable => { c.push_null_flag(t.bool()); put_any(mut t, mut c.kids[0u64]) }
+        .Array => { for _ in 0u64..t.pick(4u64) { put_any(mut t, mut c.kids[0u64]) }; c.end_row() }
+        .Tuple => { for i in 0u64..c.kids.len() { put_any(mut t, mut c.kids[i]) }; c.rows = c.rows + 1u64 }
+        .LowCardinality => if c.ty.nullable && t.bool() { push_null_key(mut c) } else { c.push_str(a_string(mut t)) },
+    }
+}
+
+priv fn a_block(mut t: std.Tape) -> Block fails { Error } {
+    let b: Block = Block { rows: t.uint_span(1u64, 5u64), columns: [] }
+    for i in 0u64..t.uint_span(1u64, 3u64) {
+        let c: Column = Column.new("c${i}", a_type(mut t, 3u64))?
+        for _ in 0u64..b.rows { put_any(mut t, mut c) }
+        b.columns.push(move c)
+    }
+    b
+}
+
+/// All rows as RowBinary, with the names and types.
+priv fn flat(b: Block) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for c in b.columns {
+        out.push_str("${c.name} ${c.ty.text} ${c.rows}\n")
+        for i in 0u64..b.rows { c.row_binary(i, mut out) }
+    }
+    out
+}
+
+priv const END: str = "-- end of the block --"
+
+/// What `c` sends for a block. `far` is the other end of its connection.
+priv fn sent(mut c: Conn, far: std.os.Fd, b: Block) -> std.bytes.Bytes needs { Sockets } fails { Error } {
+    write_block(mut c, b)?
+    send_all(mut c, END)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while !out.view_of().ends_with(END) { let _ = std.sys.Net.recv(far, mut out) ?? fail Error.Io("nothing arrived") }
+    out.truncate(out.len() - END.len())
+    out
+}
+
+/// Reads a block of which `have` has arrived.
+priv fn got(mut c: Conn, have: [u8], mut b: Block) needs { Sockets } fails { Error } {
+    c.packed = false
+    c.other.clear()
+    c.other_at = 0u64
+    c.buf.clear()
+    c.buf.push_bytes(have)
+    c.at = 0u64
+    c.end = have.len()
+    if read_uvarint(mut c)? != 2u64 { fail Error.Protocol("not a block") }
+    read_block(mut c, mut b, true)?
+}
+
+test "prop: a block that is sent arrives as it was" (seed: u64) {
+    provide { std.sys.Host } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let cfg: Config = Config { port: std.sys.Net.local_port(listener)?, timeout_ms: 2_000u64 }
+        let c: Conn = Conn.dial(cfg)?
+        defer c.close()
+        let far: std.os.Fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move far)
+        let d: Conn = Conn.dial(cfg)?
+        defer d.close()
+        let near: std.os.Fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move near)
+        // Kept, as a client reads one block after the other into the same one.
+        let b: Block = Block.new()
+        holds(verify.check(.{ name: "blocks", seed: seed * 100_000u64 + 1u64, trials: 200u64 }) { mut t =>
+            c.compress = t.bool()
+            d.compress = c.compress
+            let why: str = try {
+                let a: Block = a_block(mut t)?
+                for x in a.columns { check_column(x, a.rows)? }
+                let wire: std.bytes.Bytes = sent(mut c, far, a)?
+                // The rest comes later.
+                let cut: u64 = t.uint_span(0u64, wire.len())
+                std.sys.Net.send(near, wire.view_of()[cut..wire.len()]) ?? fail Error.Io("cannot send")
+                got(mut d, wire.view_of()[0u64..cut], mut b)?
+                t.show("types", a.columns.map({ x => x.ty.text.clone() }))
+                if d.at != d.end { "bytes left" } else if flat(a).view_of() != flat(b).view_of() { "not the same" } else { "" }
+            } catch { e => std.text.show(e) }
+            t.show("why", why)
+            why == ""
+        })
+    }
+}
+
+@derive(Eq, Show, slaughter.Row)
+priv struct AnyRow {
+    a: bool, b: i8, c: i16, d: i32, e: i64, f: u8, g: u16, h: u32, i: u64, j: f32, k: f64,
+    l: str, m: Option<str>, n: Option<i64>, o: Vec<Option<i8>>, p: Vec<(str, Vec<u64>)>, q: (u16, Option<str>, i32), r: Option<(u8, str)>,
+}
+priv const ROW_TYPES: str = "Bool Int8 Int16 Date32 DateTime64(3) UInt8 Date IPv4 UInt64 Float32 Float64 LowCardinality(String) LowCardinality(Nullable(String)) Nullable(Decimal(18,2)) Array(Nullable(Int8)) Map(String,Array(UInt64)) Tuple(UInt16,Nullable(String),Time) Nullable(Tuple(UInt8,String))"
+
+priv fn a_number(mut t: std.Tape, lo: i64, hi: i64) -> i64 { match t.pick(4u64) { 0u64 => lo, 1u64 => hi, _ => t.int_span(lo, hi) } }
+priv fn any_row(mut t: std.Tape) -> AnyRow {
+    AnyRow {
+        a: t.bool(), b: a_number(mut t, -128, 127).to_i8(), c: a_number(mut t, -32_768, 32_767).to_i16(), d: a_number(mut t, -2_147_483_648, 2_147_483_647).to_i32(),
+        e: a_number(mut t, std.i64.MIN, std.i64.MAX), f: t.draw<u8>(), g: t.draw<u16>(), h: t.draw<u32>(), i: t.draw<u64>(),
+        j: (a_number(mut t, -9_999, 9_999).to_f64() / 8.0).to_f32(), k: a_number(mut t, -9_999_999, 9_999_999).to_f64() / 7.0,
+        l: a_string(mut t), m: if t.bool() { .Some(a_string(mut t)) } else { .None }, n: if t.bool() { .Some(a_number(mut t, -99, 99)) } else { .None },
+        o: t.vec<Option<i8>>(3u64) { mut t => if t.bool() { .Some(t.draw<i8>()) } else { .None } },
+        p: t.vec<(str, Vec<u64>)>(3u64) { mut t => (a_string(mut t), t.vec<u64>(3u64) { mut t => t.draw<u64>() }) },
+        q: (t.draw<u16>(), if t.bool() { .Some(a_string(mut t)) } else { .None }, t.draw<i32>()), r: if t.bool() { .Some((t.draw<u8>(), a_string(mut t))) } else { .None },
+    }
+}
+
+/// An empty block for `AnyRow`, with its columns in another order.
+priv fn row_block() -> Block fails { Error } {
+    let b: Block = Block.new()
+    let types: Vec<str> = ROW_TYPES.split(" ")
+    let names: Vec<str> = AnyRow.names()
+    for i in 0u64..names.len() { let k: u64 = (i + 7u64) % names.len(); b.columns.push(Column.new(names[k], types[k])?) }
+    b
+}
+
+test "prop: structs go into columns and come out the same, also from two blocks made one" (seed: u64) {
+    holds(verify.check(.{ name: "structs", seed: seed * 100_000u64 + 1u64, trials: 200u64 }) { mut t =>
+        let rows: Vec<AnyRow> = t.vec<AnyRow>(4u64) { mut t => any_row(mut t) }
+        let more: Vec<AnyRow> = t.vec<AnyRow>(4u64) { mut t => any_row(mut t) }
+        let why: str = try {
+            let a: Block = row_block()?
+            let b: Block = row_block()?
+            append_rows<AnyRow>(mut a, rows, AnyRow.bind(a)?)?
+            append_rows<AnyRow>(mut b, more, AnyRow.bind(b)?)?
+            for i in 0u64..a.columns.len() { append_column(mut a.columns[i], b.columns[i]) }
+            a.rows = a.rows + b.rows
+            for c in a.columns { check_column(c, a.rows)? }
+            let all: Vec<AnyRow> = rows.clone()
+            for x in more { all.push(x.clone()) }
+            let back: Vec<AnyRow> = a.decode<AnyRow>()?
+            t.show("in", all); t.show("out", back)
+            if back == all { "" } else { "not the same" }
+        } catch { e => std.text.show(e) }
+        t.show("why", why)
+        why == ""
+    })
+}
+
+/// Bytes with a few of them changed, gone, twice there, or cut off.
+priv fn damaged(mut t: std.Tape, b: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_bytes(b)
+    for _ in 0u64..t.uint_span(1u64, 4u64) {
+        if out.len() < 2u64 { break }
+        let at: u64 = t.pick(out.len())
+        match t.pick(5u64) {
+            0u64 => out.set(at, t.draw<u8>()),
+            1u64 => out.set(at, [0u8, 1u8, 127u8, 128u8, 255u8, '(', ')', '\''][t.pick(8u64)]),
+            2u64 => out.truncate(at),
+            kind => {
+                let rest: Vec<u8> = out.view_of()[at..out.len()].to_vec()
+                out.truncate(at)
+                if kind == 3u64 { out.push_byte(t.draw<u8>()); out.push_bytes(rest) } else { out.push_bytes(rest[1u64..rest.len()]) }
+            }
+        }
+    }
+    out
+}
+
+test "prop: a damaged block is an error or a block, never a crash" (seed: u64) {
+    provide { std.sys.Host } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let cfg: Config = Config { port: std.sys.Net.local_port(listener)?, timeout_ms: 2_000u64 }
+        let c: Conn = Conn.dial(cfg)?
+        defer c.close()
+        let far: std.os.Fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move far)
+        // Nothing more ever comes from the other end of this one.
+        let d: Conn = Conn.dial(cfg)?
+        defer d.close()
+        std.sys.Net.close_quiet(std.sys.Net.accept(listener)?)
+        c.compress = false
+        let whole: u64 = 0u64
+        holds(verify.check(.{ name: "damage", seed: seed * 100_000u64 + 1u64, trials: 400u64 }) { mut t =>
+            let wire: std.bytes.Bytes = try { let a: Block = a_block(mut t)?; sent(mut c, far, a)? } catch { _ => return false }
+            let bad: std.bytes.Bytes = damaged(mut t, wire)
+            // What reads as a block has to be one: every row is there.
+            let b: Block = Block.new()
+            d.compress = t.pick(8u64) == 0u64
+            let read: bool = try { got(mut d, bad, mut b)?; true } catch { _ => false }
+            if read { whole = whole + 1u64; try { for x in b.columns { check_shape(x, b.rows)? }; flat(b).len() > 0u64 || b.columns.len() == 0u64 } catch { _ => false } } else { true }
+        })
+        assert whole > 0u64
+    }
+}
+
+test "prop: any text is a type or an error" (seed: u64) {
+    holds(verify.check(.{ name: "types", seed: seed * 100_000u64 + 1u64, trials: 1_000u64 }) { mut t =>
+        let bad: std.bytes.Bytes = damaged(mut t, a_type(mut t, 3u64))
+        let text: str = bad.into_str_lossy()
+        t.show("text", text)
+        try { let c: Column = Column.new("a", text)?; put_any(mut t, mut c); check_shape(c, 1u64)?; let _ = enum_values(c.ty); true } catch { e => !(e is .Usage(_)) }
+    })
+}
