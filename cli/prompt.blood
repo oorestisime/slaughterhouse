@@ -502,7 +502,7 @@ priv fn Editor.learn(mut e: Editor, mut s: Session) needs { slaughter.Dial } {
 /// An error, marked so that it stands out where much is red.
 priv fn oops(s: str, color: bool) -> str { if color { "${paint(" ERROR ", BADGE, true)} ${s}" } else { s.clone() } }
 
-priv const HELP: str = "Enter runs a statement once its brackets and quotes are closed; Alt-Enter starts a new line.\nTab completes. Up and Down go through history, Ctrl-R searches it.\nEnd a query with \\G for one value per line, or with FORMAT CSV, JSON, Markdown and so on.\nCtrl-C stops a running query. Ctrl-D, exit or quit leaves. A leading space keeps a line out of history."
+priv const HELP: str = "Enter runs a statement once its brackets and quotes are closed; Alt-Enter starts a new line.\nTab completes. Up and Down go through history, Ctrl-R searches it.\nEnd a query with \\G for one value per line, or with FORMAT CSV, JSON, Markdown and so on.\n\\d shows the tables of the database, \\d NAME one table or database, \\d 'vis*' those that match.\nCtrl-C stops a running query. Ctrl-D, exit or quit leaves. A leading space keeps a line out of history."
 
 pub fn run_prompt(mut s: Session, format: Option<Format>, look: Look) needs { Shell, Screen, std.sys.Signals } fails { slaughter.Error } {
     let signals = try { std.sys.Signals.open([.Int])? } catch { x => fail .Io("cannot listen for Ctrl-C: ${std.text.show(x)}") }
@@ -525,6 +525,13 @@ pub fn run_prompt(mut s: Session, format: Option<Format>, look: Look) needs { Sh
         if !s.conn.ready() || std.sys.Clock.now() - quiet_since > IDLE_NS {
             let lost: str = try { s.wake()?; "" } catch { x => explain(x, "") }
             if lost != "" { std.sys.Stdio.eprintln(oops(lost, look.color)); continue }
+        }
+        let line: str = text.trim().replace(";", "")
+        if line == "\\d" || line.starts_with("\\d ") {
+            try { run_schema(mut s, line[2..line.len()].trim(), false, view, "\\d")? } catch { x => std.sys.Stdio.eprintln(oops(explain(x, ""), look.color)) }
+            std.sys.Stdio.eprintln("")
+            quiet_since = std.sys.Clock.now()
+            continue
         }
         for st in statements(text) {
             let t = std.time.Timer.start()
