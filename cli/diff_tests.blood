@@ -21,13 +21,9 @@ test "the name of its own database goes, and nothing else" {
     assert plain("DEFAULT shop.t.x", "shop", false) == "DEFAULT shop.t.x"
     assert unversioned("Map(String, AggregateFunction(2, sum, Int8))") == "Map(String, AggregateFunction(sum, Int8))" && unversioned("AggregateFunction(quantiles(0.5, 0.9), Int8)") == "AggregateFunction(quantiles(0.5, 0.9), Int8)"
     assert alike("AggregateFunction(uniq, Int8)", "AggregateFunction(1, uniq, Int8)") && !alike("AggregateFunction(2, uniq, Int8)", "AggregateFunction(1, uniq, Int8)")
-    // How the server writes `IN shop.n`, and other ways to name a table.
-    assert plain("SELECT a IN (shop.n), a IN (shop.n, 1), a IN (shop.f(b)) FROM loop(shop.t)", "shop", false) == "SELECT a IN (shop.n), a IN (shop.n, 1), a IN (shop.f(b)) FROM loop({db}.t)"
-    assert plain("SELECT 'shop', f('shop', a) FROM merge('shop', '^v') UNION ALL SELECT 1, 2 FROM cluster('c', shop.t) UNION ALL SELECT 1, 2 FROM cluster('c', 'shop', 't')", "shop", false) == "SELECT 'shop', f('shop', a) FROM merge('{db}', '^v') UNION ALL SELECT 1, 2 FROM cluster('c', {db}.t) UNION ALL SELECT 1, 2 FROM cluster('c', '{db}', 't')"
-    // Without quotes it can be a name of the query itself, and merge can be a function of the user.
-    for x in ["WITH shop AS (SELECT 1 AS id) SELECT id FROM numbers(1) AS a, shop, numbers(1) AS b", "SELECT merge(shop, 1), merge('shop', 1) FROM t"] { assert plain(x, "shop", false) == x }
-    assert plain("SELECT 1 FROM merge(shop, '^v')", "shop", false) == "SELECT 1 FROM merge('{db}', '^v')"
-    assert plain("SELECT a IN (shop.n) FROM t AS shop", "shop", false) == "SELECT a IN (shop.n) FROM t AS shop"
+    // Each of these can also be something else than its database, so it stays, and may show as a difference
+    // that is none. To replace it could hide one that is.
+    for x in ["SELECT a IN (shop.n) FROM t", "SELECT 1 FROM merge('shop', '^v')", "WITH 'east' AS x SELECT id FROM merge(shop, '^v')", "WITH ((x, y, z) -> y) AS cluster SELECT cluster(0, 'shop', 1)", "SELECT loop(shop.n) FROM t", "SELECT id FROM numbers(1) AS a, shop, numbers(1) AS b"] { assert plain(x, "shop", false) == x }
     // These are columns.
     assert plain("SELECT x FROM shop.t ARRAY JOIN shop.item AS x, shop.b AS y", "shop", false) == "SELECT x FROM {db}.t ARRAY JOIN shop.item AS x, shop.b AS y"
 }

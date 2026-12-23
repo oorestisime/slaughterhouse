@@ -85,7 +85,7 @@ priv fn a_table(mut t: std.Tape) -> str { pick_of(mut t, "◆.visits|◆.`odd t`
 priv fn a_query(mut t: std.Tape, deep: u64) -> str {
     let d: u64 = if deep == 0 { 0 } else { deep - 1 }
     let out: str = if t.pick(4) == 0 { "WITH ${if t.bool() { "q AS (${a_query(mut t, d)})" } else { "${an_expr(mut t, 1)} AS q" }} " } else { "" }
-    let from: str = match t.pick(if deep == 0 { 2 } else { 4 }) { 0 | 1 => a_table(mut t), 2 => "(${a_query(mut t, d)}) AS s", _ => pick_of(mut t, "numbers(5)|merge('◇', '^v')|loop(◆.visits)|cluster('c', ◆.visits)|dictionary('◇.names')|◆.visits, ◆.u|◆.visits AS v FINAL") }
+    let from: str = match t.pick(if deep == 0 { 2 } else { 4 }) { 0 | 1 => a_table(mut t), 2 => "(${a_query(mut t, d)}) AS s", _ => pick_of(mut t, "numbers(5)|merge('other', '^v')|loop(other.visits)|cluster('c', other.visits)|dictionary('◇.names')|◆.visits, ◆.u|◆.visits AS v FINAL") }
     out = "${out}SELECT ${maybe(mut t, "DISTINCT ")}${an_expr(mut t, 2)}${if t.bool() { " AS z" } else { "" }}, ${if from == "◆.visits" && t.bool() { "◆.visits.a" } else { an_expr(mut t, 1) }} FROM ${from}"
     if t.pick(4) == 0 { out = "${out} ${pick_of(mut t, "ARRAY|LEFT ARRAY")} JOIN ${a_name(mut t)} AS e" }
     if t.pick(3) == 0 { out = "${out} ${pick_of(mut t, "INNER|LEFT|GLOBAL ANY LEFT")} JOIN ${a_table(mut t)} AS j ${if t.bool() { "ON a = j.a" } else { "USING (a)" }}" }
