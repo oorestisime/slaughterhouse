@@ -13,15 +13,16 @@ test "what depends on the server is no difference" {
 
 test "the name of its own database goes, and nothing else" {
     let p = plain("SELECT shop.x, shop.t.a, b.shop.c FROM shop.t, `shop`.u WHERE a = 'shop.b' AND n IN shop.n AND dictGet('shop.d', 'x', (SELECT 1 FROM shop.w LIMIT 1)) AND shop.z", "shop", false)
-    assert p == "SELECT shop.x, t.a, b.shop.c FROM t, u WHERE a = 'shop.b' AND n IN n AND dictGet('d', 'x', (SELECT 1 FROM w LIMIT 1)) AND shop.z"
+    assert p == "SELECT shop.x, {db}.t.a, b.shop.c FROM {db}.t, {db}.u WHERE a = 'shop.b' AND n IN {db}.n AND dictGet('{db}.d', 'x', (SELECT 1 FROM {db}.w LIMIT 1)) AND shop.z"
     // Something else has that name.
     assert plain("SELECT shop.a, shop.t.a FROM (SELECT 1 AS a) AS shop", "shop", false) == "SELECT shop.a, shop.t.a FROM (SELECT 1 AS a) AS shop"
-    assert plain("EVERY 1 HOUR DEPENDS ON shop.a, other.b, shop.c", "shop", true) == "EVERY 1 HOUR DEPENDS ON a, other.b, c"
+    assert plain("EVERY 1 HOUR DEPENDS ON shop.a, other.b, shop.c", "shop", true) == "EVERY 1 HOUR DEPENDS ON {db}.a, other.b, {db}.c"
     // Without a table of that name, it may be a tuple in a column called shop.
     assert plain("DEFAULT shop.t.x", "shop", false) == "DEFAULT shop.t.x"
     assert unversioned("Map(String, AggregateFunction(2, sum, Int8))") == "Map(String, AggregateFunction(sum, Int8))" && unversioned("AggregateFunction(quantiles(0.5, 0.9), Int8)") == "AggregateFunction(quantiles(0.5, 0.9), Int8)"
     assert alike("AggregateFunction(uniq, Int8)", "AggregateFunction(1, uniq, Int8)") && !alike("AggregateFunction(2, uniq, Int8)", "AggregateFunction(1, uniq, Int8)")
-    assert plain("url('http://me:pass:word@host/a@b?c=d@e', 'CSV') AND 'x@y'", "", false) == "url('http://…@host/a@b?c=d@e', 'CSV') AND 'x@y'"
+    // These are columns.
+    assert plain("SELECT x FROM shop.t ARRAY JOIN shop.item AS x, shop.b AS y", "shop", false) == "SELECT x FROM {db}.t ARRAY JOIN shop.item AS x, shop.b AS y"
 }
 
 test "parentheses that change nothing" {
@@ -31,12 +32,13 @@ test "parentheses that change nothing" {
 }
 
 test "logins stay off the screen" {
-    for s in ["url('http://h/?user=a&password=dummy&n=1', 'CSV')", "`'http://me:dummy@host/1'`", "'http://me:dummy@h/x?k=dummy' b", "url('http://h/1', headers('Authorization' = 'dummy', 'x' = f('dummy')), 'CSV')", "\"http://a:dummy@b\" String"] {
-        assert !shown(s).contains("dummy") && shown(s).len() > 8
+    for s in ["url('http://h/?user=a&password=dummy&n=1', 'CSV')", "`'http://me:dummy@host/1'`", "'http://me:dummy@h/x?k=dummy' b", "url('http://h/1', headers('Authorization' = 'dummy', 'x' = f('dummy')), 'CSV')", "\"http://a:dummy@b\" String",
+        "url(concat('http://h/', '?password=dummy&n=1'), 'CSV')", "'http://h/?a=it\\'s&password=dummy'", "remoteSecure('h', 'a', 'b', 'me', 'dummy')", "concat('x', '&password=dummy')", "'http://h/it''s dummy'"] {
+        assert !shown(s).contains("dummy") && shown(s).len() > 4
     }
-    assert shown("url('http://h/a/b?n=1', 'CSV') + 1") == "url('http://h/a/b?…', 'CSV') + 1" && shown("a ? b : c") == "a ? b : c"
+    assert shown("url('http://h/a/b?n=1', 'CSV') + 1") == "url(…) + 1" && shown("a ? b : c 'x'") == "a ? b : c 'x'" && shown("'https://bold.example:80/x' + `url`") == "'https://bold.example:80…' + `url`"
     let v = "CREATE TABLE shop.t (`a` String DEFAULT 'http://h/?password=one') ENGINE = Memory"
-    assert told(v, v.replace("one", "two")) == ["  column a (in a part that is not shown, as it may be a login)\n    dev   String DEFAULT 'http://h/?…'\n    prod  String DEFAULT 'http://h/?…'"]
+    assert told(v, v.replace("one", "two")) == ["  column a (in a part that is not shown, as it may be a login)\n    dev   String DEFAULT '…'\n    prod  String DEFAULT '…'"]
 }
 
 /// Nothing may be the same just because nobody thought of it.
@@ -60,6 +62,9 @@ test "whatever is in a statement counts" {
         ("CREATE WINDOW VIEW shop.t TO shop.u (`a` UInt8) INNER ENGINE = AggregatingMergeTree ORDER BY a WATERMARK = toIntervalSecond(3) ALLOWED_LATENESS = toIntervalSecond(2) AS SELECT 1 AS a", "Second(2)", "Second(4)"),
         ("CREATE WINDOW VIEW shop.t TO shop.u (`a` UInt8) INNER ENGINE = AggregatingMergeTree ORDER BY a ENGINE = Memory AS SELECT 1 AS a", "Memory", "Log"),
         ("CREATE TABLE shop.t AS numbers(5)", "5", "6"),
+        ("CREATE VIEW shop.t AS WITH c AS (SELECT n FROM shop.c WHERE n > 1) SELECT count() FROM shop.c", "count() FROM shop.c", "count() FROM c"),
+        ("CREATE VIEW shop.t AS SELECT x FROM shop.u ARRAY JOIN shop.item AS x", "JOIN shop.item", "JOIN store.item"),
+        ("CREATE VIEW shop.t AS SELECT replaceRegexpOne(x, '^https://.*@', '') FROM shop.u", ".*@", "admin@"),
         ("CREATE TABLE shop.t (`TTL` UInt8, `SETTINGS` UInt8) ENGINE = MergeTree ORDER BY TTL SETTINGS index_granularity = 8192", "BY TTL", "BY SETTINGS"),
         ("CREATE TABLE shop.t (`TTL` UInt8) ENGINE = MergeTree PARTITION BY TTL ORDER BY tuple()", "PARTITION BY TTL ", ""),
         ("CREATE TABLE shop.t (`TTL` UInt8, `a` UInt8) ENGINE = MergeTree ORDER BY a + TTL", " + TTL", ""),
@@ -94,7 +99,7 @@ test "views and dictionaries" {
     let m = "CREATE MATERIALIZED VIEW shop.m REFRESH EVERY 1 HOUR APPEND TO shop.t (`a` UInt8) DEFINER = me SQL SECURITY DEFINER AS SELECT 1 AS a"
     assert told(m, m.replace("= me", "= you")) == []
     assert told(m, m.replace("1 HOUR APPEND", "2 HOUR")) == ["  refresh\n    dev   EVERY 1 HOUR APPEND\n    prod  EVERY 2 HOUR"]
-    assert told(m, m.replace("TO shop.t", "TO shop.u")) == ["  writes to\n    dev   t\n    prod  u"]
+    assert told(m, m.replace("TO shop.t", "TO shop.u")) == ["  writes to\n    dev   {db}.t\n    prod  {db}.u"]
     let d = "CREATE DICTIONARY shop.d (`id` UInt64, `n` String DEFAULT 'a') PRIMARY KEY id SOURCE(HTTP(URL 'x')) LIFETIME(MIN 0 MAX 9) LAYOUT(FLAT())"
     assert told(d, d.replace("'x'", "'y'")) == []
     assert told(d, d.replace("FLAT()", "HASHED()").replace("'a'", "'b'")) == ["  layout\n    dev   FLAT()\n    prod  HASHED()", "  column n\n    dev   String DEFAULT 'a'\n    prod  String DEFAULT 'b'"]
