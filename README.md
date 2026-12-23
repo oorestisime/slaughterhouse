@@ -31,7 +31,7 @@ for v in c.rows<Visit>("SELECT * FROM visits LIMIT 10")? {
 
 ## Quick start
 
-You need [Blood 0.0.19](https://github.com/anomalyco/blood). Add this to your `package.blood`:
+You need [Blood 0.0.20](https://github.com/anomalyco/blood). Add this to your `package.blood`:
 
 ```rust
 Package {

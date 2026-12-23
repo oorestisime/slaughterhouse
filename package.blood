@@ -1,4 +1,4 @@
-/// Native-protocol ClickHouse client. Pinned to Blood 0.0.19.
+/// Native-protocol ClickHouse client. Pinned to Blood 0.0.20.
 Package {
     name: "slaughter"
     version: "0.5.0"

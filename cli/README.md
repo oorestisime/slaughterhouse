@@ -24,7 +24,7 @@ curl -fL https://github.com/oorestisime/slaughterhouse/releases/latest/download/
 chmod +x ~/.local/bin/slaughter
 ```
 
-Or build it, on Linux or macOS, with [Blood 0.0.19](https://github.com/anomalyco/blood):
+Or build it, on Linux or macOS, with [Blood 0.0.20](https://github.com/anomalyco/blood):
 
 ```sh
 git clone https://github.com/oorestisime/slaughterhouse && cd slaughterhouse
