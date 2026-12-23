@@ -25,8 +25,8 @@ priv const MOST: u64 = 500
 /// Tables whose rows are somewhere else. What is between the parentheses of these says where, and how to log in.
 priv const FAR: str = "AZUREBLOBSTORAGE AZUREQUEUE COSN DELTALAKE DELTALAKEAZURE DELTALAKELOCAL DELTALAKES3 DISTRIBUTED EXECUTABLE EXECUTABLEPOOL EXTERNALDISTRIBUTED FILE FILELOG GCS HDFS HIVE HUDI ICEBERG ICEBERGAZURE ICEBERGHDFS ICEBERGLOCAL ICEBERGS3 JDBC KAFKA MATERIALIZEDPOSTGRESQL MONGODB MYSQL NATS ODBC OSS POSTGRESQL RABBITMQ REDIS S3 S3QUEUE SQLITE URL YTSAURUS"
 
-/// `text` without what may differ for the same table: the name of its own database, if `db` has it, the
-/// version of an aggregate's state, which only newer servers write down, and a login in a URL. With `refs`
+/// `text` without what may differ for the same table: the name of its own database, if `db` has it,
+/// a login in a URL and parentheses that change nothing. With `refs`
 /// it is a list of tables; else a name counts as one only where a table has to be, as `shop.a` can also be
 /// a column of something called shop.
 pub fn plain(text: str, db: str, refs: bool) -> str {
@@ -50,26 +50,93 @@ pub fn plain(text: str, db: str, refs: bool) -> str {
         let of = i > 1 && last == "(" && ps[i - 2].kind is .Word && (text[ps[i - 2].from..ps[i - 2].to].starts_with("dict") || text[ps[i - 2].from..ps[i - 2].to].starts_with("joinGet"))
         let named = i + 2 < ps.len() && text[ps[i + 1].from..ps[i + 1].to] == "." && (p.kind is .Word && word == db || p.kind is .Quoted && unquote(word) == db)
         let table = of || last == "IN" || from[from.len() - 1] && (refs && last != "." || last == "FROM" || last == "JOIN" || last == ",")
-        // `shop.visits.city`, unless something in the query is itself called shop.
-        let whole = last != "." && !called && i + 4 < ps.len() && text[ps[i + 3].from..ps[i + 3].to] == "." && !(ps[i + 4].kind is .Other)
+        // `shop.visits.city`, if it reads from shop.visits and nothing in the query is itself called shop.
+        let whole = named && last != "." && !called && i + 4 < ps.len() && text[ps[i + 3].from..ps[i + 3].to] == "." && !(ps[i + 4].kind is .Other) && reads(text, ps, text[p.from..ps[i + 2].to])
         if db != "" && named && (table || whole) { done = ps[i + 1].to; i += 2; continue }
         if p.kind is .Text {
             let s: str = if db != "" && of && word.starts_with("'${db}.") { "'${word[db.len() + 2..word.len()]}" } else { word.clone() }
             out.push_str(no_login(s))
             done = p.to
         }
-        // AggregateFunction(1, uniq, UInt64)
-        if p.kind is .Word && word == "AggregateFunction" && i + 4 < ps.len() && text.byte(ps[i + 1].from) == '(' && ps[i + 2].kind is .Number && text.byte(ps[i + 3].from) == ',' {
-            out.push_str("AggregateFunction(")
-            from.push(false)
-            i += 4
-            done = ps[i].from
-            continue
-        }
         i += 1
     }
     out.push_str(text[done..text.len()])
+    loose(out.into_str_lossy())
+}
+
+/// `text` without parentheses around a single expression that stands alone, as in `SELECT (a + 1) AS b`.
+/// Some versions keep them and others do not.
+priv fn loose(text: str) -> str {
+    let ps = solid(text)
+    let deep = depths(text, ps)
+    let gone: Vec<bool> = ps.map({ _ => false })
+    for i in 1..ps.len() {
+        if text.byte(ps[i].from) != '(' || !(ps[i].kind is .Other) || i + 2 >= ps.len() { continue }
+        let last: str = text[ps[i - 1].from..ps[i - 1].to].clone()
+        if last != "(" && last != "," && !(last == std.text.ascii_upper_str(last) && one_of("SELECT DISTINCT WHERE PREWHERE HAVING DEFAULT MATERIALIZED ALIAS", last)) || one_of("SELECT WITH", text[ps[i + 1].from..ps[i + 1].to]) { continue }
+        let k = i + 1
+        // With a comma it is a tuple.
+        let tuple = false
+        while k < ps.len() && deep[k] > deep[i] { if deep[k] == deep[i] + 1 && text.byte(ps[k].from) == ',' { tuple = true }; k += 1 }
+        if tuple || k >= ps.len() || k < i + 3 { continue }
+        let next: str = if k + 1 < ps.len() { text[ps[k + 1].from..ps[k + 1].to].clone() } else { ")" }
+        if next == ")" || next == "," || next == std.text.ascii_upper_str(next) && one_of("AS FROM WHERE PREWHERE GROUP ORDER HAVING LIMIT UNION SETTINGS QUALIFY WINDOW CODEC TTL STATISTICS COMMENT PRIMARY", next) { gone[i] = true; gone[k] = true }
+    }
+    let out = std.bytes.Bytes.new()
+    let done: u64 = 0
+    for i in 0..ps.len() { if gone[i] { out.push_str(text[done..ps[i].from]); done = ps[i].to } }
+    out.push_str(text[done..text.len()])
     out.into_str_lossy()
+}
+
+/// `AggregateFunction(1, uniq, UInt64)` without the version of its state.
+priv fn unversioned(text: str) -> str {
+    let ps = solid(text)
+    let out = std.bytes.Bytes.new()
+    let done: u64 = 0
+    for i in 0..ps.len() {
+        if i + 4 >= ps.len() || !word_is(text, ps[i], "AggregateFunction") || text.byte(ps[i + 1].from) != '(' || !(ps[i + 2].kind is .Number) || text.byte(ps[i + 3].from) != ',' { continue }
+        out.push_str(text[done..ps[i + 2].from])
+        done = ps[i + 4].from
+    }
+    out.push_str(text[done..text.len()])
+    out.into_str_lossy()
+}
+
+/// Whether two texts say the same. Only newer servers write down the version of a state, so one that is
+/// not there goes with any.
+priv fn alike(a: str, b: str) -> bool { a == b || unversioned(a) == b || a == unversioned(b) }
+
+priv fn ends_url(b: u8) -> bool { b == '\'' || b == '"' || b == '`' || is_space(b) }
+
+/// Text for the screen, without what may be a login: before the host of a URL, after its `?`, and in headers.
+pub fn shown(text: str) -> str {
+    let s = no_login(text)
+    let at: u64 = 0
+    while find(s, "://", at) is .Some(k) {
+        let i = k + 3
+        while i < s.len() && s.byte(i) != '?' && !ends_url(s.byte(i)) { i += 1 }
+        let end = i
+        while end < s.len() && !ends_url(s.byte(end)) { end += 1 }
+        if end > i + 1 { s = "${s[0..i + 1]}…${s[end..s.len()]}" }
+        at = k + 3
+    }
+    let from: u64 = 0
+    while find(s, "headers(", from) is .Some(k) {
+        let ps = solid(s[k..s.len()])
+        let deep = depths(s[k..s.len()], ps)
+        let e: u64 = 2
+        while e < ps.len() && deep[e] > 0 { e += 1 }
+        s = "${s[0..k]}headers(…${if e < ps.len() { s[k + ps[e].from..s.len()].clone() } else { "" }}"
+        from = k + 8
+    }
+    visible(s, false)
+}
+
+/// Whether a FROM or JOIN names this table.
+priv fn reads(text: str, ps: Vec<Piece>, table: str) -> bool {
+    for i in 1..ps.len() { if (word_is(text, ps[i - 1], "FROM") || word_is(text, ps[i - 1], "JOIN")) && i + 2 < ps.len() && text[ps[i].from..ps[i + 2].to] == table { return true } }
+    false
 }
 
 /// `http://me:secret@host/x` as `http://…@host/x`. ClickHouse shows those as they are.
@@ -86,21 +153,25 @@ priv fn no_login(s_: str) -> str {
     s
 }
 
-/// A column without its comment, and without the parentheses that some versions put around a default.
+/// A column without its comment.
 priv fn column_text(s: str) -> str {
     let ps = solid(s)
     let deep = depths(s, ps)
-    for i in 0..ps.len() {
-        if deep[i] > 0 || !(ps[i].kind is .Word) || i + 1 >= ps.len() { continue }
-        let word = s[ps[i].from..ps[i].to]
-        if word == "COMMENT" && ps[i + 1].kind is .Text { return column_text("${s[0..ps[i].from].trim()}${s[ps[i + 1].to..s.len()]}") }
-        if (word == "DEFAULT" || word == "MATERIALIZED" || word == "ALIAS") && s.byte(ps[i + 1].from) == '(' {
-            let k = i + 2
-            while k < ps.len() && deep[k] > 0 { k += 1 }
-            if k < ps.len() && (k + 1 == ps.len() || ps[k + 1].kind is .Word && one_of("CODEC TTL STATISTICS SETTINGS COMMENT PRIMARY", s[ps[k + 1].from..ps[k + 1].to])) { return column_text("${s[0..ps[i + 1].from]}${s[ps[i + 1].to..ps[k].from]}${s[ps[k].to..s.len()]}") }
-        }
-    }
+    for i in 1..ps.len() { if deep[i] == 0 && s[ps[i - 1].from..ps[i - 1].to] == "COMMENT" && ps[i].kind is .Text { return "${s[0..ps[i - 1].from].trim()}${s[ps[i].to..s.len()]}" } }
     s.clone()
+}
+
+/// Whether this is an index or the like. Columns come in quotes, unless a setting says otherwise, and one
+/// may be called INDEX.
+priv fn is_part(s: str, ps: Vec<Piece>) -> bool {
+    if ps.len() < 4 || !(ps[0].kind is .Word) { return false }
+    let third = s[ps[2].from..ps[2].to]
+    match s[ps[0].from..ps[0].to] {
+        "INDEX" => ps.any({ p => s[p.from..p.to] == "TYPE" }),
+        "PROJECTION" => third == "(" && one_of("SELECT WITH", s[ps[3].from..ps[3].to]) || third == "INDEX",
+        "CONSTRAINT" => third == "CHECK" || third == "ASSUME",
+        _ => false,
+    }
 }
 
 /// The engine with all that it was given, except for where the replicas of a table find each other.
@@ -135,19 +206,26 @@ pub fn outline_of(name: str, engine: str, made: str, query: str, db: str) -> Out
     let sorted = ""
     let primary = ""
     let settings: Vec<str> = []
+    let seen: Vec<str> = []
     for (what, text) in sections(made) {
+        // A keyword twice, or without anything, may be a name. Whatever it is, it counts.
+        if text == "" || what != "SETTINGS" && seen.any({ x => x == what }) { t.facts.push(Fact { what: "also ${std.text.ascii_lower_str(what)}", text: plain(text, db, false) }); continue }
+        seen.push(what.clone())
+        let size = solid(text).len()
         match what {
-            "ENGINE" if facts[0].text == engine => facts[0].text = plain(engine_fact(engine, text, db), db, false),
+            "ENGINE" => facts[0].text = plain(engine_fact(engine, text, db), db, false),
             "ORDER BY" => sorted = key_text(text),
             "PRIMARY KEY" => primary = if text == "tuple()" { text.clone() } else { key_text(text) },
             "PARTITION BY" => facts[3].text = plain(key_text(text), db, false),
             "SAMPLE BY" => facts[4].text = plain(key_text(text), db, false),
-            "TTL" if facts[5].text == "" => facts[5].text = plain(text, db, false),
+            "TTL" => facts[5].text = plain(text, db, false),
             "REFRESH" => facts[6].text = plain(text, db, true),
             "TO" => facts[7].text = plain(written_to(made), db, true),
             "AS" => if !add.0 { facts[8].text = plain(text, db, false) },
             "SETTINGS" => for x in parts(if text.starts_with("(") { text.clone() } else { "(${text})" }) { settings.push(x.clone()) },
-            "DEFINER" | "SQL SECURITY" | "SOURCE" => {}
+            "DEFINER" if size <= 4 => {}
+            "SQL SECURITY" if size == 1 => {}
+            "SOURCE" if after_group(text, solid(text), 0) == size => {}
             "COMMENT" => {
                 let more: str = text[solid(text)[0].to..text.len()].trim().clone()
                 if more != "" { t.facts.push(Fact { what: "after the comment", text: plain(more, db, false) }) }
@@ -163,11 +241,11 @@ pub fn outline_of(name: str, engine: str, made: str, query: str, db: str) -> Out
     for i in items(made) {
         let ps = solid(i)
         if ps.len() == 0 { continue }
-        if ps[0].kind is .Quoted {
+        if !is_part(i, ps) {
             let column = unquote(i[0..ps[0].to])
             facts.push(Fact { what: "column ${name_text(column, true)}", text: plain(column_text(i[ps[0].to..i.len()].trim()), db, false) })
             t.columns.push(move column)
-        } else { let k = std.num.min<u64>(1, ps.len() - 1); facts.push(Fact { what: i[0..ps[k].to].clone(), text: plain(i[ps[k].to..i.len()].trim(), db, false) }) }
+        } else { facts.push(Fact { what: i[0..ps[1].to].clone(), text: plain(i[ps[1].to..i.len()].trim(), db, false) }) }
     }
     if !add.1 {
         for x in settings {
@@ -200,14 +278,14 @@ pub fn parted(a: str, b: str) -> (str, str) {
 }
 
 priv fn only(f: Fact, name: str, color: bool) -> str {
-    "  only in ${paint(name, RUST, color)}: ${visible(f.what, false)}${if f.what.starts_with("setting ") { " = " } else { " " }}${cut_to(visible(f.text, false), 200)}"
+    "  only in ${paint(name, RUST, color)}: ${shown(f.what)}${if f.what.starts_with("setting ") { " = " } else { " " }}${cut_to(shown(f.text), 200)}"
 }
 
 /// `what` with the text of either side below it.
 priv fn both(what: str, x: str, y: str, names: (str, str), color: bool) -> str {
     let wide = std.num.max<u64>(names.0.len(), names.1.len())
-    let (l, r) = parted(x, y)
-    let out = "  ${visible(what, false)}"
+    let (l, r) = parted(shown(x), shown(y))
+    let out = "  ${shown(what)}${if l == r { " (in a part that is not shown, as it may be a login)" } else { "" }}"
     for (name, s) in [(names.0.clone(), l), (names.1.clone(), r)] { out = "${out}\n    ${paint(fit(name, wide, false), RUST, color)}  ${if s == "" { "none" } else { visible(s, false) }}" }
     out
 }
@@ -221,7 +299,7 @@ pub fn differences(a: Outline, b: Outline, names: (str, str), color: bool) -> Ve
     for f in a.facts {
         let _ = here.insert(f.what.clone(), 0)
         let i = there.get(f.what) ?? b.facts.len()
-        if i == b.facts.len() { out.push(only(f, names.0, color)) } else if b.facts[i].text != f.text { out.push(both(f.what, f.text, b.facts[i].text, names, color)) }
+        if i == b.facts.len() { out.push(only(f, names.0, color)) } else if !alike(f.text, b.facts[i].text) { out.push(both(f.what, f.text, b.facts[i].text, names, color)) }
     }
     for f in b.facts { if !here.contains(f.what) { out.push(only(f, names.1, color)) } }
     // An INSERT without a list of columns goes by their order.

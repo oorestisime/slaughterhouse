@@ -121,13 +121,17 @@ pub fn sections(sql: str) -> Vec<(str, str)> {
     i += if i + 2 < ps.len() && sql.byte(ps[i + 2].from) == '.' { 4 } else { 2 }
     let name = "rest"
     let from: u64 = if i < ps.len() { ps[i].from } else { sql.len() }
+    // Where the text of the current clause begins.
+    let start = from
     // Before the columns and the engine of a view comes when it runs and where it writes to.
     let head = true
     while i < ps.len() {
         let word: str = if ps[i].kind is .Word || ps[i].kind is .Other { sql[ps[i].from..ps[i].to].clone() } else { "" }
         let next: str = if i + 1 < ps.len() { sql[ps[i + 1].from..ps[i + 1].to].clone() } else { "" }
         let text = i + 1 < ps.len() && ps[i + 1].kind is .Text
-        let found: u64 = if deep[i] > 0 || i > 0 && sql.byte(ps[i - 1].from) == '.' { 0 } else { match word {
+        // `ORDER BY TTL` is about a column.
+        let first = name != "rest" && ps[i].from == start
+        let found: u64 = if deep[i] > 0 || first || i > 0 && sql.byte(ps[i - 1].from) == '.' { 0 } else { match word {
             "(" if head => 1,
             "REFRESH" | "TO" if head => 1,
             "PARTITION" | "ORDER" | "SAMPLE" if next == "BY" => 2,
@@ -147,6 +151,7 @@ pub fn sections(sql: str) -> Vec<(str, str)> {
         if word != "REFRESH" && word != "TO" { head = false }
         from = if word == "(" { ps[i].from } else { ps[i + found - 1].to }
         if word == "AS" { break }
+        start = if i + found < ps.len() { ps[i + found].from } else { sql.len() }
         i += found
         if word == "(" {
             while i < ps.len() && !(deep[i] == 0 && sql.byte(ps[i].from) == ')') { i += 1 }
@@ -158,7 +163,7 @@ pub fn sections(sql: str) -> Vec<(str, str)> {
         }
     }
     out.push((name, sql[from..sql.len()].trim().clone()))
-    out.filter({ x => x.1 != "" })
+    out.filter({ x => x.1 != "" || x.0 != "rest" })
 }
 
 /// One of them, or nothing.

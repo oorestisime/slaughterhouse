@@ -133,7 +133,7 @@ slaughter diff dev prod 'logs.*'   # another database than the ones the connecti
 
 It compares columns with their types, defaults, codecs and TTLs, and their order; engines, sort keys, partitions, indexes, projections, constraints and settings; the queries of views; and dictionaries. The same table counts as the same if it is a `MergeTree` here and a `SharedMergeTree` on ClickHouse Cloud, if the two databases have different names, or if two versions of ClickHouse write it down differently.
 
-It leaves out only this: comments, who a view runs as, which disks a table is on, logins in URLs, and where dictionaries and tables such as `Kafka`, `URL` or `Distributed` get their rows. Anything else in the statement that creates a table counts, also what this version does not know yet. If in doubt, it reports a difference.
+It leaves out only this: comments, who a view runs as, which disks a table is on, the user and password before the host of a URL, and where dictionaries and tables such as `Kafka`, `URL` or `Distributed` get their rows. Anything else in the statement that creates a table counts, also what this version does not know yet. If in doubt, it reports a difference. What may be a login is not shown, such as what follows the `?` in a URL.
 
 The exit code is 0 if all is the same, 1 if something differs and 2 if it could not compare, so it can stop a deployment. Both users need `SELECT` on the tables. A table that one of them cannot see at all looks like one that is not there.
 

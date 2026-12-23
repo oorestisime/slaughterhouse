@@ -103,6 +103,12 @@ PAIRS = [
     ("CREATE MATERIALIZED VIEW @.x REFRESH EVERY 1 HOUR DEPENDS ON @.%s (a UInt8) ENGINE = MergeTree ORDER BY a EMPTY AS SELECT 1 AS a", "one", "two"),
     ("CREATE DICTIONARY @.x (id UInt64, source UInt64) PRIMARY KEY %s SOURCE(NULL()) LAYOUT(FLAT()) LIFETIME(0)", "id", "source"),
     ("CREATE DICTIONARY @.x (id UInt64, s String) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'rep')) LAYOUT(FLAT()) LIFETIME(0) SETTINGS(max_threads = %s)", "1", "2"),
+    ("CREATE TABLE @.x (TTL UInt8, SETTINGS UInt8) ENGINE = MergeTree ORDER BY %s", "TTL", "SETTINGS"),
+    ("CREATE TABLE @.x (TTL UInt8) ENGINE = MergeTree %s ORDER BY tuple()", "PARTITION BY TTL", ""),
+    (f"CREATE TABLE @.x ({A} Tuple(t Tuple(x UInt8)), {B} Tuple(t Tuple(x UInt8)), y UInt8 DEFAULT %s.t.x) ENGINE = Memory", A, B),
+    ("CREATE VIEW @.x AS SELECT * FROM url('http://127.0.0.1:1/?user=a&password=swordfish&n=%s', 'CSV', 'a UInt8')", "1", "2"),
+    ("CREATE VIEW @.x AS SELECT 'http://me:swordfish@host/%s'", "1", "2"),
+    ("CREATE VIEW @.x AS SELECT * FROM url('http://127.0.0.1:1/%s', 'CSV', 'a UInt8', headers('Authorization' = 'swordfish'))", "1", "2"),
     ("CREATE VIEW @.x AS SELECT * FROM url('http://me:swordfish@127.0.0.1:1/%s', 'CSV', 'a UInt8')", "1", "2"),
 ]
 for sql, x, y in PAIRS:
