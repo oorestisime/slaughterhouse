@@ -495,7 +495,7 @@ priv fn Editor.remember(mut e: Editor, s: str) needs { std.sys.Env, std.sys.Fs }
 
 priv fn Editor.learn(mut e: Editor, mut s: Session) needs { slaughter.Dial } {
     let sql = "SELECT toValidUTF8(word) AS word, toString(context) AS kind, toValidUTF8(ifNull(belongs, '')) AS parent FROM system.completions WHERE context IN ('keyword', 'function', 'table function', 'table', 'column', 'database', 'data type', 'table engine', 'format', 'setting')"
-    e.words = try { s.conn.rows_with<Word>(sql, slaughter.Options {})? } catch { _ => [] }
+    e.words = try { s.conn.rows_with<Word>(sql, slaughter.Options { settings: s.guards() })? } catch { _ => [] }
     if e.words.len() == 0 { for k in KEYWORDS.split(" ") { e.words.push(Word { word: k.clone(), kind: "keyword", parent: "" }) } }
 }
 
@@ -514,7 +514,7 @@ pub fn run_prompt(mut s: Session, format: Option<Format>, look: Look) needs { Sh
     std.sys.Stdio.eprintln("${if look.width >= 48 { "  " } else { "" }}ClickHouse ${s.conn.server.major}.${s.conn.server.minor}.${s.conn.server.patch} at ${visible(s.cfg.host, false)}. Type help for the keys.\n")
     let quiet_since = std.sys.Clock.now()
     loop {
-        e.label = "${visible(s.cfg.database, false)} ❯"
+        e.label = "${s.guard.label()}${visible(s.cfg.database, false)} ❯"
         let .Some(text) = e.read() else { break }
         let word = std.text.ascii_lower_str(text.trim().replace(";", ""))
         if word == "exit" || word == "quit" || word == "\\q" { break }
@@ -523,13 +523,14 @@ pub fn run_prompt(mut s: Session, format: Option<Format>, look: Look) needs { Sh
         // The size may have changed since.
         let view = Look { width: screen_width(), ..look }
         if !s.conn.ready() || std.sys.Clock.now() - quiet_since > IDLE_NS {
-            let lost: str = try { s.wake()?; "" } catch { x => explain(x, "") }
+            let lost: str = try { s.wake()?; "" } catch { x => s.why(x, "") }
             if lost != "" { std.sys.Stdio.eprintln(oops(lost, look.color)); continue }
         }
         for st in statements(text) {
             let t = std.time.Timer.start()
             let bad: Option<slaughter.Error> = if insert_of(st.sql) is .Some(i) {
                 try {
+                    s.guard.allow(st.sql)?
                     if i.data == "" { fail .Usage("write the rows after VALUES or FORMAT, or leave the prompt and pipe them in") }
                     let named: Option<str> = i.format.clone()
                     let data = std.bytes.Bytes.new()
@@ -551,7 +552,7 @@ pub fn run_prompt(mut s: Session, format: Option<Format>, look: Look) needs { Sh
             }
             if move bad is .Some(x) {
                 let stopped = match x { .Server { code, .. } => code == 394, _ => false }
-                std.sys.Stdio.eprintln(if stopped { paint("Stopped after ${took(t.elapsed_ms())}", "2", look.color) } else { oops(explain(x, st.sql), look.color) })
+                std.sys.Stdio.eprintln(if stopped { paint("Stopped after ${took(t.elapsed_ms())}", "2", look.color) } else { oops(s.why(x, st.sql), look.color) })
                 break
             }
             // What changes the names to complete, or the database to come back to.
