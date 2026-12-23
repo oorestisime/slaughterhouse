@@ -26,13 +26,13 @@ test "top fits its screen and leaves values on the server" {
         t.open = false
     }
     assert t.lines(120, 24).any({ l => l.contains("SELECT 1") && l.contains("50%") })
-    assert processes_sql(t.options).contains("normalizeQuery")
+    assert processes_sql(t.options, "1").contains("normalizeQuery")
     // The query is gone, so its details do not turn into those of another.
     t.open = true
     t.chosen = "gone"
     assert t.lines(120, 24).any({ l => l.contains("has ended") })
     t.options.text = false
-    assert !processes_sql(t.options).contains("substring(")
+    assert !processes_sql(t.options, "1").contains("substring(")
 }
 
 test "the chosen query stays when it ends" {
@@ -99,6 +99,14 @@ test "recent queries: rates leave out what is not in the log yet" {
     assert r.sql(o, "1").contains("normalizeQuery") && !r.sql(o, "1").contains("clusterAllReplicas")
     r.wide = true
     assert r.sql(o, "1").contains("clusterAllReplicas")
+    // Values in a query that does not parse cannot be told apart.
+    assert r.sql(o, "1").contains("exception_code = 62")
+    r.held = .Some(shape.clone())
+    r.take([], [])
+    assert r.gone && r.details(shape, o, 100)[1].contains("any more")
+    let none: Vec<str> = []
+    r.table(o, Filter {}, 80, 5, mut none)
+    assert none.len() == 2 && std.text.str_width(none[1]) <= 80
     let shy = TopOptions { text: false, ..o }
     assert !r.sql(shy, "1").contains("any(query)")
 }
@@ -108,11 +116,11 @@ test "filters" {
     assert f.text == "Grafana -now64 user:me >1.5s errors" && f.words == ["Grafana"] && f.without == ["now64"] && f.users == ["me"] && f.errors && f.slower == .Some(1500.0)
     assert Filter.of(">500ms").slower == .Some(500.0) && Filter.of(">2m").slower == .Some(120_000.0) && Filter.of(">70").slower == .Some(70.0) && Filter.of(">x").words == [">x"]
     let params: Vec<slaughter.Pair> = []
-    let sql = f.sql(mut params)
+    let sql = f.sql(false, mut params)
     assert params.len() == 3 && params[0].value == "Grafana" && !sql.contains("Grafana") && sql.contains(">= 1500")
-    assert Filter {}.sql(mut params) == "1"
+    assert Filter {}.sql(true, mut params) == "1"
     let next = Filter.of("a").next()
     assert next.text == "a errors" && next.next().text == "a >1s" && next.next().next().text == "a"
-    let p = process("q", 2.0, 1)
-    assert Filter.of("select").fits(p) && Filter.of("user:U >1s").fits(p) && !Filter.of("-select").fits(p) && !Filter.of(">3s").fits(p) && !Filter.of("user:x").fits(p)
+    let running = f.sql(true, mut params)
+    assert running.contains("q.elapsed * 1000 >= 1500") && running.contains("AND 0") && !running.contains("query_duration_ms")
 }

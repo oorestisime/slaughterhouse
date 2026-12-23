@@ -22,6 +22,8 @@ pub struct Recent {
     list: Vec<Shape> = [],
     /// The open one, as it was last seen.
     held: Option<Shape> = .None,
+    /// It is not in the list any more, so what is known of it is from before.
+    gone: bool = false,
     chosen: str = "",
     /// Seconds to look back.
     window: u64 = 60,
@@ -46,16 +48,18 @@ priv fn Recent.source(r: Recent) -> str {
 pub fn Recent.sql(r: Recent, o: TopOptions, cond: str) -> str {
     // What an error says can hold values.
     let said: str = if o.values && o.text { "toValidUTF8(substring(argMaxIf(q.exception, q.event_time, q.type != 'QueryFinish'), 1, 2000))" } else { "''" }
-    "SELECT concat(toString(normalized_query_hash), ' ', user) AS id, toValidUTF8(user) AS user, toString(any(query_kind)) AS kind, ${text_sql("any(query)", o)} AS query, count() AS runs, countIf(type != 'QueryFinish') AS errors, toFloat64(quantile(0.5)(query_duration_ms)) AS p50, toFloat64(quantile(0.95)(query_duration_ms)) AS p95, avg(read_rows) AS rows_read, avg(written_rows) AS rows_written, avg(memory_usage) AS memory, toFloat64(sum(query_duration_ms)) AS total_ms, toFloat64(now()) - toFloat64(max(event_time)) AS age, sum(count()) OVER () AS all_runs, sum(countIf(type != 'QueryFinish')) OVER () AS all_errors, toFloat64(sum(sum(query_duration_ms)) OVER ()) AS all_ms, if(errors > 0, toString(errorCodeToName(argMaxIf(q.exception_code, q.event_time, q.type != 'QueryFinish'))), '') AS error, ${said} AS message FROM ${r.source()} AND ${cond} GROUP BY normalized_query_hash, user ORDER BY ${match r.by { .Load => "total_ms", .Runs => "runs", .Slow => "p95", .Errors => "errors" }} DESC, runs DESC, id LIMIT 200"
+    // In a query that does not parse, nobody can tell where the values are.
+    let text: str = if o.text && !o.values { "if(countIf(q.exception_code = 62) > 0, '(syntax error, v shows the query)', ${text_sql("any(query)", o)})" } else { text_sql("any(query)", o) }
+    "SELECT concat(toString(normalized_query_hash), ' ', user) AS id, toValidUTF8(user) AS user, toString(any(query_kind)) AS kind, ${text} AS query, count() AS runs, countIf(type != 'QueryFinish') AS errors, toFloat64(quantile(0.5)(query_duration_ms)) AS p50, toFloat64(quantile(0.95)(query_duration_ms)) AS p95, avg(read_rows) AS rows_read, avg(written_rows) AS rows_written, avg(memory_usage) AS memory, toFloat64(sum(query_duration_ms)) AS total_ms, toFloat64(now()) - toFloat64(max(event_time)) AS age, sum(count()) OVER () AS all_runs, sum(countIf(type != 'QueryFinish')) OVER () AS all_errors, toFloat64(sum(sum(query_duration_ms)) OVER ()) AS all_ms, if(errors > 0, toString(errorCodeToName(argMaxIf(q.exception_code, q.event_time, q.type != 'QueryFinish'))), '') AS error, ${said} AS message FROM ${r.source()} AND ${cond} GROUP BY normalized_query_hash, user ORDER BY ${match r.by { .Load => "total_ms", .Runs => "runs", .Slow => "p95", .Errors => "errors" }} DESC, runs DESC, id LIMIT 200"
 }
 
 /// Asks the server once.
 pub fn Recent.look(mut r: Recent, mut s: Session, o: TopOptions, f: Filter) needs { slaughter.Dial } fails { slaughter.Error } {
     let opts = s.options("")
-    let cond = f.sql(mut opts.params)
+    let cond = f.sql(false, mut opts.params)
     let list: Vec<Shape> = try { s.conn.rows_with<Shape>(r.sql(o, cond), opts.clone())? } catch {
         // Without the permission or the cluster for it, the server at hand will do.
-        slaughter.Error.Server { .. } if r.wide => {
+        slaughter.Error.Server { code, .. } if r.wide && (code == 497 || code == 701 || code == 170) => {
             r.wide = false
             if !s.conn.ready() { s.reopen()? }
             s.conn.rows_with<Shape>(r.sql(o, cond), opts.clone())?
@@ -78,7 +82,8 @@ pub fn Recent.take(mut r: Recent, move list: Vec<Shape>, found: Vec<Tick>) {
     for _ in 0..late { let _ = ticks.pop() ?? 0.0 }
     r.ticks = move ticks
     let open: str = match r.held { .Some(h) => h.id.clone(), .None => "" }
-    for x in list { if x.id == open { r.held = .Some(x.clone()) } }
+    r.gone = true
+    for x in list { if x.id == open { r.held = .Some(x.clone()); r.gone = false } }
     r.list = move list
 }
 
@@ -95,6 +100,7 @@ pub fn Recent.position(r: Recent) -> u64 {
 /// `412`, `3.4`, `0.07`
 pub fn rate_text(v: f64) -> str {
     if v >= 100.0 || v == 0.0 { return count_text(v) }
+    if v < 0.005 { return "<0.01" }
     let s = ""
     std.text.push_f64(mut s, v, if v >= 1.0 { 1 } else { 2 })
     s
@@ -153,7 +159,7 @@ pub fn Recent.table(r: Recent, o: TopOptions, f: Filter, width: u64, room: u64, 
         if o.text { l.sql(one_line(x.query)) } else { l.put(x.kind, "") }
         out.push(l.end())
     }
-    if r.list.len() == 0 { out.push(paint("${margin}${if f.text != "" { "Nothing like that" } else { "No query" }} finished in the last ${window_text(r.window)}, or the server has not written it to its log yet.", DIM, color)) }
+    if r.list.len() == 0 { out.push(paint(cut_to("${margin}${if f.text != "" { "Nothing like that" } else { "No query" }} finished in the last ${window_text(r.window)}, or the server has not written it to its log yet.", width), DIM, color)) }
 }
 
 /// One shape in full.
@@ -161,10 +167,10 @@ pub fn Recent.details(r: Recent, x: Shape, o: TopOptions, width: u64) -> Vec<str
     let color = o.look.color
     let load: f64 = if x.all_ms > 0.0 { x.total_ms / x.all_ms } else { 0.0 }
     let out = facts([
-        ("User", visible(x.user, false)), ("Runs", "${x.runs} in the last ${window_text(r.window)}, ${rate_text(r.rate(x.runs))} a second"),
+        ("User", visible(x.user, false)), ("Runs", if r.gone { "not in the list for the last ${window_text(r.window)} any more; below is what it was" } else { "${x.runs} in the last ${window_text(r.window)}, ${rate_text(r.rate(x.runs))} a second" }),
         ("Errors", "${x.errors}${if x.errors > 0 { ", the last one ${visible(x.error, false)}${if o.text && !o.values { ". v shows what it said" } else { "" }}" } else { "" }}"), ("Takes", "${ms_text(x.p50)} for half of them, up to ${ms_text(x.p95)} for 95%"),
         ("Memory", "${size_text(x.memory)} on average"), ("Read", "${count_text(x.rows_read)} rows on average"), ("Written", "${count_text(x.rows_written)} rows on average"),
-        ("Last", "${span_text(std.num.max<f64>(x.age, 0.0))} ago"),
+        ("Last", if r.gone { "a while ago" } else { "${span_text(std.num.max<f64>(x.age, 0.0))} ago" }),
     ], width, color)
     if width > 20 {
         let l = Strip.new(width, color, "")
