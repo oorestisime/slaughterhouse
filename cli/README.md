@@ -1,6 +1,6 @@
 # slaughter
 
-A small ClickHouse client for the terminal: queries, inserts from files and pipes, a prompt with completion, and a live view of what the server is doing. One 2.7 MB file, ready in a millisecond.
+A small ClickHouse client for the terminal: queries, inserts from files and pipes, a prompt with completion, and a live view of what the server is doing. One 2.8 MB file, ready in a millisecond.
 
 ```console
 $ slaughter "SELECT city, count() AS visits, avg(seconds) AS avg FROM visits GROUP BY city ORDER BY city"
@@ -11,15 +11,15 @@ $ slaughter "SELECT city, count() AS visits, avg(seconds) AS avg FROM visits GRO
 2 rows in 3 ms
 ```
 
-Built with [slaughterhouse](https://github.com/oorestisime/slaughterhouse), a ClickHouse library for [Blood](https://github.com/anomalyco/blood).
+Built with [Slaughterhouse](..), the ClickHouse library in this repository.
 
 ## Install
 
-With Blood 0.0.19 on Linux or macOS:
+With [Blood 0.0.19](https://github.com/anomalyco/blood) on Linux or macOS:
 
 ```sh
-git clone https://github.com/oorestisime/slaughter && cd slaughter
-scripts/build.sh            # makes bin/slaughter
+git clone https://github.com/oorestisime/slaughterhouse && cd slaughterhouse
+blood build terminal_client.main -o ~/.local/bin/slaughter
 ```
 
 ## Connect
@@ -88,20 +88,10 @@ GRANT SELECT ON system.merges TO watcher;
 - `top` shows the one server it is connected to. A ClickHouse Cloud service has several.
 - `Variant`, `Dynamic` and `AggregateFunction` columns need a cast in the query, as in `x::String`.
 - When you stop a query, ClickHouse sends its full text back. `top` drops it.
-- ClickHouse's own `input_format_csv_detect_header=0` and `input_format_tsv_detect_header=0`, with `--set`, keep a first line that looks like column names.
+- ClickHouse's own `input_format_csv_detect_header=0` and `input_format_tsv_detect_header=0`, with `--set`, keep a first line that looks like column names. A second line that looks like their types has to match the table; if it is a row, name the format, as in `FORMAT CSVWithNames`.
 - Rows are read on this side, so ClickHouse's `input_format_*` settings do not apply. The few that do are the header ones above, `format_csv_delimiter` and `input_format_null_as_default`; the rest are refused.
 - A large insert is not all or nothing: if a value is refused far into a file, rows before it may be in the table.
 - ClickHouse reads floats inside arrays and maps quickly rather than exactly, so their last digit can change.
 - Tables on a terminal stop after 10,000 rows. Everything else prints all of them.
 
 </details>
-
-## Tests
-
-```sh
-blood test
-scripts/compare.py 9000     # output against clickhouse client, byte for byte
-scripts/inserts.py 9000     # random rows of 40 types, in and back out, and what must be refused
-```
-
-MIT
