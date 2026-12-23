@@ -229,7 +229,7 @@ Elapsed time is mostly the network's, so there everyone is close.
 | `i32`, `i64` | `Decimal` of up to 9 or 18 digits, without the decimal point |
 | `std.bytes.Bytes` | `String` or any fixed-width type, such as `UUID`: raw bytes |
 
-`LowCardinality(T)` reads as `T`. When a column has another name, say so on the field: `@slaughter.Row(column: "user id")`.
+`LowCardinality(T)` reads as `T`. `Variant` and `Dynamic` have no field; [read them by column](#values-of-several-types). When a column has another name, say so on the field: `@slaughter.Row(column: "user id")`.
 
 ### JSON
 
@@ -243,6 +243,23 @@ let events = c.rows<Event>("SELECT id, body, body.user.name.:String AS user FROM
 ```
 
 The server does the parsing, so you can pull single paths out in SQL, like `user` here. ClickHouse writes `1.0` as `1`, so declare a type, as in `JSON(price Float64)`, where that matters. To insert, use a `str` field or `push_str`. The switch changes a server setting, so leave it off for users with `readonly = 1`.
+
+### Values of several types
+
+A `Variant` or `Dynamic` column has a child for each type, and `variant_at` says which one holds a row:
+
+```rust
+if col.variant_at(i) is .Some((k, row)) {
+    let values = col.child(k)
+    if values.ty.name == "UInt64" { total += values.u64_at(row) }
+}
+```
+
+Nulls give `.None`. In a `Dynamic` column the types can change from block to block. One with values of more types than it has room for, usually 32, needs `json: true` too.
+
+### Totals
+
+`c.totals` has the row of `WITH TOTALS` once `next` has returned `false`, and `c.extremes` the lowest and highest values if you set `extremes`. Both are blocks, with 0 rows if the query has none.
 
 ## TLS
 
@@ -265,7 +282,8 @@ A `Batcher` retries for you. Everywhere else, that is yours to decide.
 
 ## Not yet
 
-- `Variant`, `Dynamic` and `AggregateFunction` columns
+- `AggregateFunction` columns; read them with `finalizeAggregation(x)`
+- Inserting into `Variant` and `Dynamic` columns, or reading them into structs
 - Inserting into dictionaries of anything but text, such as `LowCardinality(UInt64)`
 - Failover between hosts
 

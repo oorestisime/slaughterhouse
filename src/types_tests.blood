@@ -11,12 +11,24 @@ test "type names parse into layouts" {
     let named: Type = Type.parse("Tuple(id UInt64, `odd name(` Array(UInt8), DateTime64(3, 'UTC'))")?
     assert named.kids.len() == 3u64 && named.kids[1u64].kind == .Array && named.kids[2u64].width == 8u64
     assert Type.parse("LowCardinality(Nullable(String))")?.kids[0u64].kind == .String
-    for s in ["", "Array", "Array(", "Array()", "Array(UInt8", "Nope", "FixedString()", "FixedString(0)", "Map(UInt8)", "Dynamic", "Tuple()"] {
+    for s in ["", "Array", "Array(", "Array()", "Array(UInt8", "Nope", "FixedString()", "FixedString(0)", "Map(UInt8)", "Variant()", "Variant(Nope)", "AggregateFunction()", "Tuple()"] {
         assert bad_type(s)
     }
     let json: Type = Type.parse("Array(JSON(max_dynamic_paths=8, a.b UInt32, SKIP REGEXP 'x)'))")?
     assert json.kids[0u64].kind == .String && json.kids[0u64].name == "JSON"
+    let either: Type = Type.parse("Array(Variant(Array(UInt8), String, Tuple(a UInt8, b Dynamic(max_types=3))))")?.kids[0u64]
+    assert either.kind == .Variant && either.kids.len() == 3u64 && either.kids[2u64].kids[1u64].name == "Dynamic"
     let deep: str = "UInt8"
     for _ in 0u64..100u64 { deep = "Array(${deep})" }
     assert bad_type(deep)
+}
+
+test "aggregate states say how to read them" {
+    for (ty, merge) in [
+        ("AggregateFunction(sum, UInt64)", "sumMerge(x)"), ("Array(AggregateFunction(2, uniqIf, String, UInt8))", "uniqIfMerge(x)"),
+        ("AggregateFunction(1, quantiles(0.5, 0.9), Int8)", "quantilesMerge(0.5, 0.9)(x)"),
+    ] {
+        let why: str = try { let _ = Type.parse(ty)?; "" } catch { e => if e is .Unsupported(s) { s } else { "" } }
+        assert why.ends_with("read it as finalizeAggregation(x), or over many rows as ${merge}")
+    }
 }

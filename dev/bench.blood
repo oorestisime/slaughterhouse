@@ -42,7 +42,7 @@ priv fn sum(c: slaughter.Column, from: u64, to: u64) -> u64 {
                 t = t + (b - a) + sum(v, a, b)
             }
         }
-        .Tuple => {}
+        .Tuple | .Variant => {}
     }
     t
 }

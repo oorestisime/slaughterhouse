@@ -1,5 +1,6 @@
 /// `-f compact`, for AI agents: a result that fits in what they can read. A line with names and types,
-/// a line per row as in TSV, and a last line, which begins with `# `, that says what is missing.
+/// a line per row as in TSV, and a last line, which begins with `# `, that says what is missing. Totals and
+/// extremes have such a line too, ahead of it.
 namespace terminal_client
 
 pub const SHORT_ROWS: u64 = 100
@@ -64,6 +65,7 @@ pub fn put_short(p: Plan, c: slaughter.Column, i: u64, limit: u64, plain: bool, 
     match p.leaf {
         .Nullable => put_short(p.kids[0], c.child(0), i, limit, plain, mut out),
         .Dict => put_short(p.kids[0], c.child(0), c.key_at(i), limit, plain, mut out),
+        .Variant => if c.variant_at(i) is .Some((k, row)) { put_short(p.kids[k], c.child(k), row, limit, plain, mut out) } else { false },
         .Bytes | .Json | .Enum => {
             // Cut first, as these can be huge.
             let s = text_of(p, c, i)
@@ -91,7 +93,7 @@ pub fn put_short(p: Plan, c: slaughter.Column, i: u64, limit: u64, plain: bool, 
     }
 }
 
-/// Only the last line begins with `# `. Data that does gets its `#` written as `\x23`, which TSV reads back.
+/// Only what is not a row begins with `# `. Data that does gets its `#` written as `\x23`, which TSV reads back.
 priv fn put_short_line(line: [u8], mut out: std.bytes.Bytes) {
     if line.len() > 1 && line[0] == '#' && line[1] == ' ' {
         out.push_str("\\x23")
@@ -194,6 +196,17 @@ priv fn put_short_rest(mut p: Printer, mut out: std.bytes.Bytes) {
     out.push_byte('\n')
     out.push_bytes(if plain { text } else { p.short.loose.view_of() })
     if plain { out.push_byte('\n') }
+}
+
+/// `# totals: 0<tab>12`, which no row can look like.
+priv fn put_short_extra(mut p: Printer, what: str, b: slaughter.Block, r: u64, mut out: std.bytes.Bytes) {
+    let room: u64 = if p.short.used < SHORT_SIZE { SHORT_SIZE - p.short.used } else { 0 }
+    let .Some((line, cut)) = short_row(p, b, r, p.short.value, 3, room) else { return }
+    if cut { p.cut = true }
+    p.short.used += line.len()
+    out.push_str("# ${what}: ")
+    out.push_bytes(line.view_of())
+    out.push_byte('\n')
 }
 
 priv fn rows_text(n: u64) -> str { "${n} ${if n == 1 { "row" } else { "rows" }}" }

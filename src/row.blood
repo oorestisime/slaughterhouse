@@ -170,6 +170,8 @@ priv fn put_blank(mut c: Column) {
         .Array => { c.end_row(); return }
         .Tuple => for i in 0u64..c.kids.len() { put_blank(mut c.kids[i]) },
         .LowCardinality => { c.push_str(""); return }
+        // No insert gets this far.
+        .Variant => {}
     }
     c.rows = c.rows + 1u64
 }

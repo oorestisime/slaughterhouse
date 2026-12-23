@@ -91,6 +91,8 @@ priv fn has_map(ty: slaughter.Type) -> bool {
     false
 }
 
+priv fn has_variant(ty: slaughter.Type) -> bool { ty.kind is .Variant || ty.kids.any({ k => has_variant(k) }) }
+
 priv fn is_int(name: str) -> bool { name.starts_with("Int") || name.starts_with("UInt") }
 priv fn is_whole(s: [u8]) -> bool { s.len() > 0 && s.all({ x => is_digit(x) || x == '-' }) }
 priv fn is_time(name: str) -> bool { match name { "Date" | "Date32" | "DateTime" | "DateTime64" => true, _ => false } }
@@ -251,6 +253,9 @@ pub fn Session.insert(mut s: Session, i: Insert, move src: Source, named: Option
         }
     }
     s.conn.finish()?
+    for c in b.columns {
+        if has_variant(c.ty) { fail .Unsupported("cannot insert these rows into ${c.name}, a ${c.ty.text}. To leave the column out, name the others: ${i.into} (a, b). INSERT INTO ... SELECT works") }
+    }
     let head = std.bytes.Bytes.new()
     if i.values {
         head.push_str(i.data)

@@ -4,7 +4,9 @@ from concurrent.futures import ThreadPoolExecutor
 runs, seed = int(sys.argv[1]), sys.argv[2]
 Q = ("SELECT number a, toString(number) b, if(number%3=0,NULL,number) c, range(number%5) d, "
      "toLowCardinality(toString(number%9)) e, (number, map('k', number)) f, toFixedString('abc', 5) g, "
-     "arrayMap(x->toLowCardinality(toString(x)), range(number%4)) h FROM numbers(300)")
+     "arrayMap(x->toLowCardinality(toString(x)), range(number%4)) h, "
+     "multiIf(number%3=0,number::Variant(UInt64,String,Array(UInt64)),number%3=1,toString(number)::Variant(UInt64,String,Array(UInt64)),NULL) i, "
+     "multiIf(number%3=0,number::Dynamic,number%3=1,[toString(number)::Dynamic]::Dynamic,NULL) j FROM numbers(300)")
 bad = 0
 for mode in ("plain", "lz4", "zstd"):
     tape = f".tmp/fuzz-{mode}.tape"

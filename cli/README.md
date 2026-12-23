@@ -169,7 +169,7 @@ id UInt64	city LowCardinality(String)	note Nullable(String)
 
 With `--agent NAME` or `SLAUGHTER_AGENT`, results are `compact` unless you name another format; `-f compact` gives the same to anyone. No result is much over 30 KB, whatever the query: it stops after 100 rows, or `--rows N` with 0 for no limit, cuts values at about 200 characters, and leaves out columns when there are hundreds. Up to 5 rows are left whole as long as they take less than 15 KB, so `SHOW CREATE TABLE` and a JSON document are not cut, and `EXPLAIN` stops only at 30 KB. The last line begins with `# ` and says what is missing. If it is not there, the result is not complete.
 
-Values are escaped as in TSV. Control characters are written like `\x1b`, bytes that are not UTF-8 become `�`, and a row that begins with `# ` starts with `\x23` instead, so only the last line looks like the last line. A single value of several lines is printed as it is, and the first line says how many there are: `statement String, as 14 lines of plain text:`.
+Values are escaped as in TSV. Control characters are written like `\x1b`, bytes that are not UTF-8 become `�`, and a row that begins with `# ` starts with `\x23` instead, so no row looks like the last line. `WITH TOTALS` adds a line `# totals: ...` ahead of that one, and the setting `extremes` adds `# min: ...` and `# max: ...`. A single value of several lines is printed as it is, and the first line says how many there are: `statement String, as 14 lines of plain text:`.
 
 ### Parquet, Arrow, ORC and Avro
 
@@ -261,8 +261,9 @@ GRANT SELECT ON system.events TO watcher;      -- queries a second
 
 - A ClickHouse Cloud service has several replicas. What is running is from the one you are connected to. Recent queries are from all of them if the user may read those, which takes `GRANT READ ON REMOTE`, and the top of the view says which it is.
 - ClickHouse writes its query log every few seconds, so recent queries are a little behind.
-- `Variant`, `Dynamic` and `AggregateFunction` columns need a cast in the query, as in `x::String`.
-- `WITH TOTALS` and `extremes` give the rows without the totals or extremes; `WITH ROLLUP` has them as rows.
+- `AggregateFunction` columns hold unfinished results. Read them with `finalizeAggregation(x)`, or over many rows with the function's name and `Merge`, as in `sumMerge(x)`.
+- Rows from here cannot go into `Variant` and `Dynamic` columns. `INSERT INTO ... SELECT` can. A user with `readonly = 1` cannot read a `Dynamic` column with values of more types than it has room for, usually 32, without a cast.
+- Totals and extremes come where ClickHouse puts them: below an empty line in CSV and TSV, under a title in tables and `vertical`, and with a key of their own in `json`. `jsonl` and `markdown` leave them out, as in ClickHouse; `WITH ROLLUP` has them as rows. A result that was stopped or cut short has none.
 - `INTO OUTFILE` and `FROM INFILE` are `> file` and `< file` here.
 - Parquet, Arrow, ORC and Avro use a connection of their own, so they do not see temporary tables. If an export fails halfway, `slaughter` says so and ends with an error, and the file is not complete. If the pipe pauses for 30 seconds, the server gives up, and the export or insert fails. A query stopped with Ctrl-C before its first rows may go on for a while on the server. The count after an insert includes rows that materialized views wrote.
 - In `compact`, the count after `INSERT ... SELECT` includes rows that materialized views wrote.

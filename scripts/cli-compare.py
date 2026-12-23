@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Runs queries through bin/slaughter and clickhouse client and compares the output, byte for byte."""
-import json, os, subprocess, sys
+import json, os, re, subprocess, sys
 
 PORT = sys.argv[1] if len(sys.argv) > 1 else "9000"
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -29,6 +29,33 @@ QUERIES = {
     "tall": r"SELECT number AS n, 'a\nb' AS `long name`, if(number = 1, NULL, 1.5) AS x, 'p|q\'' AS p, [NULL, 1] AS arr FROM numbers(3)",
     "names": r"SELECT 1 AS `a \"b\" | c`, 2 AS `d\te`",
 }
+# A value of another type in each row.
+TYPES = ["number::UInt64", "toString(number)", "range(toUInt64(number % 4))", "map('k\\'', number)", "(number, 'a\\tb')::Tuple(n UInt64, `b c` String)", "toDate(number)", "toDateTime(number * 858993)",
+         "toDateTime64(number, 3, 'Europe/Athens')", "number / 7", "toDecimal64(number, 3)", "true", "toUUID('61f0c404-5cb3-11e7-907b-a6006ad3dba0')", "toFixedString('a\"b', 4)", "NULL", "toIPv4('1.2.3.4')", "nan"]
+VARIANT = "Variant(UInt64, String, Array(UInt64), Map(String, UInt64), Tuple(n UInt64, `b c` String), Date, DateTime, DateTime64(3, \\'Europe/Athens\\'), Float64, Decimal(18, 3), Bool, UUID, FixedString(4), IPv4)"
+pick = lambda to, by="number": "multiIf(" + ", ".join(f"{by} % {len(TYPES)} = {i}, CAST({t}, '{to}')" for i, t in enumerate(TYPES[:-1])) + f", CAST({TYPES[-1]}, '{to}'))"
+LOOSE = " SETTINGS allow_suspicious_variant_types = 1, allow_suspicious_low_cardinality_types = 1"
+OLD = len(QUERIES)
+QUERIES |= {
+    "variant": f"SELECT number, {pick(VARIANT)} AS v FROM numbers(200)" + LOOSE,
+    "variant in others": f"SELECT [v, NULL] AS a, map('x', v) AS m, (v, 1)::Tuple(v {VARIANT.replace(chr(92), '')}, n UInt8) AS t, arrayMap(x -> v, range(number % 3)) AS r FROM (SELECT number, {pick(VARIANT)} AS v FROM numbers(200))" + LOOSE,
+    "others in variant": "SELECT arrayJoin([[1::Variant(UInt8, String), 'a'::Variant(UInt8, String), NULL]::Variant(Array(Variant(UInt8, String)), LowCardinality(String), UInt8), 'low'::LowCardinality(String)::Variant(Array(Variant(UInt8, String)), LowCardinality(String), UInt8), NULL]) AS v" + LOOSE,
+    "variant nulls": "SELECT NULL::Variant(UInt8, String) AS v, [NULL::Variant(UInt8, String)] AS a, []::Array(Variant(UInt8, String)) AS e FROM numbers(3)",
+    "dynamic": f"SELECT number, {pick('Dynamic')} AS d FROM numbers(200)" + LOOSE,
+    "dynamic by block": f"SELECT number, {pick('Dynamic', 'intDiv(number, 5)')} AS d, [d, NULL] AS a FROM numbers(200)" + LOOSE + ", max_block_size = 3",
+    "dynamic in others": f"SELECT [d, NULL] AS a, map('x', d) AS m, tuple(d, 1) AS t, [[d]]::Dynamic AS deep FROM (SELECT number, {pick('Dynamic')} AS d FROM numbers(200))" + LOOSE,
+    "dynamic without room": f"SELECT {pick('Dynamic(max_types=2)')} AS d, {pick('Dynamic(max_types=0)')} AS e FROM numbers(200)" + LOOSE,
+    "dynamic of 300 types": "SELECT multiIf(" + ", ".join(f"number = {i}, CAST('x', 'FixedString({i + 1})')::Dynamic" for i in range(300)) + ", NULL) AS d FROM numbers(301)" + LOOSE + ", allow_suspicious_fixed_string_types = 1",
+    "dynamic from json": r"SELECT j.a AS a, j.b AS b, j.a.:Int64 AS n, j.c AS c FROM (SELECT arrayJoin(['{\"a\":1,\"b\":[1,\"x\",null]}', '{\"a\":\"x\",\"b\":{\"q\":1}}', '{\"a\":[{\"z\":1.5}],\"c\":\"2024-01-01\"}'])::JSON AS j)",
+}
+BY = "SELECT number % 3 AS k, toLowCardinality(toString(k)) AS name, count() AS c, sum(number) / 7 AS s, if(k = 1, NULL, k) AS n, groupArray(number) AS a, [max(toDate(number))] AS d"
+QUERIES |= {
+    "totals": f"{BY} FROM numbers(10) GROUP BY k WITH TOTALS ORDER BY k",
+    "extremes": f"{BY} FROM numbers(10) GROUP BY k ORDER BY k SETTINGS extremes = 1",
+    "totals and extremes": f"{BY} FROM numbers(10) GROUP BY k WITH TOTALS ORDER BY k SETTINGS extremes = 1",
+    "extremes of one row": "SELECT 'a\\'b|' AS x SETTINGS extremes = 1",
+    "totals of variants": "SELECT number % 2 AS k, any(number::Variant(UInt64, String)) AS v, any('x'::Dynamic) AS d FROM numbers(9) GROUP BY k WITH TOTALS ORDER BY k SETTINGS extremes = 1",
+}
 FORMATS = ["TSV", "TSVWithNames", "CSVWithNames", "JSONEachRow", "JSON"]
 SAME = {"output_format_json_escape_forward_slashes": "0", "output_format_csv_serialize_tuple_into_separate_columns": "0",
         "output_format_pretty_highlight_digit_groups": "0", "output_format_pretty_single_large_number_tip_threshold": "0"}
@@ -42,12 +69,12 @@ def rows(out, f):
     if f != "JSON":
         return [json.loads(line) for line in text.splitlines()]
     d = json.loads(text)
-    return {k: d[k] for k in ("meta", "data", "rows")}
+    return {k: d[k] for k in ("meta", "data", "totals", "extremes", "rows") if k in d}
 
 bad = done = 0
 # Ours writes one � per bad byte in JSON, theirs one per run.
 for name, sql in QUERIES.items():
-    for f in [f for f in FORMATS if name != "random strings" or "JSON" not in f] + (["Vertical", "Markdown"] if name == "tall" else []):
+    for f in [f for f in FORMATS if name != "random strings" or "JSON" not in f] + (["Vertical", "Markdown", "CSV"] if name == "tall" or name in list(QUERIES)[OLD:] else []):
         full = sql.replace(" SETTINGS", f" FORMAT {f} SETTINGS") if " SETTINGS" in sql else f"{sql} FORMAT {f}"
         want = run(["clickhouse", "client", "--port", PORT] + [x for k, v in SAME.items() for x in ("--" + k, v)], full)
         got = run([HERE + "/bin/slaughter", "--port", PORT], full)
@@ -55,9 +82,12 @@ for name, sql in QUERIES.items():
             # Compared as data: ours puts nested values on one line.
             want, got = (json.dumps(rows(x, f), indent=1, ensure_ascii=False).encode() for x in (want, got))
         if f == "Vertical":
-            want = want.replace("ᴺᵁᴸᴸ".encode(), b"NULL")
+            # From 26.12 on, theirs shows a zero byte as a letter.
+            want = want.replace("ᴺᵁᴸᴸ".encode(), b"NULL").replace("␀".encode(), b"\0")
+            # Theirs has a longer line below rows 9 and 99.
+            want, got = (re.sub("─+", "─", x.decode()).encode() for x in (want, got))
         if f == "Markdown":
-            want = want.replace(b"p|q", b"p\\|q")
+            want = want.replace(b"p|q", b"p\\|q").replace(b"b|", b"b\\|")
         done += 1
         if want != got:
             bad += 1
