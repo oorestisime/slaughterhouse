@@ -34,7 +34,8 @@ jobs:
             tar xz -C "$HOME/ch" --strip-components=3 --wildcards '*/usr/bin/clickhouse'
           echo "$HOME/ch" >> "$GITHUB_PATH"
       - if: matrix.blood == 'latest'
-        run: sed -i 's/, toolchain: "[^"]*"//' workspace.blood && blood pkg update
+        run: |
+          sed -i 's/, toolchain: "[^"]*"//' workspace.blood && blood pkg update
       - run: blood --version && blood pkg fetch && blood check
       - run: sed -i "s/<log_queries>0/<log_queries>1/" scripts/server.xml && scripts/server.sh start
       - run: blood test
