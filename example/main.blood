@@ -1,0 +1,188 @@
+/// Services POST every LLM call they make to `/calls`. The batcher stores them, and a page shows
+/// what they cost while it happens.
+namespace example
+
+/// The JSON a service sends, and a row of the table. Money is in dollars.
+@derive(std.Json, slaughter.Row)
+priv struct Call {
+    /// Milliseconds since 1970. Left out, it is now.
+    at: i64 = 0,
+    team: str,
+    model: str,
+    input_tokens: u32,
+    output_tokens: u32,
+    cost: f64,
+    ms: u32,
+    error: Option<str>,
+}
+
+/// The deduplication window makes retried batches count once.
+priv const TABLE: str = "CREATE TABLE IF NOT EXISTS llm_calls (at DateTime64(3), team LowCardinality(String), model LowCardinality(String), input_tokens UInt32, output_tokens UInt32, cost Float64, ms UInt32, error LowCardinality(Nullable(String))) ENGINE = MergeTree PARTITION BY toYYYYMM(at) ORDER BY (team, at) SETTINGS non_replicated_deduplication_window = 1000"
+
+@derive(std.Json, slaughter.Row)
+priv struct Line { name: str, calls: u64, tokens: u64, cost: f64, p50: f64, p95: f64, errors: u64 }
+
+@derive(std.Json, slaughter.Row)
+priv struct Point { at: u32, model: str, cost: f64 }
+
+@derive(std.Json)
+priv struct Costs { models: Vec<Line>, teams: Vec<Line>, points: Vec<Point> }
+
+@derive(std.Json)
+priv struct Report {
+    @std.Json(raw: true)
+    costs: str,
+    waiting: u64, stored: u64, inserts: u64, lost: u64, error: Option<str>,
+}
+
+priv fn lines(mut c: slaughter.Conn, by: str) -> Vec<Line> needs { slaughter.Sockets } fails { slaughter.Error } {
+    c.rows<Line>("SELECT ${by} AS name, count() AS calls, sum(input_tokens + output_tokens) AS tokens, sum(cost) AS cost, quantile(0.5)(ms) AS p50, quantile(0.95)(ms) AS p95, countIf(error IS NOT NULL) AS errors FROM llm_calls WHERE at > now() - INTERVAL 10 MINUTE GROUP BY name ORDER BY cost DESC LIMIT 20")?
+}
+
+priv fn costs(p: slaughter.Pool) -> str needs { slaughter.Dial } fails { slaughter.Error } {
+    let l = p.acquire()?
+    defer p.release(move l)
+    std.json.encode(Costs {
+        models: lines(mut l.conn, "model")?, teams: lines(mut l.conn, "team")?,
+        points: l.conn.rows<Point>("SELECT toUnixTimestamp(toStartOfInterval(at, INTERVAL 10 SECOND)) AS at, model, sum(cost) AS cost FROM llm_calls WHERE llm_calls.at > now() - INTERVAL 10 MINUTE GROUP BY at, model ORDER BY at, model")?,
+    })
+}
+
+/// Asks ClickHouse once a second, however many people watch, and never holds up a request.
+priv fn keep_costs(p: slaughter.Pool, latest: std.sync.Mutex<str>) needs { slaughter.Dial, std.sys.Stdio, std.tasks.Tasks } {
+    while true {
+        try {
+            let text = costs(p)?
+            latest.with { mut v => v = move text }
+        } catch { e => std.sys.Stdio.eprintln("costs: ${reason(e)}") }
+        std.tasks.sleep(std.time.seconds(1)) catch { _ => return }
+    }
+}
+
+priv layer Service(calls: view slaughter.Batcher<Call>, latest: view std.sync.Mutex<str>): http.App needs { std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Get, "/report", 1)?
+        b.add(.Post, "/calls", 2)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(r) { return r }
+        match req.route_id() {
+            0 => http.Response.html(200, http.SafeHtml.raw_trusted(PAGE.clone())),
+            1 => {
+                let s = calls.stats()
+                let error: Option<str> = if s.error is .Some(e) { .Some(reason(e)) } else { .None }
+                http.Response.json(200, Report { costs: latest.with { mut v => v.clone() }, waiting: s.waiting, stored: s.stored, inserts: s.inserts, lost: s.lost, error })
+            }
+            _ => take_calls(calls, req.body_bytes()),
+        }
+    }
+}
+
+priv fn reason(e: slaughter.Error) -> str {
+    match e {
+        .Server { message, .. } => message.clone(),
+        .Io(why) | .Protocol(why) | .Usage(why) | .Unsupported(why) => why.clone(),
+    }
+}
+
+/// One call, or a list of them.
+priv fn take_calls(calls: slaughter.Batcher<Call>, body: [u8]) -> http.Response needs { std.sys.Clock } {
+    let list: Vec<Call> = try {
+        if body.len() > 0 && body[0] == '[' { std.json.decode_bytes<Vec<Call>>(body)? } else { [std.json.decode_bytes<Call>(body)?] }
+    } catch { e => return http.Response.error_json(400, "bad_call", std.text.show(e)) }
+    let now: i64 = std.time.wall_ns() / 1_000_000
+    for i in 0..list.len() { if list[i].at == 0 { list[i].at = now } }
+    try { calls.push_all(list)?; http.Response.empty(202) } catch {
+        // Too much waiting, and none of the list was taken. The caller should slow down and try again.
+        slaughter.Error.Io(why) => http.Response.error_json(503, "busy", why.clone()),
+        e => http.Response.error_json(400, "bad_call", reason(e)),
+    }
+}
+
+/// Made-up traffic, to have something to look at. `large` slows down for half a minute in every two.
+priv fn pretend(calls: slaughter.Batcher<Call>) needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let models: Vec<(str, f64, u32)> = [("large", 15.0, 2_400), ("medium", 3.0, 900), ("small", 0.4, 260)]
+    let teams: Vec<str> = ["support", "search", "coding", "sales"]
+    while true {
+        let now: i64 = std.time.wall_ns() / 1_000_000
+        let dice: Vec<u8> = std.sys.Random.bytes(60) ?? []
+        for i in 0..dice.len() / 6 {
+            let d: u64 = i * 6
+            let pick: u64 = if dice[d] < 40 { 0 } else if dice[d] < 130 { 1 } else { 2 }
+            let (model, price, usual) = models[pick]
+            let slow: u32 = if pick == 0 && now / 1_000 % 120 > 90 { 3 } else { 1 }
+            let input: u32 = 200 + dice[d + 1].to_u32() * 6
+            let output: u32 = 20 + dice[d + 2].to_u32() * 2
+            let call = Call {
+                at: now, team: teams[(dice[d + 3] % 4).to_u64()].clone(), model: model.clone(), input_tokens: input, output_tokens: output,
+                cost: (input.to_f64() + output.to_f64() * 5.0) * price / 1_000_000.0, ms: usual * slow / 2 + dice[d + 4].to_u32() * usual / 256,
+                error: if dice[d + 5] < 3 { .Some("overloaded") } else { .None },
+            }
+            calls.push(call) ?? ()
+        }
+        std.tasks.sleep(std.time.millis(100)) catch { _ => return }
+    }
+}
+
+priv fn run(port: u16, demo: bool) needs { slaughter.Dial, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { slaughter.Error, std.sys.IoError, http.RouteConflict } {
+    let conn = slaughter.Config {
+        host: std.sys.Env.var("CH_HOST") ?? "localhost", port: (std.num.parse_u64(std.sys.Env.var("CH_PORT") ?? "") ?? 9_000).to_u16(),
+        user: std.sys.Env.var("CH_USER") ?? "default", password: std.sys.Env.var("CH_PASSWORD") ?? "", tls: std.sys.Env.var("CH_TLS") is .Some(_), compress: true,
+    }
+    let pool = slaughter.Pool.new(slaughter.PoolConfig { conn: conn.clone(), size: 2 })?
+    defer pool.close()
+    create(pool)?
+    // A full queue answers 503 at once instead of holding up other requests.
+    let calls = slaughter.Batcher.new<Call>("llm_calls", slaughter.BatcherConfig { conn, full_wait_ms: 0 })?
+    defer calls.close()
+    let latest: std.sync.Mutex<str> = std.sync.Mutex.new("{}")
+    defer { let _ = std.sync.Mutex.into_inner(move latest) }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { std.sys.SignalWatcher.close(move signals) ?? () }
+    let door: std.os.Fd = http.listen_on(http.LOOPBACK, port)?
+    defer { std.sys.Net.close(move door) ?? () }
+    std.sys.Stdio.eprintln("http://localhost:${port}")
+    scope {
+        let writer = fork { calls.run(|rows: Vec<Call>, why: slaughter.Error| { std.sys.Stdio.eprintln("lost ${rows.len()} calls: ${reason(why)}") }) }
+        // Requests end first, then everything they brought is stored.
+        defer { calls.finish(); writer.join_ok() }
+        let reporter = fork { keep_costs(pool, latest) }
+        defer reporter.cancel()
+        let faker = fork { if demo { pretend(calls) } }
+        defer faker.cancel()
+        serve(calls, latest, door, signals)?
+    }
+    let s = calls.stats()
+    std.sys.Stdio.eprintln("stored ${s.stored} calls in ${s.inserts} inserts, lost ${s.lost}")
+}
+
+/// Answers requests until Ctrl-C.
+priv fn serve(calls: view slaughter.Batcher<Call>, latest: view std.sync.Mutex<str>, door: std.os.Fd, signals: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict }
+{
+    provide { Service(calls, latest) } { http.serve_on_signals(door, signals, http.ServeOptions {}, |_ms: u64| -> http.TickAction { .Continue })? }
+}
+
+priv fn create(p: slaughter.Pool) needs { slaughter.Dial } fails { slaughter.Error } {
+    let l = p.acquire()?
+    defer p.release(move l)
+    l.conn.exec(TABLE)?
+}
+
+/// `example [PORT] [demo]`
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args: Vec<str> = std.os.args()
+        let port: u16 = (if args.len() > 0 { std.num.parse_u64(args[0]) ?? 8_080 } else { 8_080 }).to_u16()
+        let why: str = try { run(port, args.any({ a => a == "demo" }))?; return 0 } catch {
+            std.sys.IoError { .. } => "cannot listen on port ${port}",
+            slaughter.Error.Io(why) | slaughter.Error.Protocol(why) | slaughter.Error.Usage(why) | slaughter.Error.Unsupported(why) => why.clone(),
+            slaughter.Error.Server { message, .. } => message.clone(),
+            _ => "two routes clash",
+        }
+        std.sys.Stdio.eprintln(why)
+        1
+    }
+}

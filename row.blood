@@ -72,18 +72,15 @@ priv const INSERT_ROWS: u64 = 65_536u64
 /// nulls, nothing is inserted when it is among the first 65,536 rows. After that, earlier rows may
 /// be, and the connection cannot be used again.
 pub fn Conn.insert_rows<T: Row>(mut c: Conn, table: str, rows: [T]) needs { Sockets } fails { Error } {
-    let names: str = ""
-    for n in T.names() { names = "${names}${if names.len() > 0u64 { ", " } else { "" }}${quote_name(n)}" }
     let b: Block = Block.new()
-    c.insert("INSERT INTO ${table} (${names}) VALUES", mut b)?
+    c.insert(insert_sql<T>(table), mut b)?
     let sent: u64 = 0u64
     let bad: Option<Error> = try {
         let cols: Vec<u64> = T.bind(b)?
         while sent < rows.len() {
             let to: u64 = std.num.min<u64>(sent + INSERT_ROWS, rows.len())
-            for i in 0u64..b.columns.len() { b.columns[i].clear() }
-            for i in sent..to { T.to_row(rows[i], mut b, cols)? }
-            b.rows = to - sent
+            clear_block(mut b)
+            append_rows<T>(mut b, rows[sent..to], cols)?
             c.send(b)?
             sent = to
         }
@@ -95,6 +92,22 @@ pub fn Conn.insert_rows<T: Row>(mut c: Conn, table: str, rows: [T]) needs { Sock
         fail e
     }
     c.finish()?
+}
+
+priv fn insert_sql<T: Row>(table: str) -> str {
+    let names: str = ""
+    for n in T.names() { names = "${names}${if names.len() > 0u64 { ", " } else { "" }}${quote_name(n)}" }
+    "INSERT INTO ${table} (${names}) VALUES"
+}
+
+priv fn clear_block(mut b: Block) {
+    b.rows = 0u64
+    for i in 0u64..b.columns.len() { b.columns[i].clear() }
+}
+
+priv fn append_rows<T: Row>(mut b: Block, rows: [T], cols: [u64]) fails { Error } {
+    for i in 0u64..rows.len() { T.to_row(rows[i], mut b, cols)? }
+    b.rows = b.rows + rows.len()
 }
 
 priv fn quote_name(name: str) -> str {
@@ -290,9 +303,7 @@ impl<T: Cell> Cell for Option<T> {
                     T.put(x, mut c)?
                     if c.key_at(c.rows - 1u64) == 0u64 { fail Error.Usage("column ${c.name} ${c.ty.text} has one kind of null, not two") }
                 } else {
-                    if c.kids[0u64].rows == 0u64 { c.kids[0u64].push_str("") }
-                    c.data.push_u32_le(0u32)
-                    c.rows = c.rows + 1u64
+                    push_null_key(mut c)
                 }
             }
             _ => if v is .Some(x) { cell_put<T>(x, mut c)? } else { fail Error.Usage("column ${c.name} ${c.ty.text} takes no nulls") },

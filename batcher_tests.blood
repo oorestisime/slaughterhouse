@@ -1,0 +1,176 @@
+/// Batcher tests against the local server.
+namespace slaughter
+
+@derive(slaughter.Row)
+priv struct Hit { id: u64, page: str, kind: Option<str>, tags: Vec<str>, level: i8 }
+
+priv const HITS: str = "(id UInt64, page String, kind LowCardinality(Nullable(String)), tags Array(LowCardinality(String)), level Enum8('low' = 1, 'high' = 2)) ENGINE = MergeTree ORDER BY id"
+
+priv fn hit(id: u64) -> Hit {
+    Hit { id, page: "/p/${id % 7u64}", kind: if id % 3u64 == 0u64 { .None } else { .Some("k${id % 5u64}") }, tags: if id % 2u64 == 0u64 { [] } else { ["a", "t${id % 4u64}"] }, level: 1i8 }
+}
+
+priv fn table(name: str, columns: str) needs { Dial } fails { Error } { alter("CREATE OR REPLACE TABLE ${name} ${columns}")? }
+
+priv fn number(sql: str) -> u64 needs { Dial } fails { Error } {
+    let c: Conn = local(false)?
+    defer c.close()
+    c.rows<One>(sql)?[0u64].v
+}
+
+priv fn drop_table(name: str) needs { Dial } fails { Error } { alter("DROP TABLE IF EXISTS ${name}")? }
+
+priv fn alter(sql: str) needs { Dial } fails { Error } {
+    let c: Conn = local(false)?
+    defer c.close()
+    c.exec(sql)?
+}
+
+priv fn quick() -> BatcherConfig { BatcherConfig { conn: Config { port: 19_000u16, compress: true }, wait_ms: 20u64 } }
+
+test "live: many tasks share a few inserts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        table("live_hits", HITS)?
+        let q: Batcher<Hit> = Batcher.new<Hit>("live_hits", quick())?
+        defer q.close()
+        scope {
+            let writer = fork { q.run(|_rows: Vec<Hit>, _why: Error| {}) }
+            defer { q.finish(); writer.join_ok() }
+            let second = fork { q.run(|_rows: Vec<Hit>, _why: Error| {}) }
+            defer { q.finish(); second.join_ok() }
+            let jobs: Vec<u64> = []
+            for i in 0u64..20u64 { jobs.push(i) }
+            let bad: Vec<bool> = std.tasks.par_map(jobs) { j =>
+                try {
+                    for i in 0u64..5_000u64 { q.push(hit(j * 5_000u64 + i))? }
+                    false
+                } catch { _ => true }
+            }
+            assert !bad.any({ b => b })
+        }
+        let s: BatcherStats = q.stats()
+        assert s.stored == 100_000u64 && s.waiting == 0u64 && s.waiting_bytes == 0u64 && s.lost == 0u64 && s.inserts < 50u64
+        // The server agrees on every value.
+        assert number("SELECT count() AS v FROM live_hits WHERE page = concat('/p/', toString(id % 7)) AND kind IS NOT DISTINCT FROM if(id % 3 = 0, NULL, concat('k', toString(id % 5))) AND tags = if(id % 2 = 0, [], ['a', concat('t', toString(id % 4))])")? == 100_000u64
+        assert number("SELECT uniqExact(id) AS v FROM live_hits")? == 100_000u64
+        assert try { q.push(hit(1u64))?; false } catch { e => e is .Usage(_) }
+        drop_table("live_hits")?
+    }
+}
+
+test "live: store returns once the rows are there, and a bad row is its own caller's problem" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        table("live_store", HITS)?
+        let q: Batcher<Hit> = Batcher.new<Hit>("live_store", quick())?
+        defer q.close()
+        scope {
+            let writer = fork { q.run(|_rows: Vec<Hit>, _why: Error| {}) }
+            defer { q.finish(); writer.join_ok() }
+            let jobs: Vec<u64> = []
+            for i in 0u64..40u64 { jobs.push(i) }
+            let got: Vec<str> = std.tasks.par_map(jobs) { j =>
+                let rows: Vec<Hit> = [hit(j * 2u64), hit(j * 2u64 + 1u64)]
+                if j % 10u64 == 3u64 { rows[1u64].level = 9i8 }
+                try {
+                    q.store(rows)?
+                    "${number("SELECT count() AS v FROM live_store WHERE intDiv(id, 2) = ${j}")?}"
+                } catch { e => std.text.show(e) }
+            }
+            for j in jobs { assert if j % 10u64 == 3u64 { got[j].contains("cannot hold the value") } else { got[j] == "2" } }
+        }
+        assert number("SELECT count() AS v FROM live_store")? == 72u64
+        assert q.stats().inserts < 36u64
+        drop_table("live_store")?
+    }
+}
+
+test "live: rows that cannot be stored come back with the reason" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        table("live_lost", HITS)?
+        let q: Batcher<Hit> = Batcher.new<Hit>("live_lost", quick())?
+        defer q.close()
+        assert try { Batcher.new<Hit>("no_such_table", quick())?.close(); false } catch { e => code_of(e) == 60u32 }
+        assert try { Batcher.new<One>("live_lost", quick())?.close(); false } catch { e => code_of(e) == 16u32 }
+        drop_table("live_lost")?
+        let back: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        scope {
+            let writer = fork { q.run(|rows: Vec<Hit>, why: Error| {
+                for r in rows { if r.page == "/p/${r.id % 7u64}" && code_of(why) == 60u32 { let _ = back.fetch_add(r.id, std.sync.Ordering.SeqCst) } }
+            }) }
+            defer { q.finish(); writer.join_ok() }
+            assert try { q.store([hit(5u64), hit(6u64)])?; false } catch { e => code_of(e) == 60u32 }
+            // And it carries on once the table is back.
+            table("live_lost", HITS)?
+            q.store([hit(7u64)])?
+        }
+        assert back.load(std.sync.Ordering.SeqCst) == 11u64
+        let s: BatcherStats = q.stats()
+        assert s.lost == 2u64 && s.stored == 1u64 && s.waiting == 0u64
+        drop_table("live_lost")?
+    }
+}
+
+test "live: a full queue says no instead of growing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        table("live_full", HITS)?
+        let q: Batcher<Hit> = Batcher.new<Hit>("live_full", BatcherConfig { queue_bytes: 10_000u64, full_wait_ms: 30u64, conn: Config { port: 19_000u16 } })?
+        defer q.close()
+        // Nothing sends yet, as if ClickHouse were down.
+        let took: u64 = 0u64
+        let why: str = try { for i in 0u64..10_000u64 { q.push(hit(i))?; took = took + 1u64 }; "" } catch { e => std.text.show(e) }
+        assert why.contains("queue is full") && took > 50u64 && q.stats().waiting_bytes <= 10_000u64
+        let big: Hit = hit(1u64)
+        big.page = "x".repeat(20_000u64)
+        assert try { q.push(big)?; false } catch { e => e is .Usage(_) }
+        // A list goes in whole or not at all, also when only its first rows would fit.
+        let list: Vec<Hit> = []
+        for i in 0u64..30u64 { list.push(hit(i)) }
+        assert try { q.push_all(list)?; false } catch { e => e is .Io(_) }
+        assert q.stats().waiting == took
+        q.finish()
+        q.run(|_rows: Vec<Hit>, _why: Error| {})
+        assert number("SELECT count() AS v FROM live_full")? == took
+        drop_table("live_full")?
+    }
+}
+
+test "live: a table altered while rows wait" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        table("live_alter", HITS)?
+        let q: Batcher<Hit> = Batcher.new<Hit>("live_alter", quick())?
+        defer q.close()
+        scope {
+            let writer = fork { q.run(|_rows: Vec<Hit>, _why: Error| {}) }
+            defer { q.finish(); writer.join_ok() }
+            q.store([hit(1u64)])?
+            alter("ALTER TABLE live_alter MODIFY COLUMN level Enum8('low' = 1, 'high' = 2, 'max' = 3), MODIFY COLUMN page LowCardinality(String), ADD COLUMN extra UInt8 DEFAULT 4 FIRST")?
+            let most: Hit = hit(2u64)
+            most.level = 3i8
+            assert try { q.store([most.clone()])?; false } catch { e => e is .Usage(_) }
+            // One batch later the new types are known.
+            q.store([hit(3u64)])?
+            q.store([hit(4u64)])?
+            q.store([most])?
+        }
+        assert number("SELECT sum(id) * 100 + countIf(level = 'max' AND extra = 4) AS v FROM live_alter WHERE page = concat('/p/', toString(id % 7))")? == 1_001u64
+        drop_table("live_alter")?
+    }
+}
+
+test "live: a cancelled scope still sends what is waiting" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        table("live_cancel", HITS)?
+        let config: BatcherConfig = quick()
+        config.wait_ms = 60_000u64
+        let q: Batcher<Hit> = Batcher.new<Hit>("live_cancel", config)?
+        defer q.close()
+        scope {
+            let writer = fork { q.run(|_rows: Vec<Hit>, _why: Error| {}) }
+            defer { q.finish(); writer.join_ok() }
+            for i in 0u64..10u64 { q.push(hit(i))? }
+            std.tasks.scope_token().cancel()
+        }
+        assert number("SELECT count() AS v FROM live_cancel")? == 10u64
+        drop_table("live_cancel")?
+    }
+}

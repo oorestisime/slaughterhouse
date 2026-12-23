@@ -41,6 +41,8 @@ jobs:
       - run: scripts/build.sh && g++ -O2 bench/tape.cc -o bin/tape -lpthread
       - run: scripts/conformance.sh
       - run: python3 scripts/fuzz.py 2000 "$GITHUB_RUN_NUMBER"
+      - run: python3 scripts/chaos.py 2000000 "$GITHUB_RUN_NUMBER"
       - run: blood run dev.tour.main -- 19000
+      - run: scripts/example.sh
       - if: failure()
         run: tail -c 5000 .tmp/ch/err.log || true

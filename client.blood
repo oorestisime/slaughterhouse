@@ -389,7 +389,11 @@ pub fn Conn.cancel(mut c: Conn) needs { Sockets } fails { Error } {
 /// Starts `INSERT INTO t (a, b) VALUES` and reads the table's column types into `b`, ready to
 /// append to. Send rows with `send`, then call `finish`.
 pub fn Conn.insert(mut c: Conn, sql: str, mut b: Block) needs { Sockets } fails { Error } {
-    c.query(sql)?
+    c.insert_with(sql, Options {}, mut b)?
+}
+
+pub fn Conn.insert_with(mut c: Conn, sql: str, opts: Options, mut b: Block) needs { Sockets } fails { Error } {
+    c.query_with(sql, opts)?
     c.state = .Broken
     while true {
         let packet: u64 = read_packet(mut c, mut b)?

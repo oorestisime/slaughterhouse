@@ -1,0 +1,97 @@
+/// The page. It fetches `/report` every second.
+namespace example
+
+priv const PAGE: str = r###"<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>LLM costs</title>
+<style>
+  body { margin: 0; background: #16110f; color: #efe6df; font: 15px/1.5 system-ui, sans-serif }
+  main { max-width: 1040px; margin: 0 auto; padding: 36px 24px }
+  h1 { font-size: 15px; font-weight: 500; color: #a8988d; margin: 0 }
+  h2 { font-size: 15px; font-weight: 600; margin: 0 0 8px }
+  #spend { font-size: 68px; font-weight: 700; letter-spacing: -2px; line-height: 1.15 }
+  #rate { color: #a8988d; margin-bottom: 28px }
+  svg { width: 100%; height: 220px; display: block }
+  #axis { display: flex; justify-content: space-between; color: #a8988d; font-size: 13px; margin: 6px 0 32px }
+  .tables { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 32px 48px }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums }
+  th { font-weight: 400; color: #a8988d; font-size: 13px }
+  th, td { text-align: right; padding: 7px 0 7px 12px; border-bottom: 1px solid #30261f }
+  th:first-child, td:first-child { text-align: left; padding-left: 0 }
+  i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 9px }
+  .bad { color: #ff7a6b }
+  #queue { font-size: 13px; margin-top: 32px }
+  #queue:not(.bad) { color: #a8988d }
+</style>
+<main>
+  <h1>LLM spend, last 10 minutes</h1>
+  <div id="spend">$0.00</div>
+  <div id="rate">Waiting for the first calls</div>
+  <svg id="chart" preserveAspectRatio="none" role="img" aria-label="Spend every 10 seconds, by model"></svg>
+  <div id="axis"><span>10 minutes ago</span><span>now</span></div>
+  <div class="tables">
+    <section><h2>By model</h2><table id="models"></table></section>
+    <section><h2>By team</h2><table id="teams"></table></section>
+  </div>
+  <div id="queue"></div>
+</main>
+<script>
+const $ = id => document.getElementById(id), colors = ["#d2382b", "#f08a4b", "#f4c886", "#8fa3a0", "#5f7f9c", "#a47fb5"];
+const money = n => "$" + n.toLocaleString("en", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const short = n => Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 }).format(n);
+const time = ms => ms < 1000 ? Math.round(ms) + " ms" : (ms / 1000).toFixed(1) + " s";
+const known = [], color = name => { if (!known.includes(name)) known.push(name); return colors[known.indexOf(name) % colors.length]; };
+
+function table(el, rows, dots) {
+  const head = ["", "Cost", "Calls", "Tokens", "Median", "Slowest 5%", "Errors"];
+  el.replaceChildren(...[head, ...rows.map(r => [r.name, money(r.cost), short(r.calls), short(r.tokens), time(r.p50), time(r.p95), (100 * r.errors / r.calls).toFixed(1) + "%"])].map((cells, i) => {
+    const tr = document.createElement("tr");
+    tr.append(...cells.map((text, j) => {
+      const td = document.createElement(i ? "td" : "th");
+      if (i && !j && dots) { const dot = document.createElement("i"); dot.style.background = color(text); td.append(dot); }
+      if (i && j === 5 && rows[i - 1].p95 > 5000) td.className = "bad";
+      td.append(text);
+      return td;
+    }));
+    return tr;
+  }));
+}
+
+function chart(points) {
+  const now = Math.floor(Date.now() / 10000) * 10, sums = {}, bars = [];
+  for (const p of points) sums[p.at] = (sums[p.at] || 0) + p.cost;
+  const top = Math.max(...Object.values(sums), 1e-9), at = {};
+  for (const p of points) {
+    const x = 59 - (now - p.at) / 10, h = p.cost / top * 100, y = (at[p.at] ?? 100) - h;
+    at[p.at] = y;
+    if (x < 0) continue;
+    const r = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+    for (const [k, v] of Object.entries({ x: x + .1, y, width: .8, height: h, fill: color(p.model) })) r.setAttribute(k, v);
+    bars.push(r);
+  }
+  $("chart").setAttribute("viewBox", "0 0 60 100");
+  $("chart").replaceChildren(...bars);
+}
+
+async function tick() {
+  try {
+    const q = await (await fetch("/report")).json(), r = q.costs;
+    if (r.models?.length) {
+      const sum = k => r.models.reduce((n, m) => n + m[k], 0), first = Math.min(...r.points.map(p => p.at));
+      const minutes = Math.min(10, Math.max(1 / 6, (Date.now() / 1000 - first) / 60));
+      r.models.forEach(m => color(m.name));
+      $("spend").textContent = money(sum("cost"));
+      $("rate").textContent = `${money(sum("cost") / minutes * 60)} an hour, from ${Math.round(sum("calls") / minutes / 60)} calls a second`;
+      chart(r.points); table($("models"), r.models, true); table($("teams"), r.teams, false);
+    }
+    $("queue").className = q.error ? "bad" : "";
+    $("queue").textContent = q.error ? `ClickHouse is not taking inserts (${q.error}). ${q.waiting.toLocaleString()} calls are waiting.`
+      : `${q.stored.toLocaleString()} calls stored in ${q.inserts.toLocaleString()} inserts since start, ${q.lost.toLocaleString()} lost`;
+  } catch { $("queue").className = "bad"; $("queue").textContent = "The service does not answer."; }
+  setTimeout(tick, 1000);
+}
+tick();
+</script>
+</html>"###

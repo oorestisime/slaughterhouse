@@ -47,6 +47,13 @@ pub fn Column.clear(mut c: Column) {
     for i in 0u64..c.kids.len() { c.kids[i].clear() }
 }
 
+/// Bytes of values held, without spare room.
+priv fn column_size(c: Column) -> u64 {
+    let n: u64 = c.data.len() + c.spans.len() * 8u64
+    for k in c.kids { n = n + column_size(k) }
+    n
+}
+
 // Reads. Each traps on a row past the end, like any slice index.
 
 /// The raw little-endian bytes of a fixed-width column.
@@ -162,6 +169,35 @@ pub fn Column.push_null_flag(mut c: Column, null: bool) {
 pub fn Column.end_row(mut c: Column) {
     if c.ty.kind is .Array {} else { c.misfit = true; return }
     c.data.push_u64_le(c.kids[0u64].rows)
+    c.rows = c.rows + 1u64
+}
+
+/// Adds the rows of another column of the same type.
+priv fn append_column(mut to: Column, from: Column) {
+    if to.ty.kind is .LowCardinality {
+        for i in 0u64..from.rows {
+            let key: u64 = from.key_at(i)
+            if key == 0u64 { push_null_key(mut to) } else { to.push_str(std.text.from_utf8_lossy(from.kids[0u64].bytes_at(key))) }
+        }
+        return
+    }
+    let base: u64 = to.data.len()
+    match to.ty.kind {
+        .Array => {
+            let items: u64 = to.kids[0u64].rows
+            for i in 0u64..from.rows { to.data.push_u64_le(items + from.u64_at(i)) }
+        }
+        _ => to.data.push_bytes(from.data.view_of()),
+    }
+    for s in from.spans { to.spans.push(s + (base << 32u64)) }
+    for i in 0u64..to.kids.len() { append_column(mut to.kids[i], from.kids[i]) }
+    to.rows = to.rows + from.rows
+}
+
+/// Key 0 of a dictionary, which is null in a nullable one.
+priv fn push_null_key(mut c: Column) {
+    if c.kids[0u64].rows == 0u64 { c.kids[0u64].push_str("") }
+    c.data.push_u32_le(0u32)
     c.rows = c.rows + 1u64
 }
 

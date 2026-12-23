@@ -1,0 +1,35 @@
+/// Pushes numbered rows through a batcher for scripts/chaos.py. Usage: `load PORT TABLE ROWS`.
+namespace dev.load
+
+@derive(slaughter.Row)
+priv struct Item { id: u64, body: str }
+
+priv const TASKS: u64 = 8
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args: Vec<str> = std.os.args()
+        let port: u16 = (std.num.parse_u64(args[0]) ?? 0).to_u16()
+        let rows: u64 = std.num.parse_u64(args[2]) ?? 0
+        try {
+            let config = slaughter.BatcherConfig { conn: slaughter.Config { port, compress: true, timeout_ms: 5_000 }, wait_ms: 50, full_wait_ms: 60_000, finish_ms: 60_000 }
+            let q = slaughter.Batcher.new<Item>(args[1], config)?
+            defer q.close()
+            scope {
+                let writer = fork { q.run(|_rows: Vec<Item>, _why: slaughter.Error| {}) }
+                defer { q.finish(); writer.join_ok() }
+                let tasks: Vec<u64> = []
+                for t in 0..TASKS { tasks.push(t) }
+                std.tasks.par_for(tasks) { t =>
+                    for i in 0..rows / TASKS {
+                        try { q.push(Item { id: i * TASKS + t, body: "row $i" })? } catch { _ => {} }
+                        if i % 1_000 == 0 { std.sys.Clock.sleep(std.time.millis(20)) }
+                    }
+                }
+            }
+            let s = q.stats()
+            std.sys.Stdio.eprintln("stored ${s.stored} lost ${s.lost} inserts ${s.inserts} retries ${s.retries}")
+            if s.stored == rows { 0 } else { 1 }
+        } catch { e => { std.sys.Stdio.eprintln(std.text.show(e)); 1 } }
+    }
+}

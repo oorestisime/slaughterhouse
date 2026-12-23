@@ -4,7 +4,7 @@
 
 **A native [ClickHouse](https://clickhouse.com) client for [Blood](https://blood-lang.org). No HTTP, no C, no mercy.**
 
-[Quick start](#quick-start) · [Benchmarks](#benchmarks) · [Types](#types) · [TLS](#tls) · [Not yet](#not-yet)
+[Quick start](#quick-start) · [Batching](#many-small-inserts) · [Benchmarks](#benchmarks) · [Types](#types) · [TLS](#tls) · [Not yet](#not-yet)
 
 </div>
 
@@ -24,6 +24,7 @@ for v in c.rows<Visit>("SELECT * FROM visits LIMIT 10")? {
 - **Native.** ClickHouse's own protocol, straight over TCP, with LZ4, ZSTD and TLS 1.3. Your SQL goes out exactly as you wrote it.
 - **Fast.** Beats or matches the C++, Go and Rust clients in [11 of 12 benchmarks](#benchmarks), and uses the least CPU of them all against ClickHouse Cloud.
 - **Rows are structs.** Derive `Row` once to read and insert. Columns match fields by name, with the types checked.
+- **Batching built in.** Push rows from any task, and they go in together. It survives a ClickHouse restart without losing one.
 - **Pooling that can't leak.** Forget to return a connection and your program doesn't compile.
 - **Correct.** 210 checks match ClickHouse's own client, byte for byte.
 - **Tough.** Over 10,000 corrupted server responses. Zero crashes, zero hangs.
@@ -38,7 +39,7 @@ Package {
     entry: "app.main"
     deps: [Dep {
         name: "slaughter"
-        source: .Git { url: "https://github.com/oorestisime/slaughterhouse", tag: "v0.0.3" }
+        source: .Git { url: "https://github.com/oorestisime/slaughterhouse", tag: "v0.1.0" }
         caps: [.Clock, .Fs, .Net, .Random]
     }]
     grants: [
@@ -93,7 +94,7 @@ c.insert_rows<Visit>("visits", [
 
 Columns without a field get their default. Rows go out in blocks of 65,536, so if a large insert fails partway, earlier blocks may already be stored. Check before you retry it.
 
-For the fastest inserts, fill the columns yourself:
+You can also fill the columns yourself, which is about 5% faster:
 
 ```rust
 let b = slaughter.Block.new()
@@ -106,6 +107,34 @@ c.finish()?
 ```
 
 Call `send` once per block, then `finish`. `send` refuses a block whose names, types, row counts or values don't fit the table, before any of it goes out.
+
+### Many small inserts
+
+ClickHouse wants a few large inserts. Services have many small ones. A `Batcher` sits in between: push rows from any task, and it inserts them together.
+
+```rust
+let q = slaughter.Batcher.new<Visit>("visits", slaughter.BatcherConfig { conn: config })?
+defer q.close()
+
+scope {
+    let writer = fork { q.run(|rows: Vec<Visit>, why: slaughter.Error| { /* log or save them */ }) }
+    defer { q.finish(); writer.join_ok() }
+
+    q.push(visit)?        // Queued, and on its way within a second
+    q.store([visit])?     // Returns once it is stored
+}
+```
+
+- **A batch goes out** after 1 second, 50,000 rows or 32 MB, whichever comes first. `push_all` queues a list, all of it or none.
+- **When ClickHouse is down or overloaded,** rows wait in memory and the batcher keeps trying. Once 256 MB wait, `push` fails, so your service can tell its callers to slow down. `q.stats()` shows how many wait, and why.
+- **Rows that can't go in,** such as when someone dropped the table, go to the function you gave `run`, with the reason. So do rows still waiting 10 seconds after `finish`.
+- **No duplicates from retries,** if the table remembers recent inserts. Replicated tables do. For a plain `MergeTree`, add `SETTINGS non_replicated_deduplication_window = 1000`.
+
+All the limits are in `BatcherConfig`. Waiting rows live in your process, so if it is killed, they are gone. Use `store` where that matters.
+
+[The example](example) is a small service built on it. Your apps post every LLM call they make, and a page shows what they cost, live:
+
+<div align="center"><img src="docs/example.png" alt="A dark page: LLM spend in the last 10 minutes, a bar chart by model, and tables by model and team." width="760"></div>
 
 ### Share connections
 
@@ -212,7 +241,7 @@ TLS 1.3, with the certificate always checked against `host`. Set `ca_pem` to tru
 | `Io`, `Protocol` | The network failed, or the server sent nonsense | Close it |
 | `Unsupported` | A type or feature we can't read | Close it |
 
-Retries are yours to decide.
+A `Batcher` retries for you. Everywhere else, that is yours to decide.
 
 ## Not yet
 
@@ -230,6 +259,8 @@ blood test
 scripts/build.sh                 # the tools the scripts below use
 scripts/conformance.sh           # byte for byte against ClickHouse's client
 python3 scripts/fuzz.py 3000 1   # damaged server responses
+python3 scripts/chaos.py 4000000 1   # a batcher while the server is killed and connections are cut
+scripts/example.sh               # the example, against this checkout
 ```
 
 ## License

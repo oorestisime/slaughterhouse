@@ -1,0 +1,365 @@
+/// Collects rows from many tasks and inserts them together. ClickHouse wants few large inserts, and
+/// apps have many small ones to make.
+namespace slaughter
+
+/// A batch goes out at `rows` or `bytes`, or `wait_ms` after its first row, whichever comes first.
+/// Rows that arrive during an insert all go into the next one, so batches grow under load.
+pub struct BatcherConfig {
+    pub conn: Config = Config {},
+    pub rows: u64 = 50_000u64,
+    pub bytes: u64 = 33_554_432u64,
+    pub wait_ms: u64 = 1_000u64,
+    /// The most memory that waiting rows may take, such as while ClickHouse is down.
+    pub queue_bytes: u64 = 268_435_456u64,
+    /// How long `push`, `push_all` and `store` wait for space in a full queue. 0 fails at once.
+    pub full_wait_ms: u64 = 1_000u64,
+    /// How long `run` keeps retrying after `finish`.
+    pub finish_ms: u64 = 10_000u64,
+}
+
+/// Fork `run`, then call `push`, `push_all` or `store` from any task, and `finish` at the end.
+pub struct Batcher<T> {
+    priv config: BatcherConfig,
+    priv sql: str,
+    /// Where each field goes in a block.
+    priv cols: Vec<u64>,
+    /// Makes this batcher's deduplication tokens its own.
+    priv name: str,
+    priv conns: Pool,
+    /// Tells `run` that there may be something to do. Extra permits do no harm.
+    priv wake: std.sync.Shared<std.sync.Semaphore>,
+    priv queue: std.sync.Shared<std.sync.Mutex<Queue>>,
+}
+
+@derive(Show)
+pub struct BatcherStats {
+    /// Rows and bytes not stored yet.
+    pub waiting: u64,
+    pub waiting_bytes: u64,
+    pub stored: u64,
+    pub lost: u64,
+    pub inserts: u64,
+    pub retries: u64,
+    /// Why the last attempt failed, until one works again.
+    pub error: Option<Error>,
+}
+
+/// Rows for one insert, and the `store` calls waiting for it.
+priv linear struct Batch { block: Block, bytes: u64, since: u64, waiting: Vec<std.sync.Sink<Option<Error>>> }
+
+priv linear struct Queue {
+    next: Batch,
+    /// Emptied blocks of finished inserts, to become `next` again.
+    spares: Vec<Block>,
+    /// How many batches were taken, for their tokens.
+    taken: u64,
+    /// An empty block with the table's types, and how often those have changed.
+    shape: Block,
+    version: u64,
+    /// Copies of `shape` to encode into, kept for their memory.
+    blanks: Vec<Block>,
+    stats: BatcherStats,
+    finished: bool,
+    /// When `run` gives up on retrying.
+    give_up: u64,
+}
+
+/// Connects to read the column types, so a struct that does not fit `table` fails here.
+pub fn Batcher.new<T: Row>(table: str, config: BatcherConfig) -> Batcher<T> needs { Dial } fails { Error } {
+    let conns: Pool = Pool.new(PoolConfig { conn: config.conn.clone(), size: 64u64 })?
+    let sql: str = insert_sql<T>(table)
+    let block: Block = Block.new()
+    let made: Result<(Vec<u64>, str), Error> = try {
+        read_types(conns, sql, mut block)?
+        .Ok((T.bind(block)?, random_name()?))
+    } catch { e => .Err(e) }
+    match move made {
+        .Err(e) => {
+            conns.close()
+            fail e
+        }
+        .Ok((cols, name)) => {
+            let queue: Queue = Queue {
+                next: Batch { block: block.clone(), bytes: 0u64, since: 0u64, waiting: Vec.new_linear() }, spares: [], taken: 0u64, shape: move block, version: 0u64, blanks: [],
+                stats: BatcherStats { waiting: 0u64, waiting_bytes: 0u64, stored: 0u64, lost: 0u64, inserts: 0u64, retries: 0u64, error: .None },
+                finished: false, give_up: std.u64.MAX,
+            }
+            Batcher<T> {
+                config: config.clone(), sql, cols, name, conns: move conns,
+                wake: std.sync.Shared.new<std.sync.Semaphore>(std.sync.Semaphore.new(0u64)),
+                queue: std.sync.Shared.new_mutex<Queue>(move queue),
+            }
+        }
+    }
+}
+
+priv fn read_types(conns: Pool, sql: str, mut b: Block) needs { Dial } fails { Error } {
+    let l: Lease = conns.acquire()?
+    defer conns.release(move l)
+    l.conn.insert(sql, mut b)?
+    l.conn.finish()?
+}
+
+priv fn random_name() -> str needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = try { std.sys.Random.bytes(16u64)? } catch { e => fail Error.Io(std.text.show(e)) }
+    std.enc.hex_str(raw)
+}
+
+/// Adds a row to the next batch. It fails here if the table cannot hold it (`Usage`) or if the
+/// queue stays full (`Io`). Otherwise the row is on its way, but not stored yet.
+pub fn Batcher.push<T: Row>(q: Batcher<T>, row: T) needs { std.sys.Clock } fails { Error } {
+    let since: u64 = std.sys.Clock.now()
+    while true {
+        let (b, version): (Block, u64) = blank(q)
+        T.to_row(row, mut b, q.cols)?
+        b.rows = 1u64
+        let size: u64 = weigh(q, b)?
+        let now: u64 = std.sys.Clock.now()
+        let got: Added = std.sync.Shared.with_mutex<Queue, Added>(q.queue, |mut s: Queue| -> Added { add(mut s, q.config, mut b, size, version, now) })
+        if added(q, got, since)? { return }
+    }
+}
+
+/// Adds rows to the next batch: all of them, or none if it fails.
+pub fn Batcher.push_all<T: Row>(q: Batcher<T>, rows: [T]) needs { std.sys.Clock } fails { Error } { enqueue(q, rows, |mut _s: Queue| {})? }
+
+/// Adds rows and waits until they are stored, or fails with why they are not. All of them go into
+/// the same insert. Rows from other tasks do too, so many callers share its cost.
+pub fn Batcher.store<T: Row>(q: Batcher<T>, rows: [T]) needs { std.sys.Clock } fails { Error } {
+    if rows.len() == 0u64 { return }
+    let ch: std.sync.Channel<Option<Error>> = std.sync.Channel.new<Option<Error>>(1u64)
+    defer std.sync.Channel.release(move ch)
+    enqueue(q, rows, |mut s: Queue| { s.next.waiting.push_linear(ch.sink()) })?
+    match ch.recv() catch { _ => .Some(Error.Io("the batcher stopped before it stored these rows")) } {
+        .Some(e) => fail e,
+        .None => {}
+    }
+}
+
+/// Adds rows to the next batch, and calls `then` with it still locked.
+priv fn enqueue<T: Row>(q: Batcher<T>, rows: [T], then: |mut Queue| -> ()) needs { std.sys.Clock } fails { Error } {
+    if rows.len() == 0u64 { return }
+    let since: u64 = std.sys.Clock.now()
+    while true {
+        let (b, version): (Block, u64) = blank(q)
+        append_rows<T>(mut b, rows, q.cols)?
+        let size: u64 = weigh(q, b)?
+        let now: u64 = std.sys.Clock.now()
+        let got: Added = std.sync.Shared.with_mutex<Queue, Added>(q.queue, |mut s: Queue| -> Added {
+            let got: Added = add(mut s, q.config, mut b, size, version, now)
+            if got == .Quiet || got == .Wake { then(mut s) }
+            got
+        })
+        if added(q, got, since)? { return }
+    }
+}
+
+// Rows are encoded into a block of their own, outside the lock, so a bad one never reaches the batch.
+
+/// An empty block with the table's types, and the version of those types.
+priv fn blank<T>(q: Batcher<T>) -> (Block, u64) {
+    std.sync.Shared.with_mutex<Queue, (Block, u64)>(q.queue, |mut s: Queue| -> (Block, u64) { (s.blanks.pop() ?? s.shape.clone(), s.version) })
+}
+
+/// Checks a block and returns its size.
+priv fn weigh<T>(q: Batcher<T>, b: Block) -> u64 fails { Error } {
+    let size: u64 = 0u64
+    for c in b.columns {
+        check_column(c, b.rows)?
+        size = size + column_size(c)
+    }
+    if size > q.config.queue_bytes { fail Error.Usage("these rows take ${size} bytes, more than the whole queue") }
+    size
+}
+
+@derive(Copy, Eq)
+priv enum Added { Quiet, Wake, Full, Stale, Finished }
+
+priv fn add(mut s: Queue, config: BatcherConfig, mut b: Block, size: u64, version: u64, now: u64) -> Added {
+    if s.finished { return .Finished }
+    if s.version != version { return .Stale }
+    if s.stats.waiting_bytes + size > config.queue_bytes { return .Full }
+    let first: bool = s.next.block.rows == 0u64
+    let before: bool = due(s.next, config)
+    if first { s.next.since = now }
+    for i in 0u64..b.columns.len() { append_column(mut s.next.block.columns[i], b.columns[i]) }
+    s.next.block.rows = s.next.block.rows + b.rows
+    s.next.bytes = s.next.bytes + size
+    s.stats.waiting = s.stats.waiting + b.rows
+    s.stats.waiting_bytes = s.stats.waiting_bytes + size
+    if size < 65_536u64 && s.blanks.len() < 16u64 {
+        clear_block(mut b)
+        s.blanks.push(std.mem.replace(mut b, move Block.new()))
+    }
+    // `run` sets its own alarm at the first row. After that only a batch that is due matters.
+    if first || (!before && due(s.next, config)) { .Wake } else { .Quiet }
+}
+
+/// Whether the rows are in. If not, they should be tried again, after a short wait for space.
+priv fn added<T>(q: Batcher<T>, got: Added, since: u64) -> bool needs { std.sys.Clock } fails { Error } {
+    match got {
+        .Quiet => return true,
+        .Wake => { q.poke(); return true }
+        .Finished => fail Error.Usage("the batcher is finished"),
+        .Stale => return false,
+        .Full => {}
+    }
+    if std.sys.Clock.now() - since >= q.config.full_wait_ms * 1_000_000u64 { fail Error.Io("the queue is full${if q.stats().error is .Some(e) { ", and the last insert failed: ${std.text.show(e)}" } else { "" }}") }
+    std.sys.Clock.sleep(std.time.nanos(5_000_000u64))
+    false
+}
+
+priv fn due(b: Batch, config: BatcherConfig) -> bool { b.block.rows >= config.rows || b.bytes >= config.bytes }
+
+priv fn Batcher.poke<T>(q: Batcher<T>) { std.sync.Shared.with<std.sync.Semaphore, ()>(q.wake, |s: std.sync.Semaphore| { s.release(1u64) }) }
+
+/// Waits for `poke`, but never long enough to miss that the scope was cancelled.
+priv fn Batcher.nap<T>(q: Batcher<T>, ns: u64) {
+    let _: bool = std.sync.Shared.with<std.sync.Semaphore, bool>(q.wake, |s: std.sync.Semaphore| -> bool {
+        s.acquire_timeout(1u64, std.time.nanos(std.num.min<u64>(ns, 100_000_000u64)))
+    })
+}
+
+pub fn Batcher.stats<T>(q: Batcher<T>) -> BatcherStats {
+    std.sync.Shared.with_mutex<Queue, BatcherStats>(q.queue, |mut s: Queue| -> BatcherStats { s.stats.clone() })
+}
+
+/// Takes no more rows. `run` sends what is left and returns.
+pub fn Batcher.finish<T>(q: Batcher<T>) needs { std.sys.Clock } {
+    let give_up: u64 = std.sys.Clock.now() + q.config.finish_ms * 1_000_000u64
+    std.sync.Shared.with_mutex<Queue, ()>(q.queue, |mut s: Queue| {
+        if !s.finished { s.give_up = give_up }
+        s.finished = true
+    })
+    q.poke()
+}
+
+priv linear enum Turn { Send(Batch, u64), Wait(u64), Over }
+
+/// Sends batches until `finish` is called or the scope is cancelled, and everything is sent.
+/// One is enough for most apps. Forking it again gives another insert at the same time.
+/// Failures that can pass, such as lost connections and overload, are retried for as long as it
+/// takes. The rest, such as a missing table, lose the batch: `lost` gets its rows and the reason.
+pub fn Batcher.run<T: Row>(q: Batcher<T>, lost: |Vec<T>, Error| -> ()) needs { Dial } {
+    while true {
+        if std.tasks.scope_cancelled() { q.finish() }
+        let now: u64 = std.sys.Clock.now()
+        let turn: Turn = std.sync.Shared.with_mutex<Queue, Turn>(q.queue, |mut s: Queue| -> Turn {
+            if s.next.block.rows == 0u64 { return if s.finished { .Over } else { .Wait(std.u64.MAX) } }
+            let at: u64 = s.next.since + q.config.wait_ms * 1_000_000u64
+            if !s.finished && !due(s.next, q.config) && now < at { return .Wait(at - now) }
+            let empty: Block = s.spares.pop() ?? s.shape.clone()
+            s.taken = s.taken + 1u64
+            if !same_types(empty, s.shape) {
+                // The last insert found the table altered. Rows switch over with a new batch only.
+                s.shape = empty.clone()
+                s.version = s.version + 1u64
+                s.blanks = []
+            }
+            .Send(std.mem.replace(mut s.next, move Batch { block: move empty, bytes: 0u64, since: 0u64, waiting: Vec.new_linear() }), s.taken)
+        })
+        match move turn {
+            .Over => return,
+            .Wait(ns) => q.nap(ns),
+            .Send(batch, n) => {
+                let Batch { block, bytes, waiting, .. } = move batch
+                let rows: u64 = block.rows
+                // The same token on every attempt lets ClickHouse drop a batch it already has.
+                let failed: Option<Error> = deliver<T>(q, mut block, "${q.name}-${n}")
+                if failed is .Some(e) { lost(block.decode<T>() ?? [], e) }
+                clear_block(mut block)
+                std.sync.Shared.with_mutex<Queue, ()>(q.queue, |mut s: Queue| {
+                    s.stats.waiting = s.stats.waiting - rows
+                    s.stats.waiting_bytes = s.stats.waiting_bytes - bytes
+                    if failed is .None {
+                        s.stats.stored = s.stats.stored + rows
+                        s.stats.inserts = s.stats.inserts + 1u64
+                        s.stats.error = .None
+                    } else { s.stats.lost = s.stats.lost + rows }
+                    s.spares.push(move block)
+                })
+                Vec.drain_with<std.sync.Sink<Option<Error>>>(move waiting) { move w =>
+                    let _ = w.try_send(failed.clone())
+                    std.sync.Sink.release(move w)
+                }
+            }
+        }
+    }
+}
+
+/// Tries until the batch is stored, or gives up and says why.
+priv fn deliver<T: Row>(q: Batcher<T>, mut b: Block, token: str) -> Option<Error> needs { Dial } {
+    let pause: u64 = 100_000_000u64
+    while true {
+        let (error, again): (Error, bool) = match move (try q.conns.acquire()) {
+            .Err(e) => (e, true),
+            .Ok(l) => {
+                let got: Result<(), Error> = try insert_batch<T>(q, mut l.conn, mut b, token)
+                q.conns.release(move l)
+                match move got {
+                    .Ok(_) => return .None,
+                    .Err(e) => { let again: bool = can_pass(e); (e, again) }
+                }
+            }
+        }
+        let give_up: u64 = std.sync.Shared.with_mutex<Queue, u64>(q.queue, |mut s: Queue| -> u64 {
+            s.stats.error = .Some(error.clone())
+            if again { s.stats.retries = s.stats.retries + 1u64 }
+            s.give_up
+        })
+        let until: u64 = std.sys.Clock.now() + pause
+        if !again || until >= give_up { return .Some(error) }
+        while std.sys.Clock.now() < until {
+            if std.tasks.scope_cancelled() { q.finish() }
+            q.nap(until - std.sys.Clock.now())
+        }
+        pause = std.num.min<u64>(pause * 2u64, 5_000_000_000u64)
+    }
+    .None
+}
+
+priv fn insert_batch<T: Row>(q: Batcher<T>, mut c: Conn, mut b: Block, token: str) needs { Sockets } fails { Error } {
+    let into: Block = Block.new()
+    // Newer servers batch by themselves by default, which would only delay this one.
+    let opts: Options = Options { settings: [Pair { name: "insert_deduplication_token", value: token.clone() }, Pair { name: "async_insert", value: "0" }] }
+    c.insert_with(q.sql, opts, mut into)?
+    if !same_types(into, b) {
+        // Someone altered the table.
+        let cols: Vec<u64> = T.bind(into)?
+        append_rows<T>(mut into, b.decode<T>()?, cols)?
+        b = move into
+    }
+    c.send(b)?
+    c.finish()?
+}
+
+priv fn same_types(a: Block, b: Block) -> bool {
+    for i in 0u64..a.columns.len() { if a.columns[i].ty.text != b.columns[i].ty.text { return false } }
+    true
+}
+
+/// Whether trying again may help.
+priv fn can_pass(e: Error) -> bool {
+    match e {
+        .Io(_) | .Protocol(_) => true,
+        .Unsupported(_) | .Usage(_) => false,
+        .Server { code, .. } => match code {
+            // Timeouts, too many queries, parts or connections, out of memory or disk, the network
+            // or keeper between replicas, read-only replicas, shutting down, killed, overloaded.
+            159u32 | 202u32 | 203u32 | 209u32 | 210u32 | 225u32 | 236u32 | 241u32 | 242u32 | 243u32 | 252u32 | 285u32 | 286u32 | 319u32 | 394u32 | 439u32 | 473u32 | 499u32 | 745u32 | 999u32 => true,
+            _ => false,
+        },
+    }
+}
+
+/// Closes the connection. Call it once `run` has returned: rows still waiting are gone.
+pub fn Batcher.close<T>(move q: Batcher<T>) needs { Sockets } {
+    let Batcher { conns, wake, queue, .. } = move q
+    conns.close()
+    std.sync.Shared.release<std.sync.Semaphore>(move wake)
+    std.sync.Shared.release_mutex_with<Queue>(move queue, |move s: Queue| {
+        let Queue { next, .. } = move s
+        let Batch { waiting, .. } = move next
+        Vec.drain_with<std.sync.Sink<Option<Error>>>(move waiting) { move w => std.sync.Sink.release(move w) }
+    })
+}

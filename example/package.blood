@@ -1,0 +1,15 @@
+/// What LLM calls cost, live: an HTTP service on the batcher. See README.md.
+Package {
+    name: "example"
+    entry: "example.main"
+    caps: [.Net, .Clock, .Random, .Fs, .Env, .Stdio, .Scheduler, .Process]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "slaughter", source: .Git { url: "https://github.com/oorestisime/slaughterhouse", tag: "v0.1.0" }, caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["slaughter", "tls"], caps: [.Fs] }
+        Grant { via: ["slaughter", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

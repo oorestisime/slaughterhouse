@@ -1,6 +1,6 @@
 /// The example, the benchmark program and the tool behind the scripts. Not part of the library.
 Package {
     name: "dev"
-    caps: [.Net, .Clock, .Random, .Fs, .Env, .Stdio]
+    caps: [.Net, .Clock, .Random, .Fs, .Env, .Stdio, .Scheduler]
     deps: [Dep { name: "slaughter", caps: [.Net, .Clock, .Random, .Fs] }]
 }
