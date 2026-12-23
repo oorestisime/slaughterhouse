@@ -1,6 +1,8 @@
 # slaughter
 
-A small ClickHouse client for the terminal: queries, inserts from files and pipes, a prompt with completion, and a live view of what the server is doing. One 2.8 MB file, ready in a millisecond.
+A small ClickHouse client for the terminal: queries, inserts from files and pipes, a prompt with completion, and a live view of what the server is doing. One file of under 3 MB, ready in a millisecond.
+
+<div align="center"><img src="../docs/prompt.png" alt="The slaughter prompt: a dripping red logo, a coloured query with its result, an error that names the right column, and a list of columns to complete." width="820"></div>
 
 ```console
 $ slaughter "SELECT city, count() AS visits, avg(seconds) AS avg FROM visits GROUP BY city ORDER BY city"
@@ -59,12 +61,14 @@ It tells CSV, TSV and JSON apart by itself, and notices a first line with column
 
 ## Watch the server
 
-<div align="center"><img src="../docs/top.png" alt="slaughter top: a red bar dripping onto a table of query shapes, with runs per second, errors, latency, memory and load." width="860"></div>
+<div align="center"><img src="../docs/recent.png" alt="slaughter top, recent queries: runs per second, errors, times, memory and load for each kind of query." width="860"></div>
 
 `slaughter top` has two views, and Tab switches between them:
 
 - **Running now** has every query at this moment, with its memory, speed and progress, and the merges. `k` stops a query. One that you have chosen stays on the screen when it ends.
 - **Recent queries** has what finished in the last minute, by the shape of the query: runs a second, errors, median and 95th percentile time, and its share of all the time spent. Queries of a few milliseconds only show up here. `w` looks further back, up to an hour. `--recent` starts with this view.
+
+<div align="center"><img src="../docs/running.png" alt="slaughter top, running now: six queries with their memory, speed and progress, and a merge." width="860"></div>
 
 `/` narrows either view, and `--filter` does the same from the start:
 

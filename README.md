@@ -165,6 +165,8 @@ $ slaughter "SELECT city, count() AS visits, avg(seconds) AS avg FROM visits GRO
 $ slaughter top
 ```
 
+<div align="center"><a href="cli"><img src="docs/recent.png" alt="slaughter top: runs per second, errors, times, memory and load for each kind of query." width="820"></a></div>
+
 It lives in [`cli/`](cli), which says how to install and use it. A program that uses the library doesn't build any of it.
 
 ## Benchmarks
