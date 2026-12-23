@@ -41,6 +41,17 @@ test "answers with a length, and ones that make no sense" {
     }
 }
 
+priv fn ends(format: str, s: str) -> bool {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    ends_well(format, b.view_of())
+}
+
+test "the end of a file" {
+    assert ends("Avro", "0123456789abcd)\n") && !ends("Avro", "..Code: 1. DB::Exception: no. (X) (version 1 (official build))\n")
+    assert ends("Parquet", "xPAR1") && !ends("Parquet", "PAR") && ends("ORC", "ORC\x17") && !ends("ORC", "ORC") && !ends("ArrowStream", "abcdefgh")
+}
+
 test "errors over HTTP look like the others" {
     let e = far_error("x\r\nCode: 60. DB::Exception: Table a.b (c) does not exist. (UNKNOWN_TABLE) (version 26.1.1.784 (official build))\n")
     assert e is .Server { .. } && explain(e, "") == "Table a.b (c) does not exist. (code 60)"

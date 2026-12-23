@@ -260,8 +260,8 @@ pub fn Insert.with_tail(i: Insert) -> Insert {
     let ps = solid(i.data)
     let n = ps.len()
     while n > 0 && ps[n - 1].kind is .Other && i.data.byte(ps[n - 1].from) == ';' { n -= 1 }
-    if n > 0 && !(word_is(i.data, ps[0], "SETTINGS") && i.settings == "") { return out }
-    if n > 0 { out.settings = i.data[ps[0].from..ps[n - 1].to].clone() }
+    if n > 0 && (n < 2 || !word_is(i.data, ps[0], "SETTINGS")) { return out }
+    if n > 0 { out.settings = "${if i.settings == "" { "SETTINGS" } else { "${i.settings}," }} ${i.data[ps[1].from..ps[n - 1].to]}" }
     out.data = ""
     out
 }

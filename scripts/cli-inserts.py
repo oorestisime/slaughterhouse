@@ -230,7 +230,9 @@ if len(sys.argv) > 3:
     # A connection of its own has to be told all that SET changed, and read parameters the same way.
     for sql in ("SET additional_table_filters = {'system.one': 'dummy = 1'}, max_threads = 3; SELECT count() AS c FROM system.one", "SET max_threads = 1e1; SELECT getSetting('max_threads') AS c",
                 "SET limit = 7; SELECT number AS c FROM numbers(9)", "SET max_threads = 9; SET max_threads = DEFAULT; SELECT getSetting('max_threads') = 9 AS c",
-                "SELECT match('5', {x:Array(String)}[1]) AS c", "SELECT {y:String} AS c"):
+                "SET limit = 1; SET limit = DEFAULT; SELECT number AS c FROM numbers(3)", "SET offset = 1; SELECT number AS c FROM numbers(3)",
+                "SET use_query_cache = 1; SELECT 1 AS c", "SET aggregate_functions_null_for_empty = 1; SELECT sum(1) IS NULL AS c FROM numbers(0)",
+                "SET param_q = 'a\\\\tb'; SELECT {q:String} AS c", "SELECT match('5', {x:Array(String)}[1]) AS c", "SELECT {y:String} AS c"):
         args = OURS + ["--set", "max_block_size=99", "--param", "x=['\\\\d+']", "--param", "y=a\\tb\\\\n'c", "-f"]
         there, here = (run(args + [f, sql]) for f in ("parquet", "jsonl"))
         file = run(["clickhouse", "local", "--input-format", "Parquet", "--output-format", "JSONEachRow", "-q", "SELECT * FROM table"], there.stdout)

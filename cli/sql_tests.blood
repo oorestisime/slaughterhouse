@@ -65,5 +65,6 @@ test "what may follow a file format" {
     assert tail("INSERT INTO t FORMAT Parquet -- note") == ("", "")
     assert tail("INSERT INTO t FORMAT Parquet SETTINGS a = 1, b = 'x;' ;") == ("SETTINGS a = 1, b = 'x;'", "")
     assert tail("INSERT INTO t SETTINGS a = 1 FORMAT Parquet") == ("SETTINGS a = 1", "")
+    assert tail("INSERT INTO t SETTINGS a = 1 FORMAT Parquet SETTINGS b = 2;") == ("SETTINGS a = 1, b = 2", "")
     assert tail("INSERT INTO t FORMAT Parquet; SELECT 1").1 != ""
 }
