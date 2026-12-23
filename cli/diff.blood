@@ -368,6 +368,7 @@ pub fn run_diff(mut c: Cli, look: Look) -> bool needs { Shell, std.sys.Process }
     for i in 0..b.tables.len() { let _ = there.insert(b.tables[i].name.clone(), i) }
     let here: Map<str, u64> = Map.new()
     let (left, right, late): (Vec<str>, Vec<str>, Vec<str>) = ([], [], [])
+    let masked: Vec<str> = []
     let (same, changed, lines): (u64, u64, u64) = (0, 0, 0)
     let each: u64 = if a.tables.len() == 1 { 1000 } else { EACH }
     let out = std.bytes.Bytes.new()
@@ -381,7 +382,10 @@ pub fn run_diff(mut c: Cli, look: Look) -> bool needs { Shell, std.sys.Process }
         let _ = here.insert(t.name.clone(), 0)
         let i = there.get(t.name) ?? b.tables.len()
         if i == b.tables.len() { left.push(t.name.clone()); continue }
-        let found = differences(t.outline(mine), b.tables[i].outline(yours), names, look.color)
+        let (x, y) = (t.outline(mine), b.tables[i].outline(yours))
+        // The server puts this where it sees a password, sometimes for a whole address.
+        if x.facts.any({ f => f.text.contains("[HIDDEN]") }) || y.facts.any({ f => f.text.contains("[HIDDEN]") }) { masked.push(t.name.clone()) }
+        let found = differences(x, y, names, look.color)
         if found.len() == 0 { same += 1; continue }
         changed += 1
         if lines > MOST { late.push(t.name.clone()); continue }
@@ -401,6 +405,7 @@ pub fn run_diff(mut c: Cli, look: Look) -> bool needs { Shell, std.sys.Process }
     if left.len() + right.len() > 0 { total.push("${left.len() + right.len()} only on one side") }
     if same > 0 { total.push("${if equal { many(same, "table") } else { "${same}" }} the same") }
     if total.len() > 0 { out.push_str("\n${std.text.join(total, ", ")}\n") }
+    if masked.len() > 0 { out.push_str("Compared without what ClickHouse itself hides, such as a password: ${listed(masked)}\n") }
     if a.zone != b.zone { out.push_str("Without a time zone in the type, times are in ${visible(a.zone, false)} on ${a.name} and ${visible(b.zone, false)} on ${b.name}\n") }
     let _ = write_out(out.view_of())?
     for x in sides {

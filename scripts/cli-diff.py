@@ -123,7 +123,12 @@ for sql, x, y in PAIRS:
     diff(["diff", "dev", "prod"], 0, ["10 tables the same"], never=["swordfish"])
     theirs(f"DROP {kind} {B}.{name}")
     theirs((sql % y).replace("@.", B + "."))
-    diff(["diff", "dev", "prod"], 1, ["1 table differs, 9 the same"], never=["swordfish"])
+    # Newer versions hide an address that is put together, and then diff has to say so.
+    r = subprocess.run(["clickhouse", "client", "--port", PORT, "-q", f"SELECT as_select FROM system.tables WHERE database = '{B}' AND name = 'x'"], capture_output=True).stdout
+    if b"url(\\'[HIDDEN]\\'" in r:
+        diff(["diff", "dev", "prod"], 0, ["10 tables the same\nCompared without what ClickHouse itself hides, such as a password: x\n"], never=["swordfish"])
+    else:
+        diff(["diff", "dev", "prod"], 1, ["1 table differs, 9 the same"], never=["swordfish"])
     theirs(f"DROP {kind} {A}.{name}; DROP {kind} {B}.{name}")
 
 change("DROP TABLE @.`odd name`; CREATE TABLE @.`odd name` (`a b` UInt8) ENGINE = MergeTree ORDER BY `a b`", "DROP TABLE @.`odd name`; CREATE TABLE @.`odd name` (`a b` UInt8) ENGINE = Memory",
