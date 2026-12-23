@@ -78,12 +78,12 @@ function chart(points) {
 async function tick() {
   try {
     const q = await (await fetch("/report")).json(), r = q.costs;
-    if (r.models?.length) {
-      const sum = k => r.models.reduce((n, m) => n + m[k], 0), first = Math.min(...r.points.map(p => p.at));
+    if (r.total) {
+      const all = r.total[0] ?? { cost: 0, calls: 0 }, first = Math.min(...r.points.map(p => p.at));
       const minutes = Math.min(10, Math.max(1 / 6, (Date.now() / 1000 - first) / 60));
       r.models.forEach(m => color(m.name));
-      $("spend").textContent = money(sum("cost"));
-      $("rate").textContent = `${money(sum("cost") / minutes * 60)} an hour, from ${Math.round(sum("calls") / minutes / 60)} calls a second`;
+      $("spend").textContent = money(all.cost);
+      $("rate").textContent = all.calls ? `${money(all.cost / minutes * 60)} an hour, from ${short(all.calls / minutes / 60)} calls a second` : "No calls in the last 10 minutes";
       chart(r.points); table($("models"), r.models, true); table($("teams"), r.teams, false);
     }
     $("queue").className = q.error ? "bad" : "";

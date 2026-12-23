@@ -159,7 +159,8 @@ test "live: a table altered while rows wait" {
 
 test "live: a cancelled scope still sends what is waiting" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        table("live_cancel", HITS)?
+        // Each insert takes longer than a cancelled scope lets a socket wait.
+        table("live_cancel", HITS.replace("(id UInt64", "(nap UInt8 DEFAULT sleep(0.3), id UInt64"))?
         let config: BatcherConfig = quick()
         config.wait_ms = 60_000u64
         let q: Batcher<Hit> = Batcher.new<Hit>("live_cancel", config)?
@@ -170,7 +171,152 @@ test "live: a cancelled scope still sends what is waiting" {
             for i in 0u64..10u64 { q.push(hit(i))? }
             std.tasks.scope_token().cancel()
         }
+        assert q.stats().stored == 10u64 && q.stats().retries == 0u64
         assert number("SELECT count() AS v FROM live_cancel")? == 10u64
         drop_table("live_cancel")?
+    }
+}
+
+@derive(slaughter.Row)
+priv struct Maybe { id: u64, v: Option<u32> }
+
+test "live: after an altered table loses one batch, the next ones fit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        table("live_nulls", "(id UInt64, v Nullable(UInt32)) ENGINE = MergeTree ORDER BY id")?
+        let q: Batcher<Maybe> = Batcher.new<Maybe>("live_nulls", quick())?
+        defer q.close()
+        scope {
+            let writer = fork { q.run(|_rows: Vec<Maybe>, _why: Error| {}) }
+            defer { q.finish(); writer.join_ok() }
+            alter("ALTER TABLE live_nulls MODIFY COLUMN v UInt32 DEFAULT 0")?
+            assert try { q.store([Maybe { id: 1u64, v: .None }])?; false } catch { e => e is .Usage(_) }
+            q.store([Maybe { id: 2u64, v: .Some(2u32) }])?
+            // Refused before it can take others with it.
+            assert try { q.push(Maybe { id: 3u64, v: .None })?; false } catch { e => e is .Usage(_) }
+        }
+        let s: BatcherStats = q.stats()
+        assert s.stored == 1u64 && s.lost == 1u64
+        drop_table("live_nulls")?
+    }
+}
+
+/// Takes one insert and calls the next ones too many parts, until it is emptied.
+priv const BUSY: str = "(v UInt64) ENGINE = MergeTree ORDER BY v SETTINGS parts_to_delay_insert = 1, parts_to_throw_insert = 1"
+
+test "live: an overloaded table is retried, and gets its rows in the end" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        table("live_busy", BUSY)?
+        let q: Batcher<One> = Batcher.new<One>("live_busy", quick())?
+        defer q.close()
+        scope {
+            let writer = fork { q.run(|_rows: Vec<One>, _why: Error| {}) }
+            defer { q.finish(); writer.join_ok() }
+            q.store([One { v: 1u64 }])?
+            q.push(One { v: 2u64 })?
+            while q.stats().retries < 2u64 { std.sys.Clock.sleep(std.time.millis(10)) }
+            assert q.stats().error is .Some(e) && code_of(e) == 252u32
+            alter("TRUNCATE TABLE live_busy")?
+        }
+        let s: BatcherStats = q.stats()
+        assert s.stored == 2u64 && s.lost == 0u64 && s.error is .None
+        assert number("SELECT sum(v) AS v FROM live_busy")? == 2u64
+        drop_table("live_busy")?
+    }
+}
+
+test "live: giving up is quick, also when the scope is cancelled" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for cancel in [false, true] {
+            table("live_give_up", BUSY)?
+            let config: BatcherConfig = quick()
+            config.finish_ms = 300u64
+            let q: Batcher<One> = Batcher.new<One>("live_give_up", config)?
+            defer q.close()
+            let since: u64 = 0u64
+            scope {
+                let writer = fork { q.run(|_rows: Vec<One>, _why: Error| {}) }
+                defer { q.finish(); writer.join_ok() }
+                q.store([One { v: 1u64 }])?
+                q.push(One { v: 2u64 })?
+                // Deep into the longer pauses.
+                while q.stats().retries < 4u64 { std.sys.Clock.sleep(std.time.millis(10)) }
+                since = std.sys.Clock.now()
+                if cancel { std.tasks.scope_token().cancel() }
+            }
+            assert std.sys.Clock.now() - since < 800_000_000u64
+            let s: BatcherStats = q.stats()
+            assert s.stored == 1u64 && s.lost == 1u64 && s.waiting == 0u64
+            drop_table("live_give_up")?
+        }
+    }
+}
+
+test "live: a batch over too many partitions is lost, not retried forever" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        table("live_parts", "(v UInt64) ENGINE = MergeTree PARTITION BY v ORDER BY v")?
+        let q: Batcher<One> = Batcher.new<One>("live_parts", quick())?
+        defer q.close()
+        scope {
+            let writer = fork { q.run(|_rows: Vec<One>, _why: Error| {}) }
+            defer { q.finish(); writer.join_ok() }
+            let many: Vec<One> = []
+            for v in 0u64..101u64 { many.push(One { v }) }
+            assert try { q.store(many)?; false } catch { e => code_of(e) == 252u32 }
+            q.store([One { v: 1u64 }])?
+        }
+        assert q.stats().retries == 0u64
+        drop_table("live_parts")?
+    }
+}
+
+@derive(slaughter.Row)
+priv struct Small { id: u64, n: i8 }
+
+/// Stores a row, or says whether it was refused.
+priv fn takes(q: Batcher<Small>, n: i8) -> bool needs { std.sys.Clock } { try { q.store([Small { id: 1u64, n }])?; true } catch { _ => false } }
+
+test "live: a struct that no longer fits the table never stores wrong values" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        table("live_sign", "(id UInt64, n Int8) ENGINE = MergeTree ORDER BY id")?
+        let q: Batcher<Small> = Batcher.new<Small>("live_sign", quick())?
+        defer q.close()
+        scope {
+            let writer = fork { q.run(|_rows: Vec<Small>, _why: Error| {}) }
+            defer { q.finish(); writer.join_ok() }
+            alter("ALTER TABLE live_sign MODIFY COLUMN n UInt8")?
+            for _ in 0u64..5u64 { assert !takes(q, -1i8) }
+            alter("ALTER TABLE live_sign MODIFY COLUMN n Int16")?
+            assert !takes(q, -1i8)
+            alter("ALTER TABLE live_sign MODIFY COLUMN n Int8")?
+            assert takes(q, -1i8)
+        }
+        assert number("SELECT countIf(n = -1) * 10 + count() AS v FROM live_sign")? == 11u64
+        drop_table("live_sign")?
+    }
+}
+
+test "live: a refused row makes the batcher look at the table again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        table("live_look", "(id UInt64, n Enum8('a' = 1)) ENGINE = MergeTree ORDER BY id")?
+        let q: Batcher<Small> = Batcher.new<Small>("live_look", quick())?
+        defer q.close()
+        scope {
+            let writer = fork { q.run(|_rows: Vec<Small>, _why: Error| {}) }
+            defer { q.finish(); writer.join_ok() }
+            // Twice there and back, with nothing but the new value to go by.
+            for _ in 0u64..2u64 {
+                assert !takes(q, 2i8)
+                alter("ALTER TABLE live_look MODIFY COLUMN n Enum8('a' = 1, 'b' = 2)")?
+                let since: u64 = std.sys.Clock.now()
+                while !takes(q, 2i8) {
+                    assert std.sys.Clock.now() - since < 3_000_000_000u64
+                    std.sys.Clock.sleep(std.time.millis(20))
+                }
+                alter("TRUNCATE TABLE live_look")?
+                alter("ALTER TABLE live_look MODIFY COLUMN n Enum8('a' = 1)")?
+                assert takes(q, 1i8) && takes(q, 1i8)
+            }
+        }
+        drop_table("live_look")?
     }
 }

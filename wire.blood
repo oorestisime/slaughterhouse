@@ -61,6 +61,8 @@ pub linear struct Conn {
     priv compress: bool,
     priv state: State,
     priv json: bool,
+    /// Finish what is under way even once the scope is cancelled, which otherwise ends every wait.
+    priv stubborn: bool,
     /// When to stop waiting, on top of `timeout_ns`. The highest value means never.
     priv give_up: u64,
     /// Why an error now might mean the server has hung up: it refused settings, which it does in its
@@ -87,8 +89,14 @@ priv fn wait_ready(mut c: Conn, want: std.sys.Interest) needs { Sockets } fails 
             .Plain(fd) => std.sys.Poll.modify_fd(mut c.poll, fd.borrow(), token, want)?,
             .Tls(s) => std.sys.Poll.modify_fd(mut c.poll, s.borrow_fd(), token, want)?,
         }
-        c.events.clear()
-        if std.sys.Poll.wait(mut c.poll, mut c.events, wait)? > 0u64 { return }
+        let since: u64 = std.sys.Clock.now()
+        while true {
+            c.events.clear()
+            if std.sys.Poll.wait(mut c.poll, mut c.events, wait)? > 0u64 { return }
+            // In a cancelled scope each wait is cut to 20 ms.
+            if !c.stubborn || !std.tasks.scope_cancelled() { break }
+            if wait is .Some(ns) { if std.sys.Clock.now() - since >= ns { break } }
+        }
     } catch { err => { if err.is_interrupted() { return }; fail Error.Io(std.text.show(err)) } }
     fail Error.Io("timed out waiting for the server")
 }

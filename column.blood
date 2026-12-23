@@ -285,6 +285,8 @@ priv fn check_shape(c: Column, rows: u64) fails { Error } {
     }
     if c.misfit || c.data.len() != want { bad = "holds values of the wrong width" }
     if c.ty.kind is .String && c.spans.len() != rows { bad = "holds values of the wrong type" }
+    // `spans` has no room for larger offsets.
+    if c.ty.kind is .String && c.data.len() > std.u32.MAX.to_u64() { bad = "holds more than 4 GB" }
     if bad.len() > 0u64 { fail Error.Usage("column ${c.name} ${c.ty.text} ${bad}") }
     match c.ty.kind {
         .Nullable => check_shape(c.kids[0u64], rows)?,

@@ -48,7 +48,9 @@ pub struct Block { pub rows: u64, pub columns: Vec<Column> }
 pub fn Block.new() -> Block { Block { rows: 0u64, columns: [] } }
 
 /// Connects and logs in. Without `tls` the password is sent unencrypted.
-pub fn Conn.open(cfg: Config) -> Conn needs { Dial } fails { Error } {
+pub fn Conn.open(cfg: Config) -> Conn needs { Dial } fails { Error } { open_conn(cfg, false)? }
+
+priv fn open_conn(cfg: Config, stubborn: bool) -> Conn needs { Dial } fails { Error } {
     let give_up: u64 = if cfg.connect_timeout_ms == 0u64 { std.u64.MAX } else { std.sys.Clock.now() + cfg.connect_timeout_ms * 1_000_000u64 }
     let fd: std.os.Fd = dial(cfg, give_up)?
     let poll: std.sys.Poller = try { std.sys.Poll.open()? } catch {
@@ -80,7 +82,7 @@ pub fn Conn.open(cfg: Config) -> Conn needs { Dial } fails { Error } {
         timeout_ns: if cfg.timeout_ms == 0u64 { .None } else { .Some(cfg.timeout_ms * 1_000_000u64) },
         buf: std.bytes.Bytes.new(), at: 0u64, end: 0u64, other: std.bytes.Bytes.new(),
         other_at: 0u64, packed: false, tx: std.bytes.Bytes.new(), body: std.bytes.Bytes.new(),
-        scratch: lz4.CompressScratch.new(), unzstd: std.compress.zstd.DecompressScratch.new(), unzstd_out: [], compress: cfg.compress, state: .Ready, json: cfg.json, give_up, doubt: .None, into: [],
+        scratch: lz4.CompressScratch.new(), unzstd: std.compress.zstd.DecompressScratch.new(), unzstd_out: [], compress: cfg.compress, state: .Ready, json: cfg.json, stubborn, give_up, doubt: .None, into: [],
         server: ServerInfo { name: "", major: 0u64, minor: 0u64, patch: 0u64, timezone: "" },
     }
     let failed: Option<Error> = try {

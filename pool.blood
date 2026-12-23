@@ -15,6 +15,7 @@ pub struct PoolConfig {
 /// back.
 pub struct Pool {
     priv config: PoolConfig,
+    priv stubborn: bool,
     /// One permit per connection that may still be handed out.
     priv permits: std.sync.Shared<std.sync.Semaphore>,
     priv inner: std.sync.Shared<std.sync.Mutex<pool.Pool<Conn>>>,
@@ -23,12 +24,14 @@ pub struct Pool {
 /// A connection on loan. Give it back with `release`.
 pub linear struct Lease { pub conn: Conn, priv ticket: pool.LeaseTicket }
 
-pub fn Pool.new(config: PoolConfig) -> Pool fails { Error } {
+pub fn Pool.new(config: PoolConfig) -> Pool fails { Error } { new_pool(config, false)? }
+
+priv fn new_pool(config: PoolConfig, stubborn: bool) -> Pool fails { Error } {
     let inner: pool.Pool<Conn> = try {
         pool.Pool.new<Conn>(pool.Config { max_size: config.size, idle_ttl_ns: config.idle_ms * 1_000_000u64 })?
     } catch { _ => fail Error.Usage("a pool needs a size of at least 1") }
     Pool {
-        config: config.clone(),
+        config: config.clone(), stubborn,
         permits: std.sync.Shared.new<std.sync.Semaphore>(std.sync.Semaphore.new(config.size)),
         inner: std.sync.Shared.new_mutex<pool.Pool<Conn>>(move inner),
     }
@@ -60,7 +63,7 @@ pub fn Pool.acquire(p: Pool) -> Lease needs { Dial } fails { Error } {
                 drop_ticket(p, move ticket)
             }
             .Ok(.Create { ticket }) => {
-                match move (try Conn.open(p.config.conn)) {
+                match move (try open_conn(p.config.conn, p.stubborn)) {
                     .Ok(conn) => return Lease { conn: move conn, ticket: move ticket },
                     .Err(e) => {
                         drop_ticket(p, move ticket)
