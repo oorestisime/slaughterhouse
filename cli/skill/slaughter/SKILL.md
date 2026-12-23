@@ -62,6 +62,7 @@ When a file is complete, its size or number of rows goes to stderr, after `#`. S
 
 ```sh
 slaughter prod --agent claude top --once                   # running now
+slaughter prod --agent claude top --once --trouble         # only what is wrong: mutations, replicas, parts, disks
 slaughter prod --agent claude top --once --recent          # the last minute, by kind of query
 slaughter prod --agent claude top --once --recent --filter ">1s"
 slaughter prod --agent claude top --once --recent --filter agent:claude    # your own

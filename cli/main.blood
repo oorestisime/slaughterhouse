@@ -26,6 +26,7 @@ pub struct Cli {
     @cli.Command(last_wins: true, default: "2", value_name: "SECONDS", help: "with top: time between refreshes") every: u64,
     @cli.Command(help: "with top: print one snapshot and stop") once: bool,
     @cli.Command(help: "with top: begin with the queries that have finished, by shape") recent: bool,
+    @cli.Command(help: "with top: begin with what is wrong on the server") trouble: bool,
     @cli.Command(last_wins: true, default: "", value_name: "TEXT", help: "with top: only these, as in 'errors', '>500ms', 'user:me', 'agents' or a word of the query") filter: str,
     @cli.Command(help: "with schema NAME: up to 3 values of each column, off as they can be personal data") examples: bool,
     @cli.Command(positional: true, value_name: "SQL", help: "what to run, or top, or schema [NAME] for tables and columns, or diff A B [NAME] for how the tables of two saved connections differ, or connections to list the saved ones. The name of a saved connection goes before any of these") sql: Vec<str>,
@@ -195,9 +196,10 @@ priv fn work(move c: Cli, look: Look) -> u8 needs { Shell, Screen, std.sys.Signa
     if given == "diff" || given.starts_with("diff ") { fail .Usage("the word diff comes first, as in: slaughter diff dev prod") }
     if given == "top" {
         if c.every == 0 || c.every > 86_400 { fail .Usage("--every takes 1 second to a day") }
+        if c.trouble && c.recent { fail .Usage("--recent and --trouble are two views; pick one") }
         let s = start(c, saved, [], true)?
         defer s.close()
-        run_top(mut s, TopOptions { every_ns: c.every * 1_000_000_000, values: c.values, text: !c.no_text, once: c.once || !look.tty, look, recent: c.recent, filter: c.filter.clone() })?
+        run_top(mut s, TopOptions { every_ns: c.every * 1_000_000_000, values: c.values, text: !c.no_text, once: c.once || !look.tty, look, view: if c.trouble { .Trouble } else if c.recent { .Recent } else { .Running }, filter: c.filter.clone() })?
         return 0
     }
     if given == "schema" || given.starts_with("schema ") {

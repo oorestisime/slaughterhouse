@@ -217,14 +217,43 @@ mkdir -p ~/.claude/skills && cp -r cli/skill/slaughter ~/.claude/skills/
 
 <div align="center"><img src="../docs/recent.png" alt="slaughter top, recent queries: runs per second, errors, times, memory and load for each kind of query." width="860"></div>
 
-`slaughter top` has two views, and Tab switches between them:
+`slaughter top` has three views, and Tab goes from one to the next:
 
 - **Running now** has every query at this moment, with its memory, speed and progress, and the merges. `k` stops a query. One that you have chosen stays on the screen when it ends.
 - **Recent queries** has what finished in the last minute, by the shape of the query: runs a second, errors, median and 95th percentile time, and its share of all the time spent. Queries of a few milliseconds only show up here. `w` looks further back, up to an hour, and then looks less often. `--recent` starts with this view.
+- **Trouble** has only what is wrong, worst first. If nothing is, it says so. `--trouble` starts with this view.
 
 <div align="center"><img src="../docs/running.png" alt="slaughter top, running now: six queries with their memory, speed and progress, and a merge." width="860"></div>
 
-`/` narrows either view, and `--filter` does the same from the start:
+### Trouble
+
+```console
+$ slaughter prod top --trouble --once
+prod.example.com  ClickHouse 26.8   2 broken   1 to keep an eye on
+
+  WHAT             FOR  WHERE        PROBLEM
+✗ mutation       3h12m  shop.visits  keeps failing with CANNOT_PARSE_TEXT, 14 parts to go
+✗ dictionary       26m  shop.cities  does not update and has old data: NETWORK_ERROR
+! parts                 shop.events  620 parts in partition 202612; inserts slow down at 1000 and fail at 3000
+```
+
+| It shows | |
+| --- | --- |
+| mutations | that keep failing, or are not done after 10 minutes |
+| replicas | that are read-only, or a minute or more behind; steps that failed 5 times |
+| parts | partitions at half of the number where inserts slow down, or more |
+| disks | with less than 10% free, or broken |
+| broken parts | that ClickHouse has set aside |
+| dictionaries and refreshable views | whose last update failed |
+| `Distributed` tables | that cannot send their rows |
+
+Enter shows one in full, with what usually helps. `slaughter` never runs that itself. What an error said can hold values, so you see only its name until you press `v`.
+
+It looks every 10 seconds, at the server you are connected to. Tables that the user may not read are named at the end; about tables that ClickHouse hides from this user it cannot know.
+
+### Filters
+
+`/` narrows a view, and `--filter` does the same from the start. Trouble takes only words, and `-word`:
 
 | Filter | Shows |
 | --- | --- |
@@ -240,13 +269,13 @@ mkdir -p ~/.claude/skills && cp -r cli/skill/slaughter ~/.claude/skills/
 
 They combine: `user:grafana -now64 >1s`. All numbers then count only the runs that fit. Among recent queries, `f` goes from everything to errors to slow ones and back.
 
-Queries from AI agents carry the agent's name, as they run `slaughter --agent claude` or set `SLAUGHTER_AGENT`. Once there is one, both views have a column for it, and a query that an agent and a person both run is two rows among the recent ones. `slaughter top --filter agents` shows what agents are doing to your server. The name is what the client says it is, so it is a label, not proof.
+Queries from AI agents carry the agent's name, as they run `slaughter --agent claude` or set `SLAUGHTER_AGENT`. Those of the AI assistant in `clickhouse-client` show as `clickhouse-ai`. Once there is one, both views have a column for it, and a query that an agent and a person both run is two rows among the recent ones. `slaughter top --filter agents` shows what agents are doing to your server. The name is what the client says it is, so it is a label, not proof.
 
 `agent`, `agents`, `error` and `errors` are filters, not words to look for. To find them in a query, leave out the first letter: `gent`, `rror`.
 
 Enter shows a query in full and `s` changes the order. Values in queries are replaced by `?` on the server, so nobody's email ends up on your screen; `v` or `--values` shows them. Where a query has a syntax error, its whole text is held back, as nobody can tell which part is a value. `--no-text` leaves out queries altogether, along with the key that stops them. `--once` prints one look and ends.
 
-It reads four tables, and this user can do nothing else:
+For the first two views it reads four tables, and this user can do nothing else:
 
 ```sql
 CREATE USER watcher IDENTIFIED BY '...' SETTINGS readonly = 1;
@@ -255,6 +284,8 @@ GRANT SELECT ON system.merges TO watcher;
 GRANT SELECT ON system.query_log TO watcher;   -- recent queries
 GRANT SELECT ON system.events TO watcher;      -- queries a second
 ```
+
+Trouble needs more: `GRANT SELECT ON system.* TO watcher`, and `GRANT SHOW TABLES, SHOW DICTIONARIES ON *.* TO watcher` for ClickHouse to list the tables of others.
 
 <details>
 <summary>Good to know</summary>

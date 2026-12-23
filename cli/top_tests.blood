@@ -85,7 +85,7 @@ test "recent queries: rates leave out what is not in the log yet" {
     let r = Recent {}
     r.take([shape.clone()], [Tick { slot: 5, runs: 7, age: 10.0 }, Tick { slot: 99, runs: 1, age: 50.0 }])
     assert r.rate(500) == 10.0 && r.ticks.len() == 24 && r.ticks[23] == 0.0 && r.ticks.len() < 30
-    let o = TopOptions { every_ns: 1, values: false, text: true, once: false, look: Look { tty: true, color: false, width: 0 }, recent: true }
+    let o = TopOptions { every_ns: 1, values: false, text: true, once: false, look: Look { tty: true, color: false, width: 0 }, view: .Recent }
     let out: Vec<str> = []
     r.table(o, Filter {}, 120, 5, mut out)
     assert out[1].contains("10.0") && out[1].contains("50%") && out[1].contains("1.2s") && out[1].contains("SELECT ?")
@@ -184,4 +184,32 @@ test "agents have a column once there is one" {
     assert t.lines(80, 24).any({ l => l.contains("AGENT") })
     t.filter = Filter.of("-agent")
     assert t.lines(80, 24)[5] == before[5]
+}
+
+priv fn ill(level: u8, what: str, name: str, age: f64) -> Trouble { Trouble { level, what: what.clone(), id: "1", name: name.clone(), note: "keeps failing with NO", age, message: "", query: "" } }
+
+test "trouble: worst first, and it says what it could not see" {
+    let o = TopOptions { every_ns: 1, values: false, text: true, once: false, look: Look { tty: true, color: false, width: 0 }, view: .Trouble }
+    for (_, sql) in trouble_sql(o) { assert !sql.contains("substring(latest") && !sql.contains("substring(last_exception") && !sql.contains("substring(exception") }
+    let t = Top { title: "db", options: move o, user: "me" }
+    assert t.lines(100, 24).any({ l => l.contains("Nothing is wrong.") })
+    t.trouble.take([ill(1, "disk", "a", 900.0), ill(2, "mutation", "b", 5.0), ill(2, "mutation", "c", 60.0)])
+    assert t.trouble.list.map({ x => x.name.clone() }) == ["c", "b", "a"]
+    t.trouble.hidden = ["mutations", "disks"]
+    let lines = t.lines(100, 24)
+    assert lines.any({ l => l.contains("2 broken   1 to keep an eye on") }) && lines.any({ l => l.contains("may not see mutations, disks") }) && lines.any({ l => l.contains("GRANT SELECT ON system.mutations TO me") })
+    assert !lines.any({ l => l.contains("kill") }) && lines.any({ l => l.contains("running now") })
+    // What was chosen stays open when it is over.
+    t.trouble.held = .Some(t.trouble.list[1].clone())
+    t.trouble.chosen = t.trouble.list[1].key()
+    t.open = true
+    assert t.lines(100, 24).any({ l => l.contains("KILL MUTATION WHERE mutation_id = '1' AND concat(database, '.', table) = 'b'") })
+    t.trouble.take([ill(1, "disk", "a", 900.0)])
+    assert t.lines(100, 24).any({ l => l.contains("over, or not in the list") }) && t.trouble.position() == 0
+    let sizes: Vec<(u64, u64)> = [(80, 24), (200, 60), (30, 8)]
+    for z in sizes {
+        for open in [true, false] { t.open = open; let all = t.lines(z.0, z.1); assert all.len() <= z.1; for l in all { assert std.text.str_width(l) <= z.0 } }
+    }
+    // A name that would be more than a name goes into no command.
+    assert ill(2, "refresh", "a.b; DROP TABLE c", 1.0).advice().ends_with("SYSTEM REFRESH VIEW ...") && ill(2, "refresh", "a.b", 1.0).advice().ends_with("SYSTEM REFRESH VIEW a.b")
 }
