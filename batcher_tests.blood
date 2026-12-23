@@ -333,6 +333,7 @@ test "a late answer about the types does not undo a newer one" {
         read_types(q.conns, q.sql, mut new)?
         std.sync.Shared.with_mutex<Queue, ()>(q.queue, |mut s: Queue| { learn(mut s, new, second); learn(mut s, old, first) })
         assert same_types(blank(q).0, new)
+        assert std.sync.Shared.with_mutex<Queue, bool>(q.queue, |mut s: Queue| -> bool { s.doubt })
         drop_table("live_late")?
     }
 }

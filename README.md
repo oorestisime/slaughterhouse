@@ -128,7 +128,7 @@ scope {
 - **A batch goes out** after 1 second, 50,000 rows or 32 MB, whichever comes first. `push_all` queues a list, all of it or none.
 - **When ClickHouse is down or overloaded,** rows wait in memory and the batcher keeps trying. Once 256 MB wait, `push` fails, so your service can tell its callers to slow down. `q.stats()` shows how many wait, and why.
 - **A row that doesn't fit its columns** fails its own `push`, before it can hold up anyone else's.
-- **A batch ClickHouse refuses,** for a broken constraint or a dropped table, goes to the function you gave `run`, with the reason. So do rows still waiting 10 seconds after `finish`. Some of them may be stored all the same, such as when the connection died before the answer came or a materialized view failed. Check before you insert them again.
+- **A batch ClickHouse refuses,** for a broken constraint, a dropped table or an `ALTER` it no longer fits, goes to the function you gave `run`, with the reason. So do rows still waiting 10 seconds after `finish`. Some of them may be stored all the same, such as when the connection died before the answer came or a materialized view failed. Check before you insert them again.
 - **No duplicates from retries,** if the table remembers recent inserts. Replicated tables do. For a plain `MergeTree`, add `SETTINGS non_replicated_deduplication_window = 1000`. ClickHouse keeps track per partition, so partition by something in the row, not by the time of the insert.
 
 All the limits are in `BatcherConfig`. Waiting rows live in your process, so if it is killed, they are gone. Use `store` where that matters.

@@ -188,7 +188,11 @@ priv fn ask<T>(q: Batcher<T>) -> u64 {
 
 /// Takes note of the types the server named in answer to question `n`.
 priv fn learn(mut s: Queue, b: Block, n: u64) {
-    if n < s.heard { return }
+    if n < s.heard {
+        // The server may still have answered this one last. If they disagree, ask again.
+        if !same_types(b, s.altered ?? s.shape) { s.doubt = true }
+        return
+    }
     s.heard = n
     s.altered = if same_types(b, s.shape) { .None } else { .Some(b.clone()) }
     if s.next.block.rows == 0u64 { adopt(mut s) }
