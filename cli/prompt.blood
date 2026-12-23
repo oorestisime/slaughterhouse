@@ -51,11 +51,11 @@ priv fn is_keyword(w: str) -> bool {
 /// The colour of each piece of SQL.
 priv fn colour_of(s: str, p: Piece) -> str {
     match p.kind {
-        .Comment => "2",
-        .Text => "32",
-        .Number => "36",
+        .Comment => DIM,
+        .Text => RUST,
+        .Number => BONE,
         .Quoted | .Space | .Other => "",
-        .Word => if is_keyword(s[p.from..p.to]) { "1;34" } else if p.to < s.len() && s.byte(p.to) == '(' { "35" } else { "" },
+        .Word => if is_keyword(s[p.from..p.to]) { "1;${BLOOD}" } else if p.to < s.len() && s.byte(p.to) == '(' { FLESH } else { "" },
     }
 }
 
@@ -217,7 +217,7 @@ pub fn Editor.rows(e: Editor, width: u64) -> (Vec<str>, u64, u64) {
     let row = std.bytes.Bytes.new()
     let label: str = match e.search { .Some(s) => "history: ${s}  ", .None => "${e.label} " }
     let indent = std.num.min<u64>(std.text.str_width(label), room / 2)
-    row.push_str(paint(label, "1;33", e.color))
+    row.push_str(paint(label, FRESH, e.color))
     let used = std.text.str_width(label)
     let spot: (u64, u64) = (0, used)
     let ps = pieces(e.text)
@@ -256,7 +256,7 @@ pub fn Editor.rows(e: Editor, width: u64) -> (Vec<str>, u64, u64) {
         for i in first..last { wide = std.num.max<u64>(wide, std.num.min<u64>(40, std.text.str_width(e.menu[i]))) }
         for i in first..last {
             let line = " ${fit(visible(e.menu[i], false), wide, false)}  ${fit(e.kinds[i], 10, false)}"
-            rows.push("  ${paint(cut_to(line, room - 2), if i == e.pick { "7" } else { "2" }, e.color)}")
+            rows.push("  ${paint(cut_to(line, room - 2), if i == e.pick { CHOSEN } else { DIM }, e.color)}")
         }
         if e.menu.len() > last { rows.push(paint("   and ${e.menu.len() - last} more", "2", e.color)) }
     }
@@ -497,6 +497,9 @@ priv fn Editor.learn(mut e: Editor, mut s: Session) needs { slaughter.Dial } {
     if e.words.len() == 0 { for k in KEYWORDS.split(" ") { e.words.push(Word { word: k.clone(), kind: "keyword", parent: "" }) } }
 }
 
+/// An error, marked so that it stands out where much is red.
+priv fn oops(s: str, color: bool) -> str { if color { "${paint(" ERROR ", BADGE, true)} ${s}" } else { s.clone() } }
+
 priv const HELP: str = "Enter runs a statement once its brackets and quotes are closed; Alt-Enter starts a new line.\nTab completes. Up and Down go through history, Ctrl-R searches it.\nEnd a query with \\G for one value per line, or with FORMAT CSV, JSON, Markdown and so on.\nCtrl-C stops a running query. Ctrl-D, exit or quit leaves. A leading space keeps a line out of history."
 
 pub fn run_prompt(mut s: Session, format: Option<Format>, look: Look) needs { Shell, Screen, std.sys.Signals } fails { slaughter.Error } {
@@ -505,10 +508,11 @@ pub fn run_prompt(mut s: Session, format: Option<Format>, look: Look) needs { Sh
     let e = Editor { color: look.color }
     e.load()
     e.learn(mut s)
-    std.sys.Stdio.eprintln("ClickHouse ${s.conn.server.major}.${s.conn.server.minor}.${s.conn.server.patch} at ${visible(s.cfg.host, false)}. Type help for the keys.")
+    if look.color && look.width >= 48 { std.sys.Stdio.eprintln("\n${logo()}") }
+    std.sys.Stdio.eprintln("${if look.width >= 48 { "  " } else { "" }}ClickHouse ${s.conn.server.major}.${s.conn.server.minor}.${s.conn.server.patch} at ${visible(s.cfg.host, false)}. Type help for the keys.\n")
     let quiet_since = std.sys.Clock.now()
     loop {
-        e.label = "${visible(s.cfg.database, false)}>"
+        e.label = "${visible(s.cfg.database, false)} ❯"
         let .Some(text) = e.read() else { break }
         let word = std.text.ascii_lower_str(text.trim().replace(";", ""))
         if word == "exit" || word == "quit" || word == "\\q" { break }
@@ -518,7 +522,7 @@ pub fn run_prompt(mut s: Session, format: Option<Format>, look: Look) needs { Sh
         let view = Look { width: screen_width(), ..look }
         if !s.conn.ready() || std.sys.Clock.now() - quiet_since > IDLE_NS {
             let lost: str = try { s.wake()?; "" } catch { x => explain(x, "") }
-            if lost != "" { std.sys.Stdio.eprintln(paint(lost, "31", look.color)); continue }
+            if lost != "" { std.sys.Stdio.eprintln(oops(lost, look.color)); continue }
         }
         for st in statements(text) {
             let t = std.time.Timer.start()
@@ -545,7 +549,7 @@ pub fn run_prompt(mut s: Session, format: Option<Format>, look: Look) needs { Sh
             }
             if move bad is .Some(x) {
                 let stopped = match x { .Server { code, .. } => code == 394, _ => false }
-                std.sys.Stdio.eprintln(if stopped { paint("Stopped after ${took(t.elapsed_ms())}", "2", look.color) } else { paint(explain(x, st.sql), "31", look.color) })
+                std.sys.Stdio.eprintln(if stopped { paint("Stopped after ${took(t.elapsed_ms())}", "2", look.color) } else { oops(explain(x, st.sql), look.color) })
                 break
             }
             // What changes the names to complete, or the database to come back to.

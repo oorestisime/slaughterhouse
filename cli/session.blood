@@ -128,9 +128,15 @@ priv fn Watch.draw(mut w: Watch, p: slaughter.Progress) needs { std.sys.Clock, s
     w.drawn = now
     let secs = (now - w.since).to_f64() / 1.0e9
     let rows = std.num.max<u64>(p.rows, p.written_rows).to_f64()
-    let done: str = if p.total_rows > 0 { "${percent_text(p.rows.to_f64() / p.total_rows.to_f64())}   " } else { "" }
-    let s = "${if w.stopping { "Stopping; Ctrl-C again to leave   " } else { "" }}${done}${span_text(secs)}   ${count_text(rows)} rows   ${size_text(std.num.max<u64>(p.bytes, p.written_bytes).to_f64())}   ${count_text(rows / secs)} rows/s"
-    std.sys.Stdio.write_err_bytes("\r${paint(cut_to(s, if w.width > 1 { w.width - 1 } else { 79 }), "2", w.color)}\x1b[K") ?? ()
+    let l = Strip.new(if w.width > 1 { w.width - 1 } else { 79 }, w.color, "")
+    if w.stopping { l.put("Stopping; Ctrl-C again to leave   ", FRESH) }
+    if p.total_rows > 0 {
+        let done = p.rows.to_f64() / p.total_rows.to_f64()
+        l.bar(done, 20)
+        l.put(" ${percent_text(done)}   ", "1")
+    }
+    l.put("${span_text(secs)}   ${count_text(rows)} rows   ${size_text(std.num.max<u64>(p.bytes, p.written_bytes).to_f64())}   ${count_text(rows / secs)} rows/s", DIM)
+    std.sys.Stdio.write_err_bytes("\r${l.end()}\x1b[K") ?? ()
 }
 
 /// How a statement went, for the line below it.

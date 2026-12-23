@@ -59,39 +59,37 @@ It tells CSV, TSV and JSON apart by itself, and notices a first line with column
 
 ## Watch the server
 
-```console
-$ slaughter top
-localhost  ClickHouse 26.1   3 queries   3.7 GiB memory   155M rows/s   1 merge
+<div align="center"><img src="../docs/top.png" alt="slaughter top: a red bar dripping onto a table of query shapes, with runs per second, errors, latency, memory and load." width="860"></div>
 
-   TIME  USER          KIND         MEMORY     ROWS   ROWS/S  DONE  QUERY
-  15.1s  default       Select          0 B     1.8B     121M    9%  SELECT count() FROM events WHERE email = ?
-   4.2s  default       Select      3.4 GiB     134M    32.0M   33%  SELECT uniqExact(user) FROM visits WHERE day > ?
-   4.0s  default       Insert      269 MiB     5.7M     1.2M   47%  INSERT INTO daily SELECT * FROM visits
+`slaughter top` has two views, and Tab switches between them:
 
-   TIME  DONE       SIZE     MEMORY  PARTS  MERGE
-   0.7s   34%    1.3 GiB   57.5 MiB      6  default.visits
-```
+- **Running now** has every query at this moment, with its memory, speed and progress, and the merges. `k` stops a query. One that you have chosen stays on the screen when it ends.
+- **Recent queries** has what finished in the last minute, by the shape of the query: runs a second, errors, median and 95th percentile time, and its share of all the time spent. Queries of a few milliseconds only show up here. `w` looks further back, up to an hour. `--recent` starts with this view.
 
-Values in queries are replaced by `?` on the server, so nobody's email ends up on your screen. `v` or `--values` shows them, and `--no-text` leaves out queries altogether, along with the key that stops them. Enter shows a whole query, `k` stops it, `s` changes the order. `--once` prints one look and ends.
+Enter shows a query in full and `s` changes the order. Values in queries are replaced by `?` on the server, so nobody's email ends up on your screen; `v` or `--values` shows them. `--no-text` leaves out queries altogether, along with the key that stops them. `--once` prints one look and ends.
 
-It needs to read two tables, and this user can do nothing else:
+It reads four tables, and this user can do nothing else:
 
 ```sql
 CREATE USER watcher IDENTIFIED BY '...' SETTINGS readonly = 1;
 GRANT SELECT ON system.processes TO watcher;
 GRANT SELECT ON system.merges TO watcher;
+GRANT SELECT ON system.query_log TO watcher;   -- recent queries
+GRANT SELECT ON system.events TO watcher;      -- queries a second
 ```
 
 <details>
 <summary>Good to know</summary>
 
-- `top` shows the one server it is connected to. A ClickHouse Cloud service has several.
+- A ClickHouse Cloud service has several replicas. What is running is from the one you are connected to. Recent queries are from all of them if the user may read those, which takes `GRANT READ ON REMOTE`, and the top of the view says which it is.
+- ClickHouse writes its query log every few seconds, so recent queries are a little behind.
 - `Variant`, `Dynamic` and `AggregateFunction` columns need a cast in the query, as in `x::String`.
 - When you stop a query, ClickHouse sends its full text back. `top` drops it.
 - ClickHouse's own `input_format_csv_detect_header=0` and `input_format_tsv_detect_header=0`, with `--set`, keep a first line that looks like column names. A second line that looks like their types has to match the table; if it is a row, name the format, as in `FORMAT CSVWithNames`.
 - Rows are read on this side, so ClickHouse's `input_format_*` settings do not apply. The few that do are the header ones above, `format_csv_delimiter` and `input_format_null_as_default`; the rest are refused.
 - A large insert is not all or nothing: if a value is refused far into a file, rows before it may be in the table.
 - ClickHouse reads floats inside arrays and maps quickly rather than exactly, so their last digit can change.
+- `NO_COLOR=1` turns the colours off.
 - Tables on a terminal stop after 10,000 rows. Everything else prints all of them.
 
 </details>

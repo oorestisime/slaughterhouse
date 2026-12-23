@@ -22,6 +22,7 @@ pub struct Cli {
     @cli.Command(help: "with top: leave the text of queries on the server") no_text: bool,
     @cli.Command(last_wins: true, default: "2", value_name: "SECONDS", help: "with top: time between refreshes") every: u64,
     @cli.Command(help: "with top: print one snapshot and stop") once: bool,
+    @cli.Command(help: "with top: begin with the queries that have finished, by shape") recent: bool,
     @cli.Command(positional: true, value_name: "SQL", help: "what to run, or top") sql: Vec<str>,
 }
 
@@ -139,7 +140,7 @@ priv fn work(c: Cli, look: Look) -> u8 needs { Shell, Screen, std.sys.Signals } 
         if c.every == 0 || c.every > 86_400 { fail .Usage("--every takes 1 second to a day") }
         let s = Session.open(config_of(c)?, pairs(c.set, "--set")?, [])?
         defer s.close()
-        run_top(mut s, TopOptions { every_ns: c.every * 1_000_000_000, values: c.values, text: !c.no_text, once: c.once || !look.tty, look })?
+        run_top(mut s, TopOptions { every_ns: c.every * 1_000_000_000, values: c.values, text: !c.no_text, once: c.once || !look.tty, look, recent: c.recent })?
         return 0
     }
     if given == "" && std.sys.Stdio.is_tty(0) && look.tty {
