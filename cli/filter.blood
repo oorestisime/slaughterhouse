@@ -3,8 +3,8 @@ namespace terminal_client
 
 /// `grafana -now64 user:me >500ms errors`: words that have to be in the query or its user, a word that
 /// must not, a user, how slow at least, and only what failed. `agent` is what any AI agent runs, `agent:claude`
-/// what one of them does, and `-agent` the rest.
-pub struct Filter { text: str = "", words: Vec<str> = [], without: Vec<str> = [], users: Vec<str> = [], agents: Vec<str> = [], people: bool = false, slower: Option<f64> = .None, errors: bool = false }
+/// what one of them does, and `-agent` the rest. `-user:` and `-agent:` leave one out.
+pub struct Filter { text: str = "", words: Vec<str> = [], without: Vec<str> = [], users: Vec<str> = [], agents: Vec<str> = [], not_users: Vec<str> = [], not_agents: Vec<str> = [], people: bool = false, slower: Option<f64> = .None, errors: bool = false }
 
 pub const FILTER_HELP: str = "words   -without   user:name   >500ms   errors"
 
@@ -31,6 +31,8 @@ pub fn Filter.of(text: str) -> Filter {
         else if low.starts_with("user:") { f.users.push(w[5..w.len()].clone()) }
         else if low == "agent" || low == "agents" { f.agents.push("") } else if low.starts_with("agent:") { f.agents.push(w[6..w.len()].clone()) }
         else if low == "-agent" || low == "-agents" { f.people = true }
+        else if low.starts_with("-user:") { if w.len() > 6 { f.not_users.push(w[6..w.len()].clone()) } }
+        else if low.starts_with("-agent:") { if w.len() > 7 { f.not_agents.push(w[7..w.len()].clone()) } }
         else if w.starts_with("-") && w.len() > 1 { f.without.push(w[1..w.len()].clone()) }
         else { f.words.push(move w) }
     }
@@ -59,6 +61,8 @@ pub fn Filter.sql(f: Filter, running: bool, mut params: Vec<slaughter.Pair>) -> 
     for w in f.without { params.push(slaughter.Pair { name: "top_${k}", value: w.clone() }); out = "${out} AND positionCaseInsensitive(q.query, {top_${k}:String}) = 0 AND positionCaseInsensitive(q.user, {top_${k}:String}) = 0"; k += 1 }
     for w in f.users { params.push(slaughter.Pair { name: "top_${k}", value: w.clone() }); out = "${out} AND positionCaseInsensitive(q.user, {top_${k}:String}) > 0"; k += 1 }
     for w in f.agents { params.push(slaughter.Pair { name: "top_${k}", value: w.clone() }); out = "${out} AND ${agent_sql()} != '' AND positionCaseInsensitive(${agent_sql()}, {top_${k}:String}) > 0"; k += 1 }
+    for w in f.not_users { params.push(slaughter.Pair { name: "top_${k}", value: w.clone() }); out = "${out} AND positionCaseInsensitive(q.user, {top_${k}:String}) = 0"; k += 1 }
+    for w in f.not_agents { params.push(slaughter.Pair { name: "top_${k}", value: w.clone() }); out = "${out} AND positionCaseInsensitive(${agent_sql()}, {top_${k}:String}) = 0"; k += 1 }
     if f.people { out = "${out} AND ${agent_sql()} = ''" }
     out
 }

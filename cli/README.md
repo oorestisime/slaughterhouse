@@ -1,6 +1,6 @@
 # slaughter
 
-A small ClickHouse client for the terminal: queries, inserts from files and pipes, a prompt with completion, and a live view of what the server is doing. One file of 3 MB, ready in a millisecond.
+A small ClickHouse client for the terminal: queries, inserts from files and pipes, a prompt with completion, tables and columns at a glance, and a live view of what the server is doing. One file of 3 MB, ready in a millisecond.
 
 <div align="center"><img src="../docs/prompt.png" alt="The slaughter prompt: a dripping red logo, a coloured query with its result, an error that names the right column, and a list of columns to complete." width="820"></div>
 
@@ -32,6 +32,35 @@ slaughter --host db.local:9000 -u me -d shop
 ```
 
 The environment works too: `CLICKHOUSE_URL`, or `CLICKHOUSE_HOST`, `CLICKHOUSE_PORT`, `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD` and `CLICKHOUSE_DATABASE`. Keep the password there, as other users of the computer can read command lines. TLS is on for port 9440 and ClickHouse Cloud, or with `--tls`.
+
+## Tables and columns
+
+`slaughter schema` shows what it takes to write a good query, in one go. The sort key comes first, as filters on it are what makes a query fast.
+
+```console
+$ slaughter schema shop.visits
+shop.visits  MergeTree  1.2B rows, 48.0 GiB  -- one row per page view
+  sorted by (user_id, time); one partition per toYYYYMM(time)
+  user_id UInt64  5.1 GiB
+  time DateTime('UTC')  4.4 GiB
+  city LowCardinality(String)  310 MiB  -- where the visit came from
+  day Date MATERIALIZED toDate(time)  12.0 MiB
+  INDEX url_words url TYPE tokenbf_v1(8192, 3, 0) GRANULARITY 4
+  inserts also go to shop.daily_mv
+```
+
+```sh
+slaughter schema                   # the current database
+slaughter schema shop              # another one
+slaughter schema 'shop.vis*'       # tables that match
+slaughter schema --examples shop.visits
+```
+
+The biggest tables come first. Above 30 tables, each gets one line without its columns. A name that is both a table in the current database and a database is taken as the table, and the last line says so.
+
+`--examples` adds up to three values to each column of one table. They are real values, maybe of real people, so it is off unless you ask. They come from the first 100 rows the server finds, and it gives up early where a row policy hides nearly everything, so this is cheap on a table of any size.
+
+A user sees the tables and columns they may read, and needs no other rights; `readonly = 1` is fine.
 
 ## Query
 
@@ -83,7 +112,7 @@ It tells CSV, TSV and JSON apart by itself, and notices a first line with column
 
 ## Prompt
 
-`slaughter` without SQL opens a prompt. Tab completes tables, columns, functions and keywords, Ctrl-R searches history, brackets and quotes left open start a new line, and Ctrl-C stops the running query. History is in `~/.local/state/slaughter/history`; a line that starts with a space, or looks like it has a password or key in it, is not kept.
+`slaughter` without SQL opens a prompt. Tab completes tables, columns, functions and keywords, `\d` and `\d visits` show [tables and columns](#tables-and-columns), Ctrl-R searches history, brackets and quotes left open start a new line, and Ctrl-C stops the running query. History is in `~/.local/state/slaughter/history`; a line that starts with a space, or looks like it has a password or key in it, is not kept.
 
 ## Watch the server
 
@@ -108,6 +137,7 @@ It tells CSV, TSV and JSON apart by itself, and notices a first line with column
 | `agents` or `agent` | what AI agents run |
 | `agent:claude` | one agent, by a part of its name |
 | `-agent` | everything that is not from an agent |
+| `-agent:claude`, `-user:grafana` | everything but that one's |
 
 They combine: `user:grafana -now64 >1s`. All numbers then count only the runs that fit. Among recent queries, `f` goes from everything to errors to slow ones and back.
 

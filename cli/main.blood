@@ -3,7 +3,7 @@ namespace terminal_client
 
 pub const VERSION: str = "slaughter 0.3.0"
 
-/// A small ClickHouse client: runs SQL, opens a prompt without any, and `slaughter top` watches the server.
+/// A small ClickHouse client: runs SQL, opens a prompt without any, `slaughter schema` shows tables and columns, and `slaughter top` watches the server.
 @derive(cli.Command)
 pub struct Cli {
     @cli.Command(last_wins: true, value_name: "URL", help: "all of it at once: clickhouse://user:password@host:9440/database?tls=1") url: Option<str>,
@@ -27,7 +27,8 @@ pub struct Cli {
     @cli.Command(help: "with top: print one snapshot and stop") once: bool,
     @cli.Command(help: "with top: begin with the queries that have finished, by shape") recent: bool,
     @cli.Command(last_wins: true, default: "", value_name: "TEXT", help: "with top: only these, as in 'errors', '>500ms', 'user:me', 'agents' or a word of the query") filter: str,
-    @cli.Command(positional: true, value_name: "SQL", help: "what to run, or top") sql: Vec<str>,
+    @cli.Command(help: "with schema NAME: up to 3 values of each column, off as they can be personal data") examples: bool,
+    @cli.Command(positional: true, value_name: "SQL", help: "what to run, or top, or schema [NAME] for tables and columns") sql: Vec<str>,
 }
 
 /// `a=b`, as in `--set max_threads=4`.
@@ -159,6 +160,15 @@ priv fn work(c: Cli, look: Look) -> u8 needs { Shell, Screen, std.sys.Signals } 
         let s = Session.open(config_of(c)?, pairs(c.set, "--set")?, [])?
         defer s.close()
         run_top(mut s, TopOptions { every_ns: c.every * 1_000_000_000, values: c.values, text: !c.no_text, once: c.once || !look.tty, look, recent: c.recent, filter: c.filter.clone() })?
+        return 0
+    }
+    if given == "schema" || given.starts_with("schema ") {
+        let cfg = config_of(c)?
+        // It reads no JSON, so it needs no setting that a `readonly` user may not change.
+        cfg.json = false
+        let s = Session.open(move cfg, pairs(c.set, "--set")?, [])?
+        defer s.close()
+        run_schema(mut s, given[6..given.len()].trim(), c.examples, look, "slaughter schema")?
         return 0
     }
     if given == "" && std.sys.Stdio.is_tty(0) && look.tty {

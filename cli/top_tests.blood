@@ -146,6 +146,8 @@ test "filters by agent" {
     assert params.len() == 1 && params[0].value == "o'x" && !sql.contains("o'x") && sql.contains("client_name") && sql.contains("http_user_agent") && sql.contains("!= ''")
     assert Filter.of("-agents").sql(true, mut params).ends_with(" = ''")
     // f changes only errors and slow ones.
+    let but = Filter.of("-agent:claude -user:me -agent: -x")
+    assert but.not_agents == ["claude"] && but.not_users == ["me"] && but.without == ["x"] && !but.people
     let next = Filter.of("agent:claude -agent").next()
     assert next.text == "agent:claude -agent errors" && next.next().text == "agent:claude -agent >1s" && next.next().next().text == "agent:claude -agent"
 }

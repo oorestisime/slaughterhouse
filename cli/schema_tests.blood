@@ -1,0 +1,89 @@
+namespace terminal_client
+
+priv fn table(name: str, engine: str, made: str) -> TableInfo {
+    TableInfo { database: "shop", name: name.clone(), engine: engine.clone(), comment: "", sorted: "", primary: "", partition: "", sampled: "", rows: .None, bytes: .None, mine: 1, made: made.clone(), query: "", feeds: [] }
+}
+
+priv fn column(of: str, name: str, kind: str) -> ColumnInfo {
+    ColumnInfo { database: "shop", table: of.clone(), name: name.clone(), kind: kind.clone(), how: "", value: "", comment: "", bytes: 0 }
+}
+
+test "names, databases and patterns" {
+    assert Scope.of("") == Scope {} && Scope.of("visits") == Scope { whole: "visits", name: "visits" }
+    assert Scope.of("shop.visits") == Scope { whole: "shop.visits", database: "shop", name: "visits" }
+    assert Scope.of("`my.shop`.`a b`").database == "my.shop" && Scope.of("`my.shop`.`a b`").name == "a b" && Scope.of("`a.b`").database == ""
+    assert Scope.of("'vis*'") == Scope { whole: "vis*", name: "vis*", like: true } && Scope.of("shop.").like && Scope.of("shop.vis%").like
+    // What materialized views keep their rows in.
+    assert Scope.of(".inner_id.12-3").database == "" && !Scope.of(".inner_id.12-3").sql("d", "n").contains("startsWith")
+    // Names never get into the SQL.
+    for w in ["it's", "it's.x", "it's*", "it's*.x"] { assert !Scope.of(w).sql("d", "n").contains("it's") }
+    assert like_text("a_b*") == "a\\_b%"
+    assert Scope.of("*.visits").sql("d", "n").contains("NOT IN") && !Scope.of("system.q*").sql("d", "n").contains("NOT IN")
+}
+
+test "engines without what is only for the server" {
+    assert engine_text("SharedReplacingMergeTree('/clickhouse/tables/{uuid}/{shard}', '{replica}', updated, deleted)") == "ReplacingMergeTree(updated, deleted)"
+    assert engine_text("ReplicatedMergeTree('/a', 'b')") == "MergeTree" && engine_text("SharedMergeTree") == "MergeTree" && engine_text("SummingMergeTree((a, b))") == "SummingMergeTree((a, b))"
+    assert engine_text("MySQL('host', 'db', 't', 'me', 'secret')") == "MySQL"
+}
+
+test "what a CREATE statement says" {
+    let mv = "CREATE MATERIALIZED VIEW shop.to TO shop.`daily x` (`day` Date) AS SELECT 1 AS day FROM shop.t ORDER BY day"
+    assert written_to(mv) == "shop.`daily x`" && clause(mv, "ORDER", "BY") == "" && clause(mv, "ENGINE", "") == ""
+    assert written_to("CREATE MATERIALIZED VIEW a.r REFRESH EVERY 1 HOUR APPEND TO a.t (`d` Date) AS SELECT 1") == "a.t"
+    let own = "CREATE MATERIALIZED VIEW a.d (`to` Date) ENGINE = SummingMergeTree PARTITION BY toYYYYMM(day) ORDER BY (day, x) SETTINGS a = 8192 DEFINER = me SQL SECURITY DEFINER AS SELECT 1"
+    assert written_to(own) == "" && clause(own, "ORDER", "BY") == "(day, x)" && clause(own, "PARTITION", "BY") == "toYYYYMM(day)" && clause(own, "ENGINE", "") == "= SummingMergeTree"
+    let t = "CREATE TABLE a.t (`index` UInt8, `b` Enum8('INDEX, x' = 1), INDEX i (a, b) TYPE set(9) GRANULARITY 4, CONSTRAINT c CHECK a > 0, PROJECTION p (SELECT a, count() GROUP BY a)) ENGINE = MergeTree ORDER BY a TTL d + toIntervalDay(1) SETTINGS x = 1"
+    assert extras(t) == ["INDEX i (a, b) TYPE set(9) GRANULARITY 4", "PROJECTION p (SELECT a, count() GROUP BY a)"]
+    assert clause(t, "TTL", "") == "d + toIntervalDay(1)"
+    assert view_params("SELECT {id:UInt64}, {'a': 1}, {id:UInt64} + {d:Array(String)}") == "id = UInt64, d = Array(String)"
+    assert key_text("(a, b)") == "a, b" && key_text("tuple()") == "" && key_text("(a, b), c") == "(a, b), c"
+}
+
+test "one table in full" {
+    let t = table("a b", "ReplacingMergeTree", "CREATE TABLE shop.`a b` (`id` UInt64) ENGINE = ReplacingMergeTree(v) ORDER BY (id, v)")
+    t.sorted = "id, v"
+    t.primary = "id"
+    t.partition = "toYYYYMM(t)"
+    t.rows = .Some(3_000_000)
+    t.bytes = .Some(1536)
+    t.comment = "two\nlines"
+    let c = column("a b", "x y", "String")
+    c.how = "DEFAULT"
+    c.value = "'a'"
+    c.bytes = 2048
+    c.comment = "\x1b[31mred"
+    let lines = whole_table(t, [c.clone(), column("a b", "n.id", "Array(UInt8)")], [["'q'", "'r'"]], false)
+    assert lines == ["shop.`a b`  ReplacingMergeTree(v)  3.0M rows, 1.5 KiB  -- two lines", "  sorted by (id, v); primary key (id); one partition per toYYYYMM(t)", "  `x y` String DEFAULT 'a'  2.0 KiB  e.g. 'q', 'r'  -- \\x1b[31mred", "  n.id Array(UInt8)"]
+    t.sorted = ""
+    assert whole_table(t, [], [], false)[1].contains("no sort key")
+}
+
+test "where rows come from and go to" {
+    let d = whole_table(table("all", "Distributed", "CREATE TABLE shop.all (`a` UInt8) ENGINE = Distributed('main', 'shop', 'visits', rand())"), [], [], false)
+    assert d == ["shop.all  Distributed", "  reads shop.visits on cluster main"]
+    let k = table("cities", "Dictionary", "CREATE DICTIONARY shop.cities (`id` UInt64, `name` String) PRIMARY KEY id SOURCE(HTTP(URL 'x')) LAYOUT(FLAT())")
+    assert whole_table(k, [column("cities", "id", "UInt64"), column("cities", "name", "String")], [], false)[1] == "  keyed by id, as in dictGet('shop.cities', 'name', id)"
+    let m = whole_table(table("d", "MaterializedView", "CREATE MATERIALIZED VIEW shop.d (`day` Date) ENGINE = SharedSummingMergeTree('/x', '{replica}') ORDER BY day AS SELECT 1"), [], [], false)
+    assert m == ["shop.d  MaterializedView of SummingMergeTree", "  sorted by (day)"]
+    assert no_examples(table("q", "Kafka", "")) != "" && no_examples(table("v", "View", "")) != "" && no_examples(table("t", "SharedMergeTree", "")) == ""
+}
+
+test "many tables stay short" {
+    let list: Vec<TableInfo> = []
+    let cols: Vec<ColumnInfo> = []
+    for i in 0..30 {
+        list.push(table("t${i}", "MergeTree", ""))
+        let n: u64 = if i == 0 { 1000 } else { 40 }
+        for k in 0..n { cols.push(column("t${i}", "c${k}", "Enum8(${"'a' = 1, ".repeat(100)})")) }
+    }
+    let some = some_tables(list, cols, "slaughter schema", false)
+    assert some.len() < 1000 && some.any({ l => l.contains("more columns: slaughter schema shop.t0") })
+    for l in some { assert l.len() < 200 }
+    let many: Vec<TableInfo> = []
+    for i in 0..5000 { many.push(table("table_${i}", "SharedMergeTree", "")) }
+    many[0].sorted = "a, b"
+    let lines = many_tables(many, [Name { what: "shop\ntable_0", n: 7 }], "slaughter schema", false)
+    assert lines.len() == 203 && lines[0] == "shop: 5000 tables, biggest first" && lines[1] == "table_0  MergeTree  sorted by (a, b)  7 columns"
+    assert lines[201].starts_with("Smaller: table_200, ") && lines[201].len() < 6100 && lines[201].contains(" more") && lines[202].contains("shop.TABLE")
+}
