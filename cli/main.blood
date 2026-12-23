@@ -25,7 +25,7 @@ pub struct Cli {
     @cli.Command(last_wins: true, default: "2", value_name: "SECONDS", help: "with top: time between refreshes") every: u64,
     @cli.Command(help: "with top: print one snapshot and stop") once: bool,
     @cli.Command(help: "with top: begin with the queries that have finished, by shape") recent: bool,
-    @cli.Command(last_wins: true, default: "", value_name: "TEXT", help: "with top: only these, as in 'errors', '>500ms', 'user:me' or a word of the query") filter: str,
+    @cli.Command(last_wins: true, default: "", value_name: "TEXT", help: "with top: only these, as in 'errors', '>500ms', 'user:me', 'agents' or a word of the query") filter: str,
     @cli.Command(positional: true, value_name: "SQL", help: "what to run, or top") sql: Vec<str>,
 }
 
