@@ -219,4 +219,4 @@ python3 scripts/fuzz.py 3000 1   # damaged server responses
 
 ## License
 
-[MIT](LICENSE). A community project, not affiliated with ClickHouse, Inc. or the Blood team. ClickHouse is a registered trademark of [ClickHouse, Inc.](https://clickhouse.com)
+[MIT](LICENSE), with a checksum ported from Google's [CityHash](LICENSE-CityHash). A community project, not affiliated with ClickHouse, Inc. or the Blood team. ClickHouse is a registered trademark of [ClickHouse, Inc.](https://clickhouse.com)
