@@ -1,6 +1,6 @@
 # slaughter
 
-A small ClickHouse client for the terminal: queries, inserts from files and pipes, a prompt with completion, and a live view of what the server is doing. One file of under 3 MB, ready in a millisecond.
+A small ClickHouse client for the terminal: queries, inserts from files and pipes, a prompt with completion, and a live view of what the server is doing. One file of 3 MB, ready in a millisecond.
 
 <div align="center"><img src="../docs/prompt.png" alt="The slaughter prompt: a dripping red logo, a coloured query with its result, an error that names the right column, and a list of columns to complete." width="820"></div>
 
@@ -45,6 +45,17 @@ slaughter < schema.sql                               # several statements
 
 Formats: `table`, `vertical`, `csv`, `csvwithnames`, `tsv`, `tsvwithnames`, `json`, `jsonl`, `markdown`, `null`. `FORMAT CSV` in the query works as well.
 
+### Parquet, Arrow, ORC and Avro
+
+```sh
+slaughter -f parquet "SELECT * FROM visits" > visits.parquet
+slaughter "INSERT INTO visits" < visits.parquet
+```
+
+ClickHouse itself writes and reads these, over its HTTP port: 8443 with TLS, as on ClickHouse Cloud, 8123 without, or `--http-port`. Files are streamed, so they can be larger than memory. An ORC or Arrow stream file needs its format named, as in `INSERT INTO visits FORMAT ORC`.
+
+Columns go by name, and `ID` is not `id`. ClickHouse leaves out columns that the table does not have, gives those that the file does not have their default, and wraps numbers that are too large for their column. For Parquet, `SETTINGS input_format_parquet_allow_missing_columns = 0` makes a missing one an error, and `input_format_parquet_case_insensitive_column_matching = 1` takes `ID` for `id`.
+
 ## Insert
 
 ```sh
@@ -53,7 +64,7 @@ cat events.jsonl | slaughter "INSERT INTO events"
 slaughter "INSERT INTO visits (id, city) VALUES (1, 'Athens')"
 ```
 
-It tells CSV, TSV and JSON apart by itself, and notices a first line with column names. What is missing takes the column's default: an empty CSV field, or a name that a JSON row leaves out. Dates can be ISO 8601 or Unix times; bare numbers in JSON and `VALUES` mean what they mean to ClickHouse. A number that does not fit its column is an error, not a different number.
+It tells CSV, TSV and JSON apart by itself, and notices a first line with column names. What is missing takes the column's default: an empty CSV field, or a name that a JSON row leaves out. Dates can be ISO 8601 or Unix times; bare numbers in JSON and `VALUES` mean what they mean to ClickHouse. In all of these, a number that does not fit its column is an error, not a different number.
 
 ## Prompt
 
@@ -102,9 +113,10 @@ GRANT SELECT ON system.events TO watcher;      -- queries a second
 - `Variant`, `Dynamic` and `AggregateFunction` columns need a cast in the query, as in `x::String`.
 - `WITH TOTALS` and `extremes` give the rows without the totals or extremes; `WITH ROLLUP` has them as rows.
 - `INTO OUTFILE` and `FROM INFILE` are `> file` and `< file` here.
+- Parquet, Arrow, ORC and Avro use a connection of their own, so they do not see temporary tables. If an export fails halfway, `slaughter` says so and ends with an error, and the file is not complete. If the pipe pauses for 30 seconds, the server gives up, and the export or insert fails. A query stopped with Ctrl-C before its first rows may go on for a while on the server. The count after an insert includes rows that materialized views wrote.
 - When you stop a query, ClickHouse sends its full text back. `top` drops it.
 - ClickHouse's own `input_format_csv_detect_header=0` and `input_format_tsv_detect_header=0`, with `--set`, keep a first line that looks like column names. A second line that looks like their types has to match the table; if it is a row, name the format, as in `FORMAT CSVWithNames`.
-- Rows are read on this side, so ClickHouse's `input_format_*` settings do not apply. The few that do are the header ones above, `format_csv_delimiter` and `input_format_null_as_default`; the rest are refused.
+- Rows are read on this side, so ClickHouse's `input_format_*` settings do not apply, except to Parquet and the like. The few that do are the header ones above, `format_csv_delimiter` and `input_format_null_as_default`; the rest are refused.
 - A large insert is not all or nothing: if a value is refused far into a file, rows before it may be in the table.
 - ClickHouse reads floats inside arrays and maps quickly rather than exactly, so their last digit can change.
 - `NO_COLOR=1` turns the colours off.

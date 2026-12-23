@@ -53,3 +53,18 @@ test "settings come from SETTINGS and SET only" {
     assert settings_in("SET x = 'y'") == [("x", "y")]
     assert settings_in("SELECT 1 FROM t WHERE x = 'y'").len() == 0
 }
+
+priv fn tail(sql: str) -> (str, str) {
+    let .Some(i) = insert_of(sql) else { return ("not an insert", "") }
+    let t = i.with_tail()
+    (t.settings.clone(), t.data.clone())
+}
+
+test "what may follow a file format" {
+    assert tail("INSERT INTO t FORMAT Parquet;") == ("", "")
+    assert tail("INSERT INTO t FORMAT Parquet -- note") == ("", "")
+    assert tail("INSERT INTO t FORMAT Parquet SETTINGS a = 1, b = 'x;' ;") == ("SETTINGS a = 1, b = 'x;'", "")
+    assert tail("INSERT INTO t SETTINGS a = 1 FORMAT Parquet") == ("SETTINGS a = 1", "")
+    assert tail("INSERT INTO t SETTINGS a = 1 FORMAT Parquet SETTINGS b = 2;") == ("SETTINGS a = 1, b = 2", "")
+    assert tail("INSERT INTO t FORMAT Parquet; SELECT 1").1 != ""
+}

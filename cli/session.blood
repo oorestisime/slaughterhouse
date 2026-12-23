@@ -10,6 +10,12 @@ pub linear struct Session {
     params: Vec<(str, str)>,
     /// What `SET` changed on this connection.
     changed: Vec<(str, str)> = [],
+    /// Where the server speaks HTTP, or 0 for the usual port.
+    http_port: u16 = 0,
+    /// Whether there was a `SET` or `USE` on this connection.
+    moved: bool = false,
+    /// Whether a file such as Parquet went to the output already.
+    wrote: bool = false,
 }
 
 /// Every setting this client knows to hold for `sql`; later ones win.
@@ -50,6 +56,7 @@ pub fn Session.reopen(mut s: Session) needs { slaughter.Dial } fails { slaughter
     let old = std.mem.replace(mut s.conn, move fresh)
     old.close()
     s.changed = []
+    s.moved = false
 }
 
 pub fn Session.options(s: Session, id: str) -> slaughter.Options {
@@ -156,6 +163,7 @@ pub fn Session.run(mut s: Session, st: Statement, format: Option<Format>, look: 
     if has_infile(st.sql) { fail .Usage("FROM INFILE is for clickhouse client; here, leave it out and add < file to the command") }
     let (sql, named) = take_format(st.sql)
     let f: Format = format ?? if look.tty { .Table } else { .Tsv }
+    if named is .Some(n) { if far_format(n) is .Some(name) { fail .Usage("${name} is for files, as in: slaughter \"SELECT ... FORMAT ${name}\" > file") } }
     if named is .Some(n) { f = Format.named(n) ?? fail .Usage("cannot write ${n}; there is ${FORMATS}") }
     if st.vertical { f = .Vertical }
     let p = Printer { format: f, tty: look.tty, color: look.color, width: look.width }
@@ -180,7 +188,10 @@ pub fn Session.run(mut s: Session, st: Statement, format: Option<Format>, look: 
     p.end(mut out)
     if !alone && out.len() > 0 { alone = !(if wash { write_out(visible(out.view_of(), true))? } else { write_out(out.view_of())? }) }
     let ps = solid(sql)
-    if ps.len() > 0 && word_is(sql, ps[0], "SET") { for x in settings_in(sql) { s.changed.push(x.clone()) } }
+    if ps.len() > 0 && (word_is(sql, ps[0], "SET") || word_is(sql, ps[0], "USE")) { s.moved = true }
+    if ps.len() > 0 && word_is(sql, ps[0], "SET") {
+        for x in settings_in(sql) { s.changed.push(x.clone()) }
+    }
     Outcome { rows: p.rows, columns: p.names.len(), stopped: w.stopping, cut: p.cut, full: p.full(), piped_away: alone }
 }
 

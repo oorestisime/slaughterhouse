@@ -38,10 +38,21 @@ priv fn Reading.of(settings: Vec<(str, str)>, rows: Rows) -> Reading fails { sla
 }
 
 /// Where the rows come from: text after the statement, then standard input if `piped`.
-pub struct Source { text: std.bytes.Bytes, piped: bool }
+pub struct Source {
+    text: std.bytes.Bytes,
+    piped: bool,
+    /// What has been read of the input already.
+    begun: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+/// Looks at how the input begins, without using it up.
+pub fn Source.peek(mut s: Source) -> [u8] from { s } needs { std.sys.Stdio } fails { slaughter.Error } {
+    try { while s.begun.len() < 8 && std.sys.Stdio.read_in(mut s.begun)? > 0 {} } catch { e => fail .Io("cannot read the input: ${std.text.show(e)}") }
+    s.begun.view_of()
+}
 
 /// Appends some more input to `into`. False at the end.
-priv fn Source.more(mut s: Source, mut into: std.bytes.Bytes) -> bool needs { std.sys.Stdio } fails { slaughter.Error } {
+pub fn Source.more(mut s: Source, mut into: std.bytes.Bytes) -> bool needs { std.sys.Stdio } fails { slaughter.Error } {
     if s.text.len() > 0 {
         into.push_bytes(s.text.view_of())
         into.push_byte('\n')
@@ -49,6 +60,11 @@ priv fn Source.more(mut s: Source, mut into: std.bytes.Bytes) -> bool needs { st
         return true
     }
     if !s.piped { return false }
+    if s.begun.len() > 0 {
+        into.push_bytes(s.begun.view_of())
+        s.begun.clear()
+        return true
+    }
     into.reserve(1_048_576)
     try { std.sys.Stdio.read_in(mut into)? > 0 } catch { e => fail .Io("cannot read the input: ${std.text.show(e)}") }
 }

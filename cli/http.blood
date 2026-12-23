@@ -1,0 +1,378 @@
+/// Files that only the server can write and read, such as Parquet. The native protocol has no way to
+/// ask for them, so these go over ClickHouse's HTTP port, on a connection of their own.
+namespace terminal_client
+
+/// ClickHouse's name for a format that is left to the server.
+pub fn far_format(name: str) -> Option<str> {
+    match std.text.ascii_lower_str(name) {
+        "parquet" => .Some("Parquet"),
+        "arrow" => .Some("Arrow"),
+        "arrowstream" => .Some("ArrowStream"),
+        "orc" => .Some("ORC"),
+        "avro" => .Some("Avro"),
+        _ => .None,
+    }
+}
+
+/// Which of them a file is, by how it begins. The byte after the name is never one of a text file's.
+/// ORC cannot be told from text with certainty.
+pub fn far_guess(b: [u8]) -> Option<str> {
+    if b.len() < 8 { return .None }
+    if same_bytes(b[0..4], "PAR1") && b[4] < 32 && b[4] != '\n' && b[4] != '\t' && b[4] != '\r' { return .Some("Parquet") }
+    if same_bytes(b[0..6], "ARROW1") && b[6] == 0 { return .Some("Arrow") }
+    if same_bytes(b[0..3], "Obj") && b[3] == 1 { return .Some("Avro") }
+    .None
+}
+
+/// Whether a statement has a result to write to a file.
+pub fn gives_rows(sql: str) -> bool {
+    let ps = solid(sql)
+    if ps.len() == 0 { return false }
+    for w in ["SELECT", "WITH", "FROM", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "EXISTS", "CHECK"] { if word_is(sql, ps[0], w) { return true } }
+    sql.byte(ps[0].from) == '('
+}
+
+/// `a b` as `a%20b`
+pub fn url_text(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || is_digit(b) || b == '_' || b == '-' || b == '.' { out.push_byte(b); continue }
+        out.push_byte('%')
+        out.push_byte(hex.byte((b >> 4).to_u64()))
+        out.push_byte(hex.byte((b & 15).to_u64()))
+    }
+    out.into_str_lossy()
+}
+
+/// What the server knows about the connection.
+@derive(slaughter.Row)
+priv struct Place { place: str, names: Vec<str>, values: Vec<str>, roles: Vec<str>, usual: Vec<str> }
+
+/// These settings would change the answer below, or fail it. One more is always there without anyone
+/// having set it, and a readonly user may not send it.
+priv const PLACE: str = "SELECT currentDatabase() AS place, groupArray(name) AS names, groupArray(value) AS values, currentRoles() AS roles, defaultRoles() AS usual FROM system.settings WHERE changed AND name NOT IN ('limit', 'offset', 'use_query_cache', 'aggregate_functions_null_for_empty', 'enable_producing_buckets_out_of_order_in_aggregation') SETTINGS offset = 0, use_query_cache = 0, aggregate_functions_null_for_empty = 0"
+
+/// Connects to the HTTP port and sends the head of a request for `sql`. `more` goes in the URL, with
+/// everything that `USE` and `SET` changed, as this is a connection of its own.
+priv fn Session.post(mut s: Session, sql: str, more: Vec<(str, str)>, length: Option<u64>) -> slaughter.Conn needs { slaughter.Dial } fails { slaughter.Error } {
+    if !s.conn.ready() { s.reopen()? }
+    let o = s.options("")
+    let target = "/?"
+    for x in o.settings { target = "${target}${url_text(x.name)}=${url_text(x.value)}&" }
+    for (k, v) in more { target = "${target}${url_text(k)}=${url_text(v)}&" }
+    if s.moved {
+        let found: Vec<Place> = s.conn.rows_with<Place>(PLACE, o)?
+        if found.len() != 1 { fail .Protocol("cannot tell what SET and USE changed") }
+        target = "${target}database=${url_text(found[0].place)}"
+        // The server knows best what a SET came to. What it leaves out is as it was written.
+        for k in 0..found[0].names.len() {
+            let name: str = found[0].names[k].clone()
+            if o.settings.any({ x => x.name == name }) { continue }
+            target = "${target}&${url_text(name)}=${url_text(found[0].values[k])}"
+        }
+        for k in 0..s.changed.len() {
+            let (name, value) = s.changed[k].clone()
+            let hidden = name == "limit" || name == "offset" || name == "use_query_cache" || name == "aggregate_functions_null_for_empty" || name.starts_with("param_")
+            let last = !s.changed[k + 1..s.changed.len()].any({ x => x.0 == name })
+            if hidden && last && !value.eq_ignore_ascii_case("DEFAULT") && !o.params.any({ x => "param_${x.name}" == name }) { target = "${target}&${url_text(name)}=${url_text(value)}" }
+        }
+        let same = found[0].roles.len() == found[0].usual.len() && found[0].roles.all({ r => found[0].usual.any({ u => u == r }) })
+        if !same {
+            if found[0].roles.len() == 0 { fail .Usage("SET ROLE NONE does not carry over to this format, which takes a connection of its own") }
+            for r in found[0].roles { target = "${target}&role=${url_text(r)}" }
+        }
+    } else { target = "${target}database=${url_text(s.cfg.database)}" }
+    for x in o.params {
+        // The same as on the native connection: lists are read as they are, the rest as tab-separated text.
+        let v = x.value.clone()
+        if slaughter.param_is_text(sql, x)? { v = v.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r") }
+        target = "${target}&param_${url_text(x.name)}=${url_text(v)}"
+    }
+    let who = "${s.cfg.user}${s.cfg.password}"
+    for i in 0..who.len() { if who.byte(i) < 32 || who.byte(i) == 127 { fail .Usage("a user or password with control characters cannot go over HTTP, which this format takes") } }
+    if s.cfg.user.trim() != s.cfg.user || s.cfg.password.trim() != s.cfg.password { fail .Usage("a user or password that starts or ends with a space cannot go over HTTP, which this format takes") }
+    let cfg = copy_config(s.cfg)
+    cfg.port = if s.http_port != 0 { s.http_port } else if cfg.tls { 8443 } else { 8123 }
+    // Until the first rows are ready, the server says nothing at all.
+    cfg.timeout_ms = 3_600_000
+    let host: str = if find(cfg.host, ":", 0) is .Some(_) { "[${cfg.host}]" } else { cfg.host.clone() }
+    let size: str = if length is .Some(n) { "Content-Length: ${n}" } else { "Transfer-Encoding: chunked" }
+    let c = try { slaughter.Conn.dial(cfg)? } catch {
+        slaughter.Error.Io(why) => fail .Io("${why}. This format goes over ClickHouse's HTTP port; --http-port names another")
+        e => fail e
+    }
+    let bad: Option<slaughter.Error> = try {
+        c.send_bytes("POST ${target} HTTP/1.1\r\nHost: ${host}:${cfg.port}\r\nUser-Agent: slaughter\r\nX-ClickHouse-User: ${cfg.user}\r\nX-ClickHouse-Key: ${cfg.password}\r\n${size}\r\n\r\n")?
+        .None
+    } catch { e => .Some(e) }
+    if move bad is .Some(e) { c.close(); fail e }
+    c
+}
+
+/// An answer being read.
+pub struct Reply {
+    status: u64 = 0,
+    /// The head, a line per header.
+    head: str = "",
+    /// Bytes that have arrived and are not used yet: `buf[at..]`.
+    buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    at: u64 = 0,
+    /// What is left of the body, or of this chunk of it.
+    left: u64 = 0,
+    chunked: bool = false,
+    done: bool = false,
+}
+
+/// The most a head may take.
+priv const MAX_HEAD: u64 = 1_048_576
+
+/// The next line of what has arrived, without its end, if all of it has.
+priv fn Reply.line(mut r: Reply) -> Option<str> {
+    let b = r.buf.view_of()
+    for i in r.at..b.len() {
+        if b[i] == '\n' {
+            let s = text_from(b[r.at..if i > r.at && b[i - 1] == '\r' { i - 1 } else { i }])
+            r.at = i + 1
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+/// Takes in the head. False if more has to arrive first.
+pub fn Reply.begin(mut r: Reply) -> bool fails { slaughter.Error } {
+    while r.line() is .Some(l) {
+        if r.status == 0 {
+            if !l.starts_with("HTTP/1.") || l.len() < 12 || !l.is_char_boundary(9) || !l.is_char_boundary(12) { fail .Protocol("this is not ClickHouse's HTTP port; --http-port names another") }
+            r.status = std.num.parse_u64(l[9..12]) ?? 0
+            if r.status < 100 { fail .Protocol("cannot read the server's answer") }
+        } else if l == "" {
+            if r.status < 200 { r.status = 0; r.head = ""; continue }
+            r.chunked = std.text.ascii_lower_str(r.header("transfer-encoding")).contains("chunked")
+            if !r.chunked {
+                let n = r.header("content-length")
+                // Then it ends with the connection, which nobody can tell from a cut. Fine for errors.
+                if n == "" && r.status != 200 { r.left = 1 << 62; return true }
+                r.left = std.num.parse_u64(n) ?? fail .Protocol("the server answered with HTTP status ${r.status} and nothing to read. Is this ClickHouse's HTTP port? --http-port names another")
+                r.done = r.left == 0
+            }
+            return true
+        } else { r.head = "${r.head}${l}\n" }
+    }
+    if r.head.len() + r.buf.len() - r.at > MAX_HEAD { fail .Protocol("the server's answer makes no sense") }
+    false
+}
+
+/// The value of a header, or nothing.
+pub fn Reply.header(r: Reply, name: str) -> str {
+    for l in r.head.split("\n") {
+        if find(l, ":", 0) is .Some(i) { if l[0..i].eq_ignore_ascii_case(name) { return l[i + 1..l.len()].trim().clone() } }
+    }
+    ""
+}
+
+/// Moves what has arrived of the body to `out`.
+pub fn Reply.body(mut r: Reply, mut out: std.bytes.Bytes) fails { slaughter.Error } {
+    while !r.done {
+        if r.left == 0 {
+            // Between chunks: a size, or after the last one some headers and an empty line.
+            let .Some(l) = r.line() else {
+                if r.buf.len() - r.at > MAX_HEAD { fail .Protocol("the server's answer makes no sense") }
+                return
+            }
+            let size: str = match find(l, ";", 0) { .Some(i) => l[0..i].trim().clone(), .None => l.trim().clone() }
+            if size == "" || size.len() > 15 { fail .Protocol("the server's answer makes no sense") }
+            let n: u64 = 0
+            for i in 0..size.len() {
+                let b = size.byte(i)
+                let v: u8 = if is_digit(b) { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else { fail .Protocol("the server's answer makes no sense") }
+                n = n * 16 + v.to_u64()
+            }
+            if n == 0 { r.done = true; return }
+            // With the line end after it.
+            r.left = n + 2
+        }
+        let have = r.buf.len() - r.at
+        if have == 0 { return }
+        let n = std.num.min<u64>(have, r.left)
+        // The line end after a chunk is not part of it.
+        let end: u64 = if r.chunked { 2 } else { 0 }
+        let real: u64 = if r.left > end { std.num.min<u64>(n, r.left - end) } else { 0 }
+        out.push_bytes(r.buf.view_of()[r.at..r.at + real])
+        r.at += n
+        r.left -= n
+        if !r.chunked && r.left == 0 { r.done = true }
+    }
+}
+
+priv fn Reply.receive(mut r: Reply, mut c: slaughter.Conn) needs { slaughter.Sockets } fails { slaughter.Error } {
+    r.buf.consume(r.at)
+    r.at = 0
+    c.receive_bytes(mut r.buf)?
+}
+
+/// `Code: 47. DB::Exception: Unknown identifier. (UNKNOWN_IDENTIFIER) (version 26.1.1)`
+pub fn far_error(text: str) -> slaughter.Error {
+    let code: u32 = 0
+    let from: u64 = 0
+    if find(text, "Code: ", 0) is .Some(i) {
+        let k = i + 6
+        while k < text.len() && is_digit(text.byte(k)) && k < i + 12 { code = code * 10 + (text.byte(k) - '0').to_u32(); k += 1 }
+        from = i
+    }
+    if code == 0 { return .Io("the server answered: ${cut_to(text.trim(), 500)}") }
+    if find(text, "DB::Exception: ", from) is .Some(i) { from = i + 15 }
+    let to = text.len()
+    if find(text, " (version ", from) is .Some(i) { to = i }
+    let message: str = text[from..to].trim().clone()
+    let name = ""
+    // The name of the error comes last.
+    if message.ends_with(")") {
+        let i = message.len()
+        while i > 0 && message.byte(i - 1) != '(' { i -= 1 }
+        if i > 1 {
+            name = message[i..message.len() - 1].clone()
+            message = message[0..i - 1].trim().clone()
+        }
+    }
+    .Server { code, name, message }
+}
+
+/// Reads the head, and fails if it holds an error.
+priv fn Reply.open(mut r: Reply, mut c: slaughter.Conn) needs { slaughter.Sockets } fails { slaughter.Error } {
+    while !r.begin()? { r.receive(mut c)? }
+    let ours = r.head.split("\n").any({ l => l.len() > 13 && std.text.ascii_lower_str(l).starts_with("x-clickhouse-") })
+    if r.status == 200 {
+        if !ours { fail .Protocol("something answers there, but not ClickHouse's HTTP port; --http-port names another") }
+        return
+    }
+    let text = std.bytes.Bytes.new()
+    try {
+        r.body(mut text)?
+        while !r.done && text.len() < MAX_HEAD { r.receive(mut c)?; r.body(mut text)? }
+    } catch { _ => {} }
+    let said = text_from(text.view_of())
+    if !ours && !said.contains("DB::Exception: ") {
+        let words: str = if said.trim() == "" { "" } else { ": ${cut_to(said.trim(), 300)}" }
+        fail .Io("HTTP status ${r.status}, and not from ClickHouse. Is it the right port? --http-port names another${words}")
+    }
+    fail if said.trim() == "" { slaughter.Error.Io("the server answered with HTTP status ${r.status}") } else { far_error(said) }
+}
+
+/// What is kept back while writing, as an error halfway comes at the end of the data.
+priv const KEEP: u64 = 65_536
+
+/// Runs `sql` and writes its result as `format`. False if nobody is reading it any more.
+pub fn Session.fetch(mut s: Session, sql: str, format: str) -> bool needs { Shell } fails { slaughter.Error } {
+    if s.wrote { fail .Usage("a ${format} file holds one result, so each query needs a file of its own") }
+    let c = s.post(sql, [("default_format", format.clone())], .Some(sql.len()))?
+    defer c.close()
+    c.send_bytes(sql)?
+    let r = Reply {}
+    r.open(mut c)?
+    let out = std.bytes.Bytes.new()
+    let cut: Option<slaughter.Error> = .None
+    loop {
+        r.body(mut out)?
+        if out.len() > 0 { s.wrote = true }
+        if out.len() >= KEEP + 1_048_576 {
+            if !write_out(out.view_of()[0..out.len() - KEEP])? { return false }
+            out.consume(out.len() - KEEP)
+        }
+        if r.done { break }
+        cut = try { r.receive(mut c)?; .None } catch { e => .Some(e) }
+        if cut is .Some(_) { break }
+    }
+    if out.len() > 0 {
+        let end = text_from(out.view_of()[if out.len() > KEEP { out.len() - KEEP } else { 0 }..out.len()])
+        // Since 25.11 the server marks an error that comes after the first rows.
+        let mark: str = match r.header("x-clickhouse-exception-tag") { "" => "DB::Exception: ", tag => "__exception__\r\n${tag}" }
+        let whole = cut is .None && ends_well(format, out.view_of())
+        if find(end, mark, 0) is .Some(i) { if !whole || mark != "DB::Exception: " { fail far_error(end[if mark == "DB::Exception: " { 0 } else { i }..end.len()]) } }
+        if !whole { fail .Io("the server stopped halfway, so the ${format} file is not complete") }
+        return write_out(out.view_of())?
+    }
+    // Even without rows, there is a file.
+    fail .Io("the server sent nothing, so there is no ${format} file")
+}
+
+/// Whether a file has the end that its format asks for.
+priv fn ends_well(format: str, b: [u8]) -> bool {
+    let n = b.len()
+    match format {
+        "Parquet" => n >= 4 && same_bytes(b[n - 4..n], "PAR1"),
+        "Arrow" => n >= 6 && same_bytes(b[n - 6..n], "ARROW1"),
+        // A last byte says how long what comes before it is.
+        "ORC" => n >= 4 && same_bytes(b[n - 4..n - 1], "ORC"),
+        "ArrowStream" => n >= 8 && b[n - 8..n - 4].all({ x => x == 255 }) && b[n - 4..n].all({ x => x == 0 }),
+        // Avro ends with random bytes, so this can only look for an error with nothing after it.
+        _ => !(n >= 2 && same_bytes(b[n - 2..n], ")\n") && text_from(b[if n > 4096 { n - 4096 } else { 0 }..n]).contains("DB::Exception: ")),
+    }
+}
+
+/// The message of an error, with a hint for when the server gave up waiting.
+priv fn paused(code: u32, message: str) -> str {
+    if code == 209 { "${message} If the input paused: the server waits 30 seconds for more, unless its http_receive_timeout says otherwise" } else { message.clone() }
+}
+
+priv fn hex_text(n: u64) -> str {
+    let out = ""
+    let v = n
+    while v > 0 || out == "" {
+        let d = v % 16
+        out = "${"0123456789abcdef"[d..d + 1]}${out}"
+        v = v / 16
+    }
+    out
+}
+
+/// Sends a file to the server, which reads it. Returns how many rows went in.
+pub fn Session.store(mut s: Session, sql: str, i: Insert, format: str, mut src: Source) -> u64 needs { Shell } fails { slaughter.Error } {
+    // Once connected, the server waits only so long.
+    if src.peek()?.len() == 0 { fail .Usage("the input is empty, so there is nothing to insert") }
+    let c = s.post(sql, [("query", "${i.into} ${i.columns} ${i.settings} FORMAT ${format}")], .None)?
+    defer c.close()
+    let sent: Option<slaughter.Error> = try {
+        let b = std.bytes.Bytes.new()
+        // The line end after a chunk goes with the next one, as `b` would grow for it, each time.
+        let gap = ""
+        while src.more(mut b)? {
+            if b.len() == 0 { continue }
+            c.send_bytes("${gap}${hex_text(b.len())}\r\n")?
+            c.send_bytes(b.view_of())?
+            b.clear()
+            gap = "\r\n"
+        }
+        c.send_bytes("${gap}0\r\n\r\n")?
+        .None
+    } catch { e => .Some(e) }
+    // An error can come before everything is sent, and then the server stops listening.
+    let r = Reply {}
+    if move sent is .Some(e) {
+        if e is .Usage(_) { fail e }
+        try { r.open(mut c)? } catch {
+            slaughter.Error.Server { code, name, message } => fail slaughter.Error.Server { code, name, message: paused(code, message) }
+            _ => {}
+        }
+        fail e
+    }
+    try { r.open(mut c)? } catch {
+        slaughter.Error.Server { code, name, message } => fail slaughter.Error.Server { code, name, message: paused(code, message) }
+        e => fail e
+    }
+    let rest = std.bytes.Bytes.new()
+    r.body(mut rest)?
+    while !r.done { r.receive(mut c)?; r.body(mut rest)? }
+    let said = text_from(rest.view_of())
+    if said.contains("DB::Exception: ") { fail far_error(said) }
+    // {"read_rows":"3","written_rows":"3", ...}
+    let sum = r.header("x-clickhouse-summary")
+    let n: u64 = 0
+    if find(sum, "\"written_rows\":\"", 0) is .Some(at) {
+        let k = at + 16
+        while k < sum.len() && is_digit(sum.byte(k)) { n = n * 10 + (sum.byte(k) - '0').to_u64(); k += 1 }
+    }
+    n
+}

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Inserts random rows of many types with bin/slaughter, as TSV, CSV and JSON, and checks that ClickHouse holds what was sent.
-Then checks what gets refused. Usage: inserts.py [PORT] [ROUNDS]"""
+Then checks what gets refused, and given the HTTP port, Parquet and the like. Usage: cli-inserts.py [PORT] [ROUNDS] [HTTP_PORT]"""
 import atexit, json, os, subprocess, sys
 
 PORT = sys.argv[1] if len(sys.argv) > 1 else "9000"
@@ -203,6 +203,49 @@ cases("a String, b String", [("$ FORMAT CSVWithNames", "b,a\n1,2\n", ['["2","1"]
 create(f"{C}_ids", "a UUID, b UUID")
 run(OURS + [f"INSERT INTO {C}_ids VALUES " + ", ".join(["(generateUUIDv4(), generateUUIDv4())"] * 250)])
 check("random values", theirs(f"SELECT uniqExact(a), uniqExact(b), countIf(a = b) FROM {C}_ids") == b"250\t250\t0\n")
+
+# What the server writes and reads itself, over HTTP: out to a file, and back in.
+if len(sys.argv) > 3:
+    OURS += ["--http-port", sys.argv[3]]
+    D, E = f"{C}_far", f"{C}_far2"
+    create(D, "id UInt64, s String, a Array(Nullable(Int32)), m Map(String, UInt8), d Decimal(18, 4), n Nullable(String)")
+    create(E, "id UInt64, s String, a Array(Nullable(Int32)), m Map(String, UInt8), d Decimal(18, 4), n Nullable(String)")
+    theirs(f"INSERT INTO {D} SELECT number, repeat('x', number % 50), [number, NULL], map('k', number % 200), number / 7, if(number % 3 = 0, NULL, 'v') FROM numbers(300000)")
+    for f in ("Parquet", "Arrow", "ArrowStream", "ORC", "Avro"):
+        cols = "id, s, n" if f == "Avro" else "*"
+        file = run(OURS + [f"SELECT {cols} FROM {D} FORMAT {f}"])
+        theirs(f"TRUNCATE TABLE {E}")
+        # Three of them say themselves what they are.
+        into = f"INSERT INTO {E}" + (" (id, s, n)" if f == "Avro" else "") + (f" FORMAT {f}" if f in ("ArrowStream", "ORC") else "")
+        back_file = file.stdout
+        back = run(OURS + [into], back_file)
+        same = theirs(f"SELECT count(), (SELECT count() FROM (SELECT {cols} FROM {D} EXCEPT SELECT {cols} FROM {E})) FROM {E}")
+        check(f, same == b"300000\t0\n", (file.stderr + back.stderr).decode()[:300] + str(same))
+    theirs(f"TRUNCATE TABLE {E}")
+    run(OURS + ["-f", "parquet", f"INSERT INTO {E} (s, id)"], run(OURS + ["-f", "parquet", "USE system; SET max_threads = 3; SELECT currentDatabase() AS s, getSetting('max_threads') AS id"]).stdout)
+    check("USE and SET", theirs(f"SELECT s, id FROM {E}") == b"system\t3\n")
+    for f in ("Parquet", "ArrowStream", "Avro"):
+        r = run(OURS + [f"SELECT number, throwIf(number = 20000000) AS x FROM numbers(30000000) FORMAT {f}"])
+        check(f"{f} that fails halfway", r.returncode == 1 and b"code 395" in r.stderr, r.stderr.decode()[:300])
+    # A connection of its own has to be told all that SET changed, and read parameters the same way.
+    for sql in ("SET additional_table_filters = {'system.one': 'dummy = 1'}, max_threads = 3; SELECT count() AS c FROM system.one", "SET max_threads = 1e1; SELECT getSetting('max_threads') AS c",
+                "SET limit = 7; SELECT number AS c FROM numbers(9)", "SET max_threads = 9; SET max_threads = DEFAULT; SELECT getSetting('max_threads') = 9 AS c",
+                "SET limit = 1; SET limit = DEFAULT; SELECT number AS c FROM numbers(3)", "SET offset = 1; SELECT number AS c FROM numbers(3)",
+                "SET use_query_cache = 1; SELECT 1 AS c", "SET aggregate_functions_null_for_empty = 1; SELECT sum(1) IS NULL AS c FROM numbers(0)",
+                "SET param_q = 'a\\\\tb'; SELECT {q:String} AS c", "SELECT match('5', {x:Array(String)}[1]) AS c", "SELECT {y:String} AS c"):
+        args = OURS + ["--set", "max_block_size=99", "--param", "x=['\\\\d+']", "--param", "y=a\\tb\\\\n'c", "-f"]
+        there, here = (run(args + [f, sql]) for f in ("parquet", "jsonl"))
+        file = run(["clickhouse", "local", "--input-format", "Parquet", "--output-format", "JSONEachRow", "-q", "SELECT * FROM table"], there.stdout)
+        check(sql, file.stdout.replace(b'"', b"") == here.stdout.replace(b'"', b"") != b"", str((file, here))[:600])
+    r = run(OURS + ["-f", "parquet", "SELECT 1; SELECT 2"])
+    check("two results in a file", r.returncode == 1 and b"one result" in r.stderr, r.stderr.decode())
+    r = run(OURS + ["-f", "parquet", f"INSERT INTO {E} (id) VALUES (7)"])
+    check("VALUES with -f", r.returncode == 0, r.stderr.decode())
+    theirs(f"TRUNCATE TABLE {E}")
+    run(OURS + [f"INSERT INTO {E} FORMAT Parquet SETTINGS max_threads = 2;"], run(OURS + ["-f", "parquet", "SELECT 'x' AS s"]).stdout)
+    check("settings after the format", theirs(f"SELECT count() FROM {E}") == b"1\n")
+    r = run(OURS + [f"INSERT INTO {E} FORMAT Parquet"], back_file)
+    check("not Parquet", r.returncode == 1 and theirs(f"SELECT count() FROM {E}") == b"1\n", r.stderr.decode()[:300])
 
 print("all good" if not failed else f"{failed} failed")
 sys.exit(failed > 0)

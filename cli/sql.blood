@@ -253,6 +253,19 @@ pub fn insert_of(sql: str) -> Option<Insert> {
     .Some(Insert { into, columns, settings: sql[from..sql.len()].trim().clone(), format: .None, values: false, data: "" })
 }
 
+/// For formats that never have their rows in the statement: what follows the format's name are more
+/// settings, a semicolon or a comment.
+pub fn Insert.with_tail(i: Insert) -> Insert {
+    let out = i.clone()
+    let ps = solid(i.data)
+    let n = ps.len()
+    while n > 0 && ps[n - 1].kind is .Other && i.data.byte(ps[n - 1].from) == ';' { n -= 1 }
+    if n > 0 && (n < 2 || !word_is(i.data, ps[0], "SETTINGS")) { return out }
+    if n > 0 { out.settings = "${if i.settings == "" { "SETTINGS" } else { "${i.settings}," }} ${i.data[ps[1].from..ps[n - 1].to]}" }
+    out.data = ""
+    out
+}
+
 /// The index after the parentheses that open at `i`, or `i` if none do.
 priv fn after_group(sql: str, ps: Vec<Piece>, i: u64) -> u64 {
     if i >= ps.len() || !(ps[i].kind is .Other) || sql.byte(ps[i].from) != '(' { return i }

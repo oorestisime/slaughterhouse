@@ -1,7 +1,7 @@
 /// `slaughter`: queries, inserts and a live view of a ClickHouse server, from the terminal.
 namespace terminal_client
 
-pub const VERSION: str = "slaughter 0.2.0"
+pub const VERSION: str = "slaughter 0.3.0"
 
 /// A small ClickHouse client: runs SQL, opens a prompt without any, and `slaughter top` watches the server.
 @derive(cli.Command)
@@ -9,12 +9,13 @@ pub struct Cli {
     @cli.Command(last_wins: true, value_name: "URL", help: "all of it at once: clickhouse://user:password@host:9440/database?tls=1") url: Option<str>,
     @cli.Command(last_wins: true, value_name: "HOST", help: "server, or host:port [localhost]") host: Option<str>,
     @cli.Command(last_wins: true, value_name: "PORT", help: "native protocol port [9000, or 9440 with TLS]") port: Option<u16>,
+    @cli.Command(last_wins: true, value_name: "PORT", help: "HTTP port, for Parquet, Arrow, ORC and Avro [8123, or 8443 with TLS]") http_port: Option<u16>,
     @cli.Command(short: "u", last_wins: true, value_name: "NAME", help: "user [default]") user: Option<str>,
     @cli.Command(last_wins: true, value_name: "TEXT", help: "password; CLICKHOUSE_PASSWORD keeps it out of the process list") password: Option<str>,
     @cli.Command(short: "d", last_wins: true, value_name: "NAME", help: "database [default]") database: Option<str>,
     @cli.Command(help: "encrypt; on by itself for port 9440 and ClickHouse Cloud") tls: bool,
     @cli.Command(last_wins: true, value_name: "FILE", help: "trust the certificates in this PEM file") ca: Option<str>,
-    @cli.Command(short: "f", last_wins: true, value_name: "FORMAT", help: "table, vertical, csv, csvwithnames, tsv, tsvwithnames, json, jsonl, markdown or null") format: Option<str>,
+    @cli.Command(short: "f", last_wins: true, value_name: "FORMAT", help: "table, vertical, csv, csvwithnames, tsv, tsvwithnames, json, jsonl, markdown or null; in files also parquet, arrow, orc or avro") format: Option<str>,
     @cli.Command(value_name: "NAME=VALUE", help: "a setting for every query") set: Vec<str>,
     @cli.Command(value_name: "NAME=VALUE", help: "fills {name:Type} in the SQL") param: Vec<str>,
     @cli.Command(help: "compress what goes over the network") compress: bool,
@@ -135,7 +136,7 @@ priv fn read_all() -> std.bytes.Bytes needs { std.sys.Stdio } fails { slaughter.
 }
 
 priv fn work(c: Cli, look: Look) -> u8 needs { Shell, Screen, std.sys.Signals } fails { slaughter.Error } {
-    let format: Option<Format> = match c.format { .Some(f) => .Some(Format.named(f) ?? fail .Usage("there is no format ${f}, only ${FORMATS}")), .None => .None }
+    let format: Option<Format> = match c.format { .Some(f) if far_format(f) is .Some(_) => .None, .Some(f) => .Some(Format.named(f) ?? fail .Usage("there is no format ${f}, only ${FORMATS}")), .None => .None }
     let given = std.text.join(c.sql, " ")
     if given == "top" {
         if c.every == 0 || c.every > 86_400 { fail .Usage("--every takes 1 second to a day") }
@@ -145,6 +146,7 @@ priv fn work(c: Cli, look: Look) -> u8 needs { Shell, Screen, std.sys.Signals } 
         return 0
     }
     if given == "" && std.sys.Stdio.is_tty(0) && look.tty {
+        if c.format is .Some(f) { if far_format(f) is .Some(name) { fail .Usage("${name} is for files, as in: slaughter -f ${f} \"SELECT ...\" > file") } }
         let s = Session.open(config_of(c)?, pairs(c.set, "--set")?, pairs(c.param, "--param")?)?
         defer s.close()
         run_prompt(mut s, format, look)?
@@ -158,6 +160,7 @@ priv fn work(c: Cli, look: Look) -> u8 needs { Shell, Screen, std.sys.Signals } 
     }
     let s = Session.open(config_of(c)?, pairs(c.set, "--set")?, pairs(c.param, "--param")?)?
     defer s.close()
+    s.http_port = c.http_port ?? 0
     for st in statements(sql) {
         let bad: Option<slaughter.Error> = try { if !one(mut s, st, c, format, look, given != "")? { return 0 }; .None } catch { e => .Some(e) }
         if move bad is .Some(e) {
@@ -171,17 +174,31 @@ priv fn work(c: Cli, look: Look) -> u8 needs { Shell, Screen, std.sys.Signals } 
 /// Runs one statement and says how it went. False if nobody is reading the output any more.
 priv fn one(mut s: Session, st: Statement, c: Cli, format: Option<Format>, look: Look, may_pipe: bool) -> bool needs { Shell, std.sys.Signals, std.os.Libc } fails { slaughter.Error } {
     let t = std.time.Timer.start()
+    let asked: Option<str> = match c.format { .Some(f) => far_format(f), .None => .None }
     let .Some(i) = insert_of(st.sql) else {
+        let (sql, named) = take_format(st.sql)
+        let far: Option<str> = match named { .Some(n) => far_format(n), .None => if gives_rows(sql) { asked.clone() } else { .None } }
+        if far is .Some(name) {
+            if !look.tty && !has_outfile(st.sql) { return s.fetch(sql, name)? }
+            if look.tty { fail .Usage("${name} is not for reading on a screen; add > file to the command") }
+        }
         let r = s.run(st, format, look, .None)?
         if look.tty && !r.piped_away { std.sys.Stdio.eprintln(r.summary(t.elapsed_ms(), look.color)) }
         return !r.piped_away
     }
     let named: Option<str> = if i.format is .Some(f) { .Some(f.clone()) } else { c.format.clone() }
+    if named is .Some(f) { if far_format(f) is .Some(_) {
+        // -f is about files, and these rows are in the statement.
+        if i.values { named = .None } else { i = i.with_tail() }
+    } }
     let piped = may_pipe && i.data == ""
     if piped && std.sys.Stdio.is_tty(0) { fail .Usage("this insert needs rows, as in: slaughter \"INSERT INTO visits\" < visits.csv") }
     let text = std.bytes.Bytes.new()
     text.push_str(i.data)
-    let n = s.insert(i, Source { text: move text, piped }, named)?
+    let src = Source { text: move text, piped }
+    let far: Option<str> = match named { .Some(f) => far_format(f), .None => if piped && !i.values { far_guess(src.peek()?) } else { .None } }
+    if far is .Some(name) { if !piped || i.values { fail .Usage("${name} comes from a file, as in: slaughter \"INSERT INTO visits FORMAT ${name}\" < file") } }
+    let n = if far is .Some(name) { s.store(st.sql, i, name, mut src)? } else { s.insert(i, move src, named)? }
     if n > 0 && std.sys.Stdio.is_tty(2) { std.sys.Stdio.eprintln(paint("${n} rows inserted in ${took(t.elapsed_ms())}", "2", look.color)) }
     true
 }

@@ -1,0 +1,70 @@
+namespace terminal_client
+
+test "an answer reads the same however it arrives" {
+    let whole = "HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\nX-ClickHouse-Exception-Tag: abc\r\n\r\n5\r\nhel\r\n\r\nC;x=1\r\nlo to\nyou al\r\n1\r\nl\r\n0\r\n\r\n"
+    for step in 1..whole.len() + 1 {
+        let r = Reply {}
+        let out = std.bytes.Bytes.new()
+        let begun = false
+        let at: u64 = 0
+        while at < whole.len() {
+            let to = std.num.min<u64>(at + step, whole.len())
+            r.buf.push_str(whole[at..to])
+            at = to
+            if !begun { begun = r.begin()? }
+            if begun { r.body(mut out)? }
+        }
+        assert r.done && r.status == 200 && r.header("x-clickhouse-exception-tag") == "abc"
+        assert text_from(out.view_of()) == "hel\r\nlo to\nyou all"
+    }
+}
+
+test "answers with a length, and ones that make no sense" {
+    let r = Reply {}
+    let out = std.bytes.Bytes.new()
+    r.buf.push_str("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nA: b\r\n\r\nHTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\nno")
+    assert r.begin()? && r.status == 404
+    r.body(mut out)?
+    assert !r.done
+    r.buf.push_str("pe and more")
+    r.body(mut out)?
+    assert r.done && text_from(out.view_of()) == "nope"
+    for bad in ["SSH-2.0-x\r\n", "HTTP/1.1 200 OK\r\n\r\n", "HTTP/1.1 20\r\n\r\n", "HTTP/1.1 é00000\r\n\r\n", "HTTP/1.1 20é00\r\n\r\n"] {
+        let b = Reply {}
+        b.buf.push_str(bad)
+        assert try { b.begin()?; false } catch { _ => true }
+    }
+    for bad in ["zz\r\n", "\r\n", "fffffffffffffffff\r\n", "-1\r\n"] {
+        let b = Reply { status: 200, chunked: true }
+        b.buf.push_str(bad)
+        assert try { b.body(mut out)?; false } catch { _ => true }
+    }
+}
+
+priv fn ends(format: str, s: str) -> bool {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    ends_well(format, b.view_of())
+}
+
+test "the end of a file" {
+    assert ends("Avro", "0123456789abcd)\n") && !ends("Avro", "..Code: 1. DB::Exception: no. (X) (version 1 (official build))\n")
+    assert ends("Parquet", "xPAR1") && !ends("Parquet", "PAR") && ends("ORC", "ORC\x17") && !ends("ORC", "ORC") && !ends("ArrowStream", "abcdefgh")
+}
+
+test "errors over HTTP look like the others" {
+    let e = far_error("x\r\nCode: 60. DB::Exception: Table a.b (c) does not exist. (UNKNOWN_TABLE) (version 26.1.1.784 (official build))\n")
+    assert e is .Server { .. } && explain(e, "") == "Table a.b (c) does not exist. (code 60)"
+    assert far_error("<html>no</html>") is .Io(_)
+}
+
+test "formats for the server, and what goes in a URL" {
+    assert far_format("PARQUET") == .Some("Parquet") && far_format("csv") is .None
+    let b = std.bytes.Bytes.new()
+    b.push_str("PAR1\x15\x04\x15\x00")
+    assert far_guess(b.view_of()) == .Some("Parquet")
+    for text in ["PAR1,2,3\n4", "PAR1\t2\t3\n", "PAR1\n2\n3\n4", "Object,b\n", "PAR1", ""] { assert far_guess(text) is .None }
+    assert url_text("a b&c=ü%/") == "a%20b%26c%3D%C3%BC%25%2F"
+    assert gives_rows("-- x\n(SELECT 1)") && gives_rows("with 1 as a select a") && !gives_rows("CREATE TABLE a (b Int8)") && !gives_rows("")
+    assert hex_text(0) == "0" && hex_text(1_048_578) == "100002"
+}

@@ -31,7 +31,7 @@ pub enum Error {
 }
 
 @derive(Copy, Eq, Show)
-priv enum State { Ready, Reading, Inserting, Broken }
+priv enum State { Ready, Reading, Inserting, Broken, Bare }
 
 @derive(Copy, Eq, Show)
 priv enum Doubt { None, Json, Settings, Insert }
