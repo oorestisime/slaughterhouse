@@ -2,6 +2,7 @@
 Package {
     name: "slaughter"
     version: "0.2.0"
+    src: "src"
     // No `caps`: in a workspace, what this package lists would also limit cli/. Programs that use
     // the library decide what it may do in their own Dep line.
     test_caps: [.Net, .Clock, .Random, .Fs, .Env, .Stdio, .Scheduler]

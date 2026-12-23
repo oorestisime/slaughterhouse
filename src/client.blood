@@ -489,13 +489,14 @@ priv fn read_packet(mut c: Conn, mut b: Block) -> u64 needs { Sockets } fails { 
     match packet {
         1u64 => read_block(mut c, mut b, true)?,
         2u64 => read_exception(mut c)?,
-        // Each says what is new since the one before. The last number is time.
+        // Each says what is new since the one before. The last number is time. A damaged one may say
+        // anything, which is no reason to crash.
         3u64 => {
-            c.progress.rows = c.progress.rows + read_uvarint(mut c)?
-            c.progress.bytes = c.progress.bytes + read_uvarint(mut c)?
-            c.progress.total_rows = c.progress.total_rows + read_uvarint(mut c)?
-            c.progress.written_rows = c.progress.written_rows + read_uvarint(mut c)?
-            c.progress.written_bytes = c.progress.written_bytes + read_uvarint(mut c)?
+            c.progress.rows = std.u64.saturating_add(c.progress.rows, read_uvarint(mut c)?)
+            c.progress.bytes = std.u64.saturating_add(c.progress.bytes, read_uvarint(mut c)?)
+            c.progress.total_rows = std.u64.saturating_add(c.progress.total_rows, read_uvarint(mut c)?)
+            c.progress.written_rows = std.u64.saturating_add(c.progress.written_rows, read_uvarint(mut c)?)
+            c.progress.written_bytes = std.u64.saturating_add(c.progress.written_bytes, read_uvarint(mut c)?)
             let _ = read_uvarint(mut c)?
         }
         5u64 => {}
