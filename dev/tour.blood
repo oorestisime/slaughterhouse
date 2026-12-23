@@ -4,21 +4,15 @@ namespace dev.tour
 @derive(slaughter.Row)
 priv struct Visit { id: u64, page: str, seconds: Option<f64>, tags: Vec<str> }
 
-/// Inserts are column by column. Send as many blocks as you like before `finish`.
+/// Structs go in the way they come out.
 priv fn insert(mut c: slaughter.Conn) needs { slaughter.Sockets } fails { slaughter.Error } {
-    let b: slaughter.Block = slaughter.Block.new()
-    c.insert("INSERT INTO visits (id, page, seconds, tags) VALUES", mut b)?
+    let visits: Vec<Visit> = []
     for i in 0u64..1000u64 {
-        b.columns[0u64].push_u64(i)
-        b.columns[1u64].push_str("/page/${i % 10u64}")
-        b.columns[2u64].push_null_flag(i % 4u64 == 0u64)
-        b.columns[2u64].child_mut(0u64) { mut v => v.push_f64(i.to_f64() / 10.0) }
-        b.columns[3u64].child_mut(0u64) { mut v => for t in 0u64..i % 3u64 { v.push_str("tag${t}") } }
-        b.columns[3u64].end_row()
-        b.rows = b.rows + 1u64
+        let tags: Vec<str> = []
+        for t in 0u64..i % 3u64 { tags.push("tag${t}") }
+        visits.push(Visit { id: i, page: "/page/${i % 10u64}", seconds: if i % 4u64 == 0u64 { .None } else { .Some(i.to_f64() / 10.0) }, tags })
     }
-    c.send(b)?
-    c.finish()?
+    c.insert_rows<Visit>("visits", visits)?
 }
 
 /// Small results: every row as a struct. Values go in as parameters, never into the SQL text.

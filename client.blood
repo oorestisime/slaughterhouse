@@ -25,7 +25,7 @@ pub struct Config {
     pub database: str = "default",
     pub user: str = "default",
     pub password: str = "",
-    /// LZ4 for results and inserts.
+    /// Compress results, with the server's choice of LZ4 or ZSTD, and inserts, with LZ4.
     pub compress: bool = false,
     /// Read `JSON` columns, as text. This changes a setting on every query, which the server
     /// refuses for users with `readonly = 1`. Inserting JSON works without it.
@@ -80,7 +80,7 @@ pub fn Conn.open(cfg: Config) -> Conn needs { Dial } fails { Error } {
         timeout_ns: if cfg.timeout_ms == 0u64 { .None } else { .Some(cfg.timeout_ms * 1_000_000u64) },
         buf: std.bytes.Bytes.new(), at: 0u64, end: 0u64, other: std.bytes.Bytes.new(),
         other_at: 0u64, packed: false, tx: std.bytes.Bytes.new(), body: std.bytes.Bytes.new(),
-        scratch: lz4.CompressScratch.new(), compress: cfg.compress, state: .Ready, json: cfg.json, give_up, doubt: .None, into: [],
+        scratch: lz4.CompressScratch.new(), unzstd: std.compress.zstd.DecompressScratch.new(), unzstd_out: [], compress: cfg.compress, state: .Ready, json: cfg.json, give_up, doubt: .None, into: [],
         server: ServerInfo { name: "", major: 0u64, minor: 0u64, patch: 0u64, timezone: "" },
     }
     let failed: Option<Error> = try {
@@ -427,9 +427,13 @@ pub fn Conn.finish(mut c: Conn) needs { Sockets } fails { Error } {
     c.state = .Broken
     write_block(mut c, Block.new())?
     c.state = .Reading
+    c.doubt = .Insert
     let b: Block = Block.new()
     while c.next(mut b)? {}
 }
+
+/// Whether the connection can take another query. After an error it may not.
+pub fn Conn.ready(c: Conn) -> bool { c.state is .Ready }
 
 /// Handles one packet and returns its number. Data lands in `b`.
 priv fn read_packet(mut c: Conn, mut b: Block) -> u64 needs { Sockets } fails { Error } {
@@ -451,7 +455,7 @@ priv fn read_packet(mut c: Conn, mut b: Block) -> u64 needs { Sockets } fails { 
         11u64 => { let _ = read_str(mut c)?; let _ = read_str(mut c)? }
         _ => fail Error.Unsupported("server packet ${packet}"),
     }
-    c.doubt = .None
+    if c.doubt != .Insert { c.doubt = .None }
     packet
 }
 
@@ -470,11 +474,11 @@ priv fn read_exception(mut c: Conn) needs { Sockets } fails { Error } {
     let message: str = read_str(mut c)?
     let _stack: str = read_str(mut c)?
     if read_u8(mut c)? != 0u8 { fail Error.Protocol("nested exception") }
-    // After refusing a setting the server hangs up or loses its place, so ask before calling this
-    // connection good. 115 is a setting it does not know, where it always loses its place.
+    // After refusing a setting or inserted data the server may hang up or lose its place, so ask
+    // before calling this connection good. 115 is a setting it does not know, where it always loses its place.
     let good: bool = match c.doubt {
         .None => true,
-        .Json => answers_ping(mut c),
+        .Json | .Insert => answers_ping(mut c),
         .Settings => code != 115u32 && answers_ping(mut c),
     }
     c.state = if good { .Ready } else { .Broken }

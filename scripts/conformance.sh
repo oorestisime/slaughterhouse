@@ -23,12 +23,12 @@ geo|(1.5, number+0.5)::Point a, [(0.,1.),(2.,number/3)]::Ring b, [[(0.,1.)],[(2.
 Q
 while IFS='|' read -r name cols; do for rows in 1 100000; do
   q="SELECT $cols FROM numbers($rows) $SET"; ch -q "$q" --format RowBinary > $T/want 2>$T/err || { echo "SKIP $name: $(head -c200 $T/err)"; fail=$((fail+1)); continue; }
-  for mode in plain lz4 tls tls-lz4; do $S rows $(port $mode) $mode "$q" > $T/got 2>$T/err || head -c300 $T/err; same "read $name/$rows/$mode" $T/want $T/got; done
+  for mode in plain lz4 zstd tls tls-lz4; do $S rows $(port $mode) $mode "$q" > $T/got 2>$T/err || head -c300 $T/err; same "read $name/$rows/$mode" $T/want $T/got; done
 done
   ch -q "DROP TABLE IF EXISTS conf_a"; ch -q "DROP TABLE IF EXISTS conf_b"
   ch -q "CREATE TABLE conf_a ENGINE=MergeTree ORDER BY tuple() AS SELECT number AS n__, $cols FROM numbers(70000) $SET" || continue
   ch -q "CREATE TABLE conf_b AS conf_a"; ch -q "SELECT * FROM conf_a ORDER BY n__" --format RowBinary > $T/want
-  for mode in plain lz4 tls tls-lz4; do ch -q "TRUNCATE TABLE conf_b"; $S copy $(port $mode) $mode "SELECT * FROM conf_a" "INSERT INTO conf_b VALUES" 2>$T/err || head -c300 $T/err
+  for mode in plain lz4 zstd tls tls-lz4; do ch -q "TRUNCATE TABLE conf_b"; $S copy $(port $mode) $mode "SELECT * FROM conf_a" "INSERT INTO conf_b VALUES" 2>$T/err || head -c300 $T/err
     ch -q "SELECT * FROM conf_b ORDER BY n__" --format RowBinary > $T/got; same "insert $name/$mode" $T/want $T/got; done
 done <<< "$TYPES"
 ch -q "DROP TABLE IF EXISTS conf_a"; ch -q "DROP TABLE IF EXISTS conf_b"; rm -rf $T; echo "passed $pass, failed $fail"; [ $fail = 0 ]

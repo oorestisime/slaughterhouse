@@ -1,0 +1,46 @@
+name: test
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule: [{ cron: "0 6 * * 1" }]   # Mondays, to catch new Blood releases
+permissions: { contents: read }
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { blood: "0.0.19", clickhouse: 26.3.83.10-lts }
+          - { blood: "0.0.19", clickhouse: 26.8.73.10-lts }
+          - { blood: "0.0.19", clickhouse: 26.12.4.14-stable }
+          - { blood: latest, clickhouse: 26.12.4.14-stable }
+    name: Blood ${{ matrix.blood }}, ClickHouse ${{ matrix.clickhouse }}
+    # A new Blood may break us before we are ready for it. That should show, not block.
+    continue-on-error: ${{ matrix.blood == 'latest' }}
+    env: { BLOOD: "${{ matrix.blood }}", CLICKHOUSE: "${{ matrix.clickhouse }}" }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install Blood
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh --version "$BLOOD"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Install ClickHouse
+        run: |
+          mkdir -p "$HOME/ch" && curl -fsSL "https://github.com/ClickHouse/ClickHouse/releases/download/v$CLICKHOUSE/clickhouse-common-static-${CLICKHOUSE%-*}-amd64.tgz" |
+            tar xz -C "$HOME/ch" --strip-components=3 --wildcards '*/usr/bin/clickhouse'
+          echo "$HOME/ch" >> "$GITHUB_PATH"
+      - if: matrix.blood == 'latest'
+        run: blood pkg update
+      - run: blood --version && blood check
+      - run: scripts/server.sh start
+      - run: blood test
+      - run: scripts/build.sh && g++ -O2 bench/tape.cc -o bin/tape -lpthread
+      - run: scripts/conformance.sh
+      - run: python3 scripts/fuzz.py 2000 "$GITHUB_RUN_NUMBER"
+      - run: blood run dev.tour.main -- 19000
+      - if: failure()
+        run: tail -c 5000 .tmp/ch/err.log || true

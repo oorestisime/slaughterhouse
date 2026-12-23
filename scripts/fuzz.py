@@ -6,7 +6,7 @@ Q = ("SELECT number a, toString(number) b, if(number%3=0,NULL,number) c, range(n
      "toLowCardinality(toString(number%9)) e, (number, map('k', number)) f, toFixedString('abc', 5) g, "
      "arrayMap(x->toLowCardinality(toString(x)), range(number%4)) h FROM numbers(300)")
 bad = 0
-for mode in ("plain", "lz4"):
+for mode in ("plain", "lz4", "zstd"):
     tape = f".tmp/fuzz-{mode}.tape"
     rec = subprocess.Popen(["bin/tape", "record", "19010", "19000", tape]); subprocess.run(["sleep", "0.3"])
     want = subprocess.run(["bin/slaughter", "rows", "19010", mode, Q], capture_output=True); rec.wait()

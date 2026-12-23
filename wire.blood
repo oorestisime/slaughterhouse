@@ -34,7 +34,7 @@ pub enum Error {
 priv enum State { Ready, Reading, Inserting, Broken }
 
 @derive(Copy, Eq, Show)
-priv enum Doubt { None, Json, Settings }
+priv enum Doubt { None, Json, Settings, Insert }
 
 priv linear enum Link { Plain(std.os.Fd), Tls(tls.io.Stream) }
 
@@ -55,12 +55,16 @@ pub linear struct Conn {
     priv tx: std.bytes.Bytes,
     priv body: std.bytes.Bytes,
     priv scratch: lz4.CompressScratch,
+    /// Tables and output of the ZSTD decoder, kept for the next frame.
+    priv unzstd: std.compress.zstd.DecompressScratch,
+    priv unzstd_out: Vec<u8>,
     priv compress: bool,
     priv state: State,
     priv json: bool,
     /// When to stop waiting, on top of `timeout_ns`. The highest value means never.
     priv give_up: u64,
-    /// Settings the running query sent, until the server's first answer. It may refuse them.
+    /// Why an error now might mean the server has hung up: it refused settings, which it does in its
+    /// first answer, or data being inserted.
     priv doubt: Doubt,
     /// The name and type of each column the running insert takes.
     priv into: Vec<(str, str)>,
@@ -193,6 +197,13 @@ priv fn fill_frame(mut c: Conn) needs { Sockets } fails { Error } {
             _ => fail Error.Protocol("corrupt LZ4 data")
         }
         if n != plain { fail Error.Protocol("LZ4 data has the wrong size") }
+    } else if method == 0x90u8 {
+        c.unzstd_out.clear()
+        let n: u64 = try { std.compress.zstd.decompress_with_scratch_into(src, plain, mut c.unzstd, mut c.unzstd_out)? } catch {
+            _ => fail Error.Protocol("corrupt ZSTD data")
+        }
+        if n != plain { fail Error.Protocol("ZSTD data has the wrong size") }
+        c.buf.copy_from_slice(left, c.unzstd_out, 0u64, plain)
     } else if method == 0x02u8 {
         if src.len() != plain { fail Error.Protocol("bad uncompressed frame size") }
         c.buf.copy_from_slice(left, src, 0u64, plain)

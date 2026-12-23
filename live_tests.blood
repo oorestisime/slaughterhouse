@@ -246,14 +246,18 @@ test "live: JSON columns are text" {
             let got: Vec<Event> = c.rows<Event>("SELECT *, body.user.name.:String AS name FROM live_json")?
             assert got.len() == 1u64 && got[0u64].body == "{\"n\":7,\"user\":{\"name\":\"é\"}}"
             assert got[0u64].parts == ["{}", "{\"a\":[1,2]}"] && got[0u64].name == .Some("é")
-            // Bad JSON is the server's error, and the connection carries on.
+            // Bad JSON is the server's error.
             c.insert("INSERT INTO live_json (body) VALUES", mut b)?
             b.columns[0u64].push_str("{nope")
             b.rows = 1u64
             c.send(b)?
             let code: u32 = try { c.finish()?; 0u32 } catch { e => code_of(e) }
             assert code == 117u32
-            c.exec("DROP TABLE live_json")?
+            // Newer servers hang up here. Then the connection must know.
+            if c.ready() { c.exec("SELECT 1")? }
+            let d: Conn = local(false)?
+            defer d.close()
+            d.exec("DROP TABLE live_json")?
         }
     }
 }
@@ -420,5 +424,115 @@ test "live: an unknown name inside a query does not end the connection" {
         let code: u32 = try { c.exec("SELECT getSetting('does_not_exist')")?; 0u32 } catch { e => code_of(e) }
         assert code == 115u32
         c.exec("SELECT 1")?
+    }
+}
+
+@derive(Eq, Show, slaughter.Row)
+priv struct Every {
+    id: u64, ok: bool, a: u8, b: i8, c: i16, d: i32, e: i64, f: f32, g: f64, h: u16, i: u32,
+    @slaughter.Row(column: "odd ` \\ name")
+    odd: str,
+    maybe: Option<f64>, dict: str, dict_null: Option<str>, list: Vec<str>, pairs: Vec<(str, Vec<u64>)>,
+    trio: (u8, str, Option<i64>), doc: Option<str>, kind: i8, dicts: Vec<Option<str>>, never_null: Option<u8>,
+}
+
+priv const EVERY_TABLE: str = "(id UInt64, ok Bool, a UInt8, b Int8, c Int16, d Int32, e Int64, f Float32, g Float64, h Date, i DateTime, `odd \\` \\\\ name` String, maybe Nullable(Float64), dict LowCardinality(String), dict_null LowCardinality(Nullable(String)), list Array(String), pairs Map(String, Array(UInt64)), trio Tuple(UInt8, String, Nullable(Int64)), doc Nullable(JSON), kind Enum8('x' = -5, 'y' = 7), dicts Array(LowCardinality(Nullable(String))), never_null UInt8, extra String DEFAULT 'dflt') ENGINE = MergeTree ORDER BY id"
+
+priv fn every(i: u64) -> Every {
+    let odd: bool = i % 2u64 == 1u64
+    let small: i32 = (i % 200u64).to_i32() - 100i32
+    let list: Vec<str> = []
+    for n in 0u64..i % 4u64 { list.push("l${n}") }
+    Every {
+        id: i, ok: odd, a: (i % 256u64).to_u8(), b: small.to_i8(), c: (small * 300i32).to_i16(), d: small * 1_000_000i32, e: small.to_i64() * 1_000_000_000_000i64,
+        f: 0.5f32, g: i.to_f64() / 3.0, h: (i % 60_000u64).to_u16(), i: (i * 1000u64).to_u32(),
+        odd: "é ${i}", maybe: if odd { .None } else { .Some(1.5) }, dict: "d${i % 300u64}", dict_null: if odd { .None } else { .Some("") },
+        list, pairs: if odd { [("k", [i, 1u64])] } else { [] }, trio: (3u8, "t", if odd { .None } else { .Some(-1i64) }),
+        doc: if odd { .None } else { .Some("{\"n\":${i}}") }, kind: if odd { -5i8 } else { 7i8 }, dicts: [.None, .Some("q"), .None], never_null: .Some(9u8),
+    }
+}
+
+test "live: structs go in and come back the same" {
+    provide { std.sys.Host } {
+        for compress in [false, true] {
+            let c: Conn = Conn.open(Config { port: 19_000u16, compress, json: true })?
+            defer c.close()
+            c.exec("CREATE OR REPLACE TABLE live_every ${EVERY_TABLE}")?
+            let want: Vec<Every> = []
+            for i in 0u64..70_000u64 { want.push(every(i)) }
+            c.insert_rows<Every>("default.live_every", want)?
+            let none: Vec<Every> = []
+            c.insert_rows<Every>("live_every", none)?
+            let got: Vec<Every> = c.rows<Every>("SELECT * FROM live_every ORDER BY id")?
+            assert got.len() == want.len()
+            assert got == want
+            // What the server makes of it, not just what we read back.
+            let n: Vec<One> = c.rows<One>("SELECT countIf(b = id % 200 - 100 AND kind = if(id % 2 = 1, 'x', 'y') AND extra = 'dflt' AND dict = concat('d', toString(id % 300)) AND isNull(dict_null) = id % 2 AND length(list) = id % 4 AND isNull(doc) = id % 2 AND toDate(id % 60000) = h) AS v FROM live_every")?
+            assert n[0u64].v == 70_000u64
+            c.exec("DROP TABLE live_every")?
+        }
+    }
+}
+
+@derive(slaughter.Row)
+priv struct Loose { id: u64, n: Option<u64> }
+
+test "live: a struct that cannot be stored" {
+    provide { std.sys.Host } {
+        let c: Conn = local(false)?
+        defer c.close()
+        c.exec("CREATE OR REPLACE TABLE live_loose (id UInt64, n UInt64) ENGINE = Memory")?
+        let rows: Vec<Loose> = []
+        for i in 0u64..70_000u64 { rows.push(Loose { id: i, n: .Some(i) }) }
+        // Early on, nothing is stored and the connection carries on.
+        rows[9u64].n = .None
+        let why: str = try { c.insert_rows<Loose>("live_loose", rows)?; "" } catch { e => std.text.show(e) }
+        assert why.contains("takes no nulls")
+        assert c.rows<One>("SELECT count() AS v FROM live_loose")?[0u64].v == 0u64
+        let gone: u32 = try { c.insert_rows<Loose>("no_such_table", rows)?; 0u32 } catch { e => code_of(e) }
+        assert gone == 60u32
+        assert try { c.insert_rows<Name>("live_loose", [])?; false } catch { e => code_of(e) == 16u32 }
+        c.exec("SELECT 1")?
+        // Later, some rows have gone out already, so the connection is over.
+        rows[9u64].n = .Some(9u64)
+        rows[69_999u64].n = .None
+        assert try { c.insert_rows<Loose>("live_loose", rows)?; false } catch { e => e is .Usage(_) }
+        assert c.state is .Broken
+        let d: Conn = local(false)?
+        defer d.close()
+        d.exec("DROP TABLE live_loose")?
+    }
+}
+
+@derive(slaughter.Row)
+priv struct Raw { uuid: std.bytes.Bytes, blob: std.bytes.Bytes }
+
+test "live: raw bytes go in as they are" {
+    provide { std.sys.Host } {
+        let c: Conn = local(false)?
+        defer c.close()
+        c.exec("CREATE OR REPLACE TABLE live_raw (uuid UUID, blob String) ENGINE = Memory")?
+        let uuid: std.bytes.Bytes = std.bytes.Bytes.new()
+        uuid.push_u64_le(1u64)
+        uuid.push_u64_le(2u64)
+        let blob: std.bytes.Bytes = std.bytes.Bytes.new()
+        blob.push_bytes(b"\xff\x00\x01")
+        let short: Raw = Raw { uuid: blob.clone(), blob: blob.clone() }
+        c.insert_rows<Raw>("live_raw", [Raw { uuid, blob }])?
+        let got: Vec<Name> = c.rows<Name>("SELECT concat(toString(uuid), hex(blob)) AS name FROM live_raw")?
+        assert got[0u64].name == "00000000-0000-0001-0000-000000000002FF0001"
+        let why: str = try { c.insert_rows<Raw>("live_raw", [short])?; "" } catch { e => std.text.show(e) }
+        assert why.contains("takes 16 bytes, not 3")
+        c.exec("DROP TABLE live_raw")?
+    }
+}
+
+test "live: results in ZSTD, which newer servers prefer" {
+    provide { std.sys.Host } {
+        let c: Conn = local(true)?
+        defer c.close()
+        let zstd: Vec<Pair> = [Pair { name: "network_compression_method", value: "ZSTD" }]
+        let got: Vec<One> = c.rows_with<One>("SELECT number AS v FROM numbers(300000)", Options { settings: zstd })?
+        assert got.len() == 300_000u64 && got[299_999u64].v == 299_999u64
     }
 }

@@ -15,16 +15,17 @@ struct Visit { id: u64, page: str, seconds: Option<f64>, tags: Vec<str> }
 let c = slaughter.Conn.open(slaughter.Config { host: "localhost" })?
 defer c.close()
 
+c.insert_rows<Visit>("visits", visits)?
 for v in c.rows<Visit>("SELECT * FROM visits LIMIT 10")? {
     std.sys.Stdio.eprintln("${v.id} ${v.page}")
 }
 ```
 
-- **Native.** ClickHouse's own protocol, straight over TCP, with LZ4 and TLS 1.3. Your SQL goes out exactly as you wrote it.
+- **Native.** ClickHouse's own protocol, straight over TCP, with LZ4, ZSTD and TLS 1.3. Your SQL goes out exactly as you wrote it.
 - **Fast.** Beats or matches the C++, Go and Rust clients in [11 of 12 benchmarks](#benchmarks), and uses the least CPU of them all against ClickHouse Cloud.
-- **Rows become structs.** Derive `Row`, and columns land in fields by name, with the types checked.
+- **Rows are structs.** Derive `Row` once to read and insert. Columns match fields by name, with the types checked.
 - **Pooling that can't leak.** Forget to return a connection and your program doesn't compile.
-- **Correct.** 168 checks match ClickHouse's own client, byte for byte.
+- **Correct.** 210 checks match ClickHouse's own client, byte for byte.
 - **Tough.** Over 10,000 corrupted server responses. Zero crashes, zero hangs.
 
 ## Quick start
@@ -37,7 +38,7 @@ Package {
     entry: "app.main"
     deps: [Dep {
         name: "slaughter"
-        source: .Git { url: "https://github.com/oorestisime/slaughterhouse", tag: "v0.0.2" }
+        source: .Git { url: "https://github.com/oorestisime/slaughterhouse", tag: "v0.0.3" }
         caps: [.Clock, .Fs, .Net, .Random]
     }]
     grants: [
@@ -83,6 +84,14 @@ while c.next(mut b)? {
 `b.decode<Visit>()` turns one block into structs. `c.cancel()` stops a query early.
 
 ### Insert
+
+```rust
+c.insert_rows<Visit>("visits", [
+    Visit { id: 1, page: "/home", seconds: .Some(2.5), tags: ["new"] },
+])?
+```
+
+Columns without a field get their default. For the fastest inserts, fill the columns yourself:
 
 ```rust
 let b = slaughter.Block.new()
@@ -182,7 +191,7 @@ struct Event { id: u64, body: str, user: Option<str> }
 let events = c.rows<Event>("SELECT id, body, body.user.name.:String AS user FROM events")?
 ```
 
-The server does the parsing, so you can pull single paths out in SQL, like `user` here. ClickHouse writes `1.0` as `1`, so declare a type, as in `JSON(price Float64)`, where that matters. To insert, `push_str` the JSON. The switch changes a server setting, so leave it off for users with `readonly = 1`.
+The server does the parsing, so you can pull single paths out in SQL, like `user` here. ClickHouse writes `1.0` as `1`, so declare a type, as in `JSON(price Float64)`, where that matters. To insert, use a `str` field or `push_str`. The switch changes a server setting, so leave it off for users with `readonly = 1`.
 
 ## TLS
 
@@ -196,7 +205,7 @@ TLS 1.3, with the certificate always checked against `host`. Set `ca_pem` to tru
 
 | Error | Meaning | Connection |
 |---|---|---|
-| `Server` | ClickHouse refused the query, with its code and message | Still good, unless it refused a setting |
+| `Server` | ClickHouse refused the query, with its code and message | Usually still good: ask `c.ready()` |
 | `Usage` | A mistake in the calling code, such as a field of the wrong type | Still good |
 | `Io`, `Protocol` | The network failed, or the server sent nonsense | Close it |
 | `Unsupported` | A type or feature we can't read | Close it |
@@ -206,8 +215,7 @@ Retries are yours to decide.
 ## Not yet
 
 - `Variant`, `Dynamic` and `AggregateFunction` columns
-- ZSTD
-- Inserting from structs
+- Inserting into dictionaries of anything but text, such as `LowCardinality(UInt64)`
 - Failover between hosts
 
 ## Development
