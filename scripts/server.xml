@@ -1,0 +1,12 @@
+<clickhouse>
+  <logger><level>warning</level><log>@DIR@/server.log</log><errorlog>@DIR@/err.log</errorlog></logger>
+  <listen_host>127.0.0.1</listen_host><listen_host>::1</listen_host><tcp_port>19000</tcp_port><tcp_port_secure>19440</tcp_port_secure><http_port>18123</http_port>
+  <openSSL><server><certificateFile>@DIR@/server.pem</certificateFile><privateKeyFile>@DIR@/server.key</privateKeyFile></server></openSSL>
+  <path>@DIR@/data/</path>
+  <tmp_path>@DIR@/tmp/</tmp_path>
+  <max_server_memory_usage>6000000000</max_server_memory_usage>
+  <!-- Count only the server, not everything else in the desktop session. -->
+  <memory_worker_use_cgroup>0</memory_worker_use_cgroup>
+  <users><default><password></password><networks><ip>127.0.0.1</ip><ip>::1</ip></networks><profile>default</profile><quota>default</quota></default><live_u><password_sha256_hex>e5a47171141c1f30759959a0830ef9745c5b348e80e28cc110d515ab18c7a8f4</password_sha256_hex><networks><ip>127.0.0.1</ip><ip>::1</ip></networks><profile>default</profile><quota>default</quota></live_u><live_idle><password></password><networks><ip>127.0.0.1</ip><ip>::1</ip></networks><profile>idle</profile><quota>default</quota></live_idle></users>
+  <profiles><default/><idle><idle_connection_timeout>1</idle_connection_timeout></idle></profiles><quotas><default/></quotas>
+</clickhouse>

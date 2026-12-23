@@ -1,0 +1,59 @@
+/// A tour of the client: `blood run dev.tour.main -- PORT`, against a server on localhost.
+namespace dev.tour
+
+@derive(slaughter.Row)
+priv struct Visit { id: u64, page: str, seconds: Option<f64>, tags: Vec<str> }
+
+/// Inserts are column by column. Send as many blocks as you like before `finish`.
+priv fn insert(mut c: slaughter.Conn) needs { slaughter.Sockets } fails { slaughter.Error } {
+    let b: slaughter.Block = slaughter.Block.new()
+    c.insert("INSERT INTO visits (id, page, seconds, tags) VALUES", mut b)?
+    for i in 0u64..1000u64 {
+        b.columns[0u64].push_u64(i)
+        b.columns[1u64].push_str("/page/${i % 10u64}")
+        b.columns[2u64].push_null_flag(i % 4u64 == 0u64)
+        b.columns[2u64].child_mut(0u64) { mut v => v.push_f64(i.to_f64() / 10.0) }
+        b.columns[3u64].child_mut(0u64) { mut v => for t in 0u64..i % 3u64 { v.push_str("tag${t}") } }
+        b.columns[3u64].end_row()
+        b.rows = b.rows + 1u64
+    }
+    c.send(b)?
+    c.finish()?
+}
+
+/// Small results: every row as a struct. Values go in as parameters, never into the SQL text.
+priv fn read_structs(mut c: slaughter.Conn) needs { slaughter.Sockets, std.sys.Stdio } fails { slaughter.Error } {
+    let visits: Vec<Visit> = c.rows_with<Visit>("SELECT * FROM visits WHERE page = {page:String} ORDER BY id LIMIT 3", slaughter.Options {
+        params: [slaughter.Pair { name: "page", value: "/page/3" }],
+    })?
+    for v in visits { std.sys.Stdio.eprintln("${v.id} ${v.page} ${v.seconds ?? 0.0}s ${v.tags.len()} tags") }
+}
+
+/// Large results: one block at a time, straight from the columns. This is the fast path.
+priv fn read_blocks(mut c: slaughter.Conn) needs { slaughter.Sockets, std.sys.Stdio } fails { slaughter.Error } {
+    let b: slaughter.Block = slaughter.Block.new()
+    let total: u64 = 0u64
+    c.query("SELECT id FROM visits")?
+    while c.next(mut b)? { for i in 0u64..b.rows { total = total + b.columns[0u64].u64_at(i) } }
+    std.sys.Stdio.eprintln("ids add up to ${total}")
+}
+
+priv fn tour(port: u16) needs { slaughter.Dial, std.sys.Stdio } fails { slaughter.Error } {
+    let p: slaughter.Pool = slaughter.Pool.new(slaughter.PoolConfig { conn: slaughter.Config { host: "localhost", port, compress: true }, size: 4u64 })?
+    defer p.close()
+    let l: slaughter.Lease = p.acquire()?
+    defer p.release(move l)
+    l.conn.exec("CREATE OR REPLACE TABLE visits (id UInt64, page LowCardinality(String), seconds Nullable(Float64), tags Array(String)) ENGINE = Memory")?
+    insert(mut l.conn)?
+    read_structs(mut l.conn)?
+    read_blocks(mut l.conn)?
+    l.conn.exec("DROP TABLE visits")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: Vec<str> = std.os.args()
+        let port: u64 = if args.len() > 0u64 { std.num.parse_u64(args[0u64]) ?? 9000u64 } else { 9000u64 }
+        try { tour(port.to_u16())?; 0u8 } catch { err => { std.sys.Stdio.eprintln(std.text.show(err)); 1u8 } }
+    }
+}

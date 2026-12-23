@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 508" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" fill="#7d8590"><title>Elapsed seconds per client, lower is better</title>
+<text x="10" y="24" font-weight="600" font-size="14">20-column table, 5M rows</text>
+<text x="114" y="50" text-anchor="end" font-weight="600">Slaughterhouse</text><rect x="122" y="38" width="30.2" height="16" rx="3" fill="#dc1f3a"/><text x="159.2" y="50" font-weight="600">0.79 s</text>
+<text x="114" y="73" text-anchor="end">clickhouse-cpp</text><rect x="122" y="61" width="32.9" height="16" rx="3" fill="#8b949e" fill-opacity=".55"/><text x="161.9" y="73">0.86 s</text>
+<text x="114" y="96" text-anchor="end">ch-go</text><rect x="122" y="84" width="41.3" height="16" rx="3" fill="#8b949e" fill-opacity=".55"/><text x="170.3" y="96">1.08 s</text>
+<text x="114" y="119" text-anchor="end">clickhouse-go</text><rect x="122" y="107" width="98.4" height="16" rx="3" fill="#8b949e" fill-opacity=".55"/><text x="227.4" y="119">2.58 s</text>
+<text x="114" y="142" text-anchor="end">Rust crate*</text><rect x="122" y="130" width="250.0" height="16" rx="3" fill="#8b949e" fill-opacity=".55"/><text x="379.0" y="142">6.56 s</text>
+<text x="460" y="24" font-weight="600" font-size="14">Text, 20M rows</text>
+<text x="564" y="50" text-anchor="end" font-weight="600">Slaughterhouse</text><rect x="572" y="38" width="29.4" height="16" rx="3" fill="#dc1f3a"/><text x="608.4" y="50" font-weight="600">0.68 s</text>
+<text x="564" y="73" text-anchor="end">clickhouse-cpp</text><rect x="572" y="61" width="33.8" height="16" rx="3" fill="#8b949e" fill-opacity=".55"/><text x="612.8" y="73">0.78 s</text>
+<text x="564" y="96" text-anchor="end">ch-go</text><rect x="572" y="84" width="29.6" height="16" rx="3" fill="#8b949e" fill-opacity=".55"/><text x="608.6" y="96">0.69 s</text>
+<text x="564" y="119" text-anchor="end">clickhouse-go</text><rect x="572" y="107" width="37.8" height="16" rx="3" fill="#8b949e" fill-opacity=".55"/><text x="616.8" y="119">0.87 s</text>
+<text x="564" y="142" text-anchor="end">Rust crate*</text><rect x="572" y="130" width="250.0" height="16" rx="3" fill="#8b949e" fill-opacity=".55"/><text x="829.0" y="142">5.79 s</text>
+<text x="10" y="192" font-weight="600" font-size="14">Nullable, dictionary, array, 20M rows</text>
+<text x="114" y="218" text-anchor="end" font-weight="600">Slaughterhouse</text><rect x="122" y="206" width="15.3" height="16" rx="3" fill="#dc1f3a"/><text x="144.3" y="218" font-weight="600">0.45 s</text>
+<text x="114" y="241" text-anchor="end">clickhouse-cpp</text><rect x="122" y="229" width="14.3" height="16" rx="3" fill="#8b949e" fill-opacity=".55"/><text x="143.3" y="241">0.42 s</text>
+<text x="114" y="264" text-anchor="end">ch-go</text><rect x="122" y="252" width="24.2" height="16" rx="3" fill="#8b949e" fill-opacity=".55"/><text x="153.2" y="264">0.71 s</text>
+<text x="114" y="287" text-anchor="end">clickhouse-go</text><rect x="122" y="275" width="250.0" height="16" rx="3" fill="#8b949e" fill-opacity=".55"/><text x="379.0" y="287">7.37 s</text>
+<text x="114" y="310" text-anchor="end">Rust crate*</text><rect x="122" y="298" width="225.8" height="16" rx="3" fill="#8b949e" fill-opacity=".55"/><text x="354.8" y="310">6.65 s</text>
+<text x="460" y="192" font-weight="600" font-size="14">Integers, 100M rows</text>
+<text x="564" y="218" text-anchor="end" font-weight="600">Slaughterhouse</text><rect x="572" y="206" width="4.1" height="16" rx="3" fill="#dc1f3a"/><text x="583.1" y="218" font-weight="600">0.18 s</text>
+<text x="564" y="241" text-anchor="end">clickhouse-cpp</text><rect x="572" y="229" width="14.5" height="16" rx="3" fill="#8b949e" fill-opacity=".55"/><text x="593.5" y="241">0.64 s</text>
+<text x="564" y="264" text-anchor="end">ch-go</text><rect x="572" y="252" width="4.3" height="16" rx="3" fill="#8b949e" fill-opacity=".55"/><text x="583.3" y="264">0.19 s</text>
+<text x="564" y="287" text-anchor="end">clickhouse-go</text><rect x="572" y="275" width="21.9" height="16" rx="3" fill="#8b949e" fill-opacity=".55"/><text x="600.9" y="287">0.97 s</text>
+<text x="564" y="310" text-anchor="end">Rust crate*</text><rect x="572" y="298" width="250.0" height="16" rx="3" fill="#8b949e" fill-opacity=".55"/><text x="829.0" y="310">11.04 s</text>
+<text x="10" y="360" font-weight="600" font-size="14">Insert, 10M rows</text>
+<text x="114" y="386" text-anchor="end" font-weight="600">Slaughterhouse</text><rect x="122" y="374" width="82.2" height="16" rx="3" fill="#dc1f3a"/><text x="211.2" y="386" font-weight="600">0.39 s</text>
+<text x="114" y="409" text-anchor="end">clickhouse-cpp</text><rect x="122" y="397" width="100.5" height="16" rx="3" fill="#8b949e" fill-opacity=".55"/><text x="229.5" y="409">0.47 s</text>
+<text x="114" y="432" text-anchor="end">ch-go</text><rect x="122" y="420" width="123.0" height="16" rx="3" fill="#8b949e" fill-opacity=".55"/><text x="252.0" y="432">0.58 s</text>
+<text x="114" y="455" text-anchor="end">clickhouse-go</text><rect x="122" y="443" width="250.0" height="16" rx="3" fill="#8b949e" fill-opacity=".55"/><text x="379.0" y="455">1.18 s</text>
+<text x="114" y="478" text-anchor="end">Rust crate*</text><rect x="122" y="466" width="124.6" height="16" rx="3" fill="#8b949e" fill-opacity=".55"/><text x="253.6" y="478">0.59 s</text>
+<text x="460" y="360" font-weight="600" font-size="14">5,000 small queries</text>
+<text x="564" y="386" text-anchor="end" font-weight="600">Slaughterhouse</text><rect x="572" y="374" width="234.6" height="16" rx="3" fill="#dc1f3a"/><text x="813.6" y="386" font-weight="600">1.66 s</text>
+<text x="564" y="409" text-anchor="end">clickhouse-cpp</text><rect x="572" y="397" width="240.2" height="16" rx="3" fill="#8b949e" fill-opacity=".55"/><text x="819.2" y="409">1.70 s</text>
+<text x="564" y="432" text-anchor="end">ch-go</text><rect x="572" y="420" width="250.0" height="16" rx="3" fill="#8b949e" fill-opacity=".55"/><text x="829.0" y="432">1.77 s</text>
+<text x="564" y="455" text-anchor="end">clickhouse-go</text><rect x="572" y="443" width="250.0" height="16" rx="3" fill="#8b949e" fill-opacity=".55"/><text x="829.0" y="455">1.77 s</text>
+<text x="564" y="478" text-anchor="end">Rust crate*</text><rect x="572" y="466" width="245.0" height="16" rx="3" fill="#8b949e" fill-opacity=".55"/><text x="824.0" y="478">1.74 s</text>
+</svg>

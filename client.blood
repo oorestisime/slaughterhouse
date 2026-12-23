@@ -1,0 +1,500 @@
+/// The native TCP protocol: handshake, queries, results and inserts.
+namespace slaughter
+
+/// The protocol revision we announce. Both sides use the lower one, so the server sends only the
+/// fields that existed at this revision. 54460 is the first with everything used here.
+priv const REVISION: u64 = 54_460u64
+priv const VERSION_MAJOR: u64 = 0u64
+priv const VERSION_MINOR: u64 = 1u64
+
+@derive(Show)
+pub struct ServerInfo { pub name: str, pub major: u64, pub minor: u64, pub patch: u64, pub timezone: str }
+
+pub struct Config {
+    /// A host name, IPv4 or IPv6 address. Each address a name has is tried in turn.
+    pub host: str = "127.0.0.1",
+    /// ClickHouse listens on 9000, and usually on 9440 for TLS.
+    pub port: u16 = 9000u16,
+    /// Encrypt with TLS 1.3 and check that the certificate belongs to `host`. This uses Blood's
+    /// own TLS, which nobody has audited yet.
+    pub tls: bool = false,
+    /// Trust these PEM certificates instead of the system's.
+    pub ca_pem: str = "",
+    pub database: str = "default",
+    pub user: str = "default",
+    pub password: str = "",
+    /// LZ4 for results and inserts.
+    pub compress: bool = false,
+    /// Fail when the server sends or accepts nothing for this long. 0 waits forever.
+    pub timeout_ms: u64 = 300_000u64,
+    /// The most that connecting may take, TLS included. 0 waits forever.
+    pub connect_timeout_ms: u64 = 10_000u64,
+}
+
+pub struct Pair { pub name: str, pub value: str }
+
+/// Per-query extras. `params` fill `{name:Type}` placeholders on the server, never in the text.
+pub struct Options { pub id: str = "", pub settings: Vec<Pair> = [], pub params: Vec<Pair> = [] }
+
+pub struct Block { pub rows: u64, pub columns: Vec<Column> }
+
+pub fn Block.new() -> Block { Block { rows: 0u64, columns: [] } }
+
+/// Connects and logs in. Without `tls` the password is sent unencrypted.
+pub fn Conn.open(cfg: Config) -> Conn needs { Dial } fails { Error } {
+    let give_up: u64 = if cfg.connect_timeout_ms == 0u64 { std.u64.MAX } else { std.sys.Clock.now() + cfg.connect_timeout_ms * 1_000_000u64 }
+    let fd: std.os.Fd = dial(cfg, give_up)?
+    let poll: std.sys.Poller = try { std.sys.Poll.open()? } catch {
+        err => {
+            std.sys.Net.close_quiet(move fd)
+            fail Error.Io(std.text.show(err))
+        }
+    }
+    let watched: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        .None
+    } catch { err => .Some(err) }
+    if watched is .Some(err) {
+        std.sys.Poll.close(mut poll) ?? ()
+        std.sys.Net.close_quiet(move fd)
+        fail Error.Io(std.text.show(err))
+    }
+    let link: Link = if !cfg.tls { .Plain(move fd) } else {
+        try { .Tls(tls_connect(cfg, move fd, mut poll, give_up)?) } catch {
+            e => {
+                std.sys.Poll.close(mut poll) ?? ()
+                fail e
+            }
+        }
+    }
+    let c: Conn = Conn {
+        link: move link, poll: move poll, events: [],
+        timeout_ns: if cfg.timeout_ms == 0u64 { .None } else { .Some(cfg.timeout_ms * 1_000_000u64) },
+        buf: std.bytes.Bytes.new(), at: 0u64, end: 0u64, other: std.bytes.Bytes.new(),
+        other_at: 0u64, packed: false, tx: std.bytes.Bytes.new(), body: std.bytes.Bytes.new(),
+        scratch: lz4.CompressScratch.new(), compress: cfg.compress, state: .Ready,
+        server: ServerInfo { name: "", major: 0u64, minor: 0u64, patch: 0u64, timezone: "" },
+    }
+    let failed: Option<Error> = try { hello(mut c, cfg)?; .None } catch { err => .Some(err) }
+    if move failed is .Some(e) {
+        c.close()
+        fail e
+    }
+    c
+}
+
+pub fn Conn.close(move c: Conn) needs { Sockets } {
+    let Conn { link, poll, .. } = move c
+    std.sys.Poll.close(mut poll) ?? ()
+    match move link {
+        .Plain(fd) => std.sys.Net.close_quiet(move fd),
+        .Tls(s) => { let _ = s.shutdown_write().close() }
+    }
+}
+
+/// The time left until `give_up`, or a failure once it has passed.
+priv fn time_left(give_up: u64) -> Option<u64> needs { std.sys.Clock } fails { Error } {
+    if give_up == std.u64.MAX { return .None }
+    let now: u64 = std.sys.Clock.now()
+    if now >= give_up { fail Error.Io("timed out connecting") }
+    .Some(give_up - now)
+}
+
+/// Looks up the host and connects to the first of its addresses that answers.
+priv fn dial(cfg: Config, give_up: u64) -> std.os.Fd needs { Dial } fails { Error } {
+    let ips: Vec<str> = try { std.sys.Dns.resolve(cfg.host)? } catch {
+        err => fail Error.Io("cannot look up ${cfg.host}: ${std.text.show(err)}")
+    }
+    let why: str = "it has no addresses"
+    for ip in ips {
+        let wait: Option<std.os.Timespec> = match time_left(give_up)? {
+            .None => .None,
+            .Some(ns) => .Some(std.os.Timespec { sec: (ns / 1_000_000_000u64).to_i64(), nsec: (ns % 1_000_000_000u64).to_i64() }),
+        }
+        let addr: std.sys.IpAddr = try { std.sys.IpAddr.parse(ip)? } catch { _ => continue }
+        try { return std.sys.Net.connect(std.sys.SocketAddr.from_ip(addr, cfg.port), wait)? } catch {
+            err => why = "${ip}: ${std.text.show(err)}"
+        }
+    }
+    fail Error.Io("cannot connect to ${cfg.host}:${cfg.port}: ${why}")
+}
+
+/// Runs the TLS handshake. Closes the socket if it fails.
+priv fn tls_connect(cfg: Config, move fd: std.os.Fd, mut poll: std.sys.Poller, give_up: u64) -> tls.io.Stream needs { Dial } fails { Error } {
+    let setup: Result<(tls.ClientConfig, [u8; 32]), Error> = try { .Ok(tls_setup(cfg)?) } catch { e => .Err(e) }
+    let (config, seed): (tls.ClientConfig, [u8; 32]) = match move setup {
+        .Ok(s) => s,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+    let first: tls.io.Handshake = tls.io.Handshake.client_manual(config, move fd, seed, std.sys.Clock.wall())
+    std.mem.volatile_zero(mut seed)
+    let events: Vec<std.sys.PollEvent> = []
+    loop (hs: tls.io.Handshake = move first) {
+        let step: tls.io.Drive = try { hs.advance()? } catch { err => fail Error.Io("TLS: ${std.text.show(err)}") }
+        match move step {
+            .Open { stream } => break move stream,
+            .Waiting { hs: next } => {
+                let want: std.sys.Interest = std.sys.Interest.of(if next.wants_write() { .Writable } else { .Readable })
+                let stop: Option<Error> = try {
+                    let left: Option<u64> = time_left(give_up)?
+                    try {
+                        std.sys.Poll.modify_fd(mut poll, next.borrow_fd(), std.sys.Token { raw: 1u64 }, want)?
+                        events.clear()
+                        let _ = std.sys.Poll.wait(mut poll, mut events, left)?
+                    } catch { err => if !err.is_interrupted() { fail Error.Io(std.text.show(err)) } }
+                    .None
+                } catch { e => .Some(e) }
+                if move stop is .Some(e) {
+                    next.close()
+                    fail e
+                }
+                continue(move next)
+            }
+        }
+    }
+}
+
+priv fn tls_setup(cfg: Config) -> (tls.ClientConfig, [u8; 32]) needs { std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let server_name: tls.ServerName = try { tls.ServerName.parse(cfg.host)? } catch {
+        _ => fail Error.Usage("not a valid TLS host name: ${cfg.host}")
+    }
+    let roots: tls.TrustStore = try {
+        if cfg.ca_pem.len() > 0u64 { tls.TrustStore.from_pem(cfg.ca_pem)? } else { tls.TrustStore.system()? }
+    } catch { err => fail Error.Usage("cannot load trusted certificates: ${std.text.show(err)}") }
+    if roots.len() == 0u64 { fail Error.Usage("there are no trusted certificates") }
+    let seed: [u8; 32] = [0u8; 32]
+    let random: std.bytes.Bytes = try { std.bytes.Bytes.from_vec(std.sys.Random.bytes(32u64)?) } catch {
+        err => fail Error.Io(std.text.show(err))
+    }
+    defer random.zeroize()
+    if std.slice.copy_bytes(mut seed, random.view_of()) != 32u64 { fail Error.Io("no random bytes") }
+    (tls.ClientConfig { server_name, roots }, seed)
+}
+
+priv fn hello(mut c: Conn, cfg: Config) needs { Sockets } fails { Error } {
+    put_uvarint(mut c.tx, 0u64)
+    put_str(mut c.tx, "slaughterhouse")
+    put_uvarint(mut c.tx, VERSION_MAJOR)
+    put_uvarint(mut c.tx, VERSION_MINOR)
+    put_uvarint(mut c.tx, REVISION)
+    put_str(mut c.tx, cfg.database)
+    put_str(mut c.tx, cfg.user)
+    put_str(mut c.tx, cfg.password)
+    flush(mut c)?
+    let packet: u64 = read_uvarint(mut c)?
+    if packet == 2u64 { read_exception(mut c)? }
+    // 21 is how a TLS alert starts.
+    if packet == 21u64 { fail Error.Protocol("this port wants TLS") }
+    if packet != 0u64 { fail Error.Protocol("expected hello, got packet ${packet}") }
+    let name: str = read_str(mut c)?
+    let major: u64 = read_uvarint(mut c)?
+    let minor: u64 = read_uvarint(mut c)?
+    let revision: u64 = read_uvarint(mut c)?
+    if revision < REVISION { fail Error.Unsupported("ClickHouse ${major}.${minor} is too old") }
+    let timezone: str = read_str(mut c)?
+    let _display: str = read_str(mut c)?
+    let patch: u64 = read_uvarint(mut c)?
+    c.server = ServerInfo { name, major, minor, patch, timezone }
+    // Addendum: an empty quota key.
+    put_str(mut c.tx, "")
+    flush(mut c)?
+}
+
+priv fn put_pair(mut b: std.bytes.Bytes, name: str, flags: u64, value: str) {
+    put_str(mut b, name)
+    put_uvarint(mut b, flags)
+    put_str(mut b, value)
+}
+
+/// Quotes a parameter value the way the server unquotes it.
+priv fn quote_param(v: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(v.len() + 2u64)
+    out.push_byte('\'')
+    for i in 0u64..v.len() {
+        let b: u8 = v.byte(i)
+        if b == '\'' || b == '\\' { out.push_byte('\\') }
+        out.push_byte(b)
+    }
+    out.push_byte('\'')
+    out.into_str_lossy()
+}
+
+/// Starts a query. ClickHouse gets the SQL exactly as written. Read rows with `next`.
+pub fn Conn.query(mut c: Conn, sql: str) needs { Sockets } fails { Error } {
+    c.query_with(sql, Options {})?
+}
+
+pub fn Conn.query_with(mut c: Conn, sql: str, opts: Options) needs { Sockets } fails { Error } {
+    must_be(c, .Ready)?
+    c.state = .Broken
+    put_uvarint(mut c.tx, 1u64)
+    put_str(mut c.tx, opts.id)
+    // Client info: an initial query over TCP, with everything optional left empty.
+    c.tx.push_byte(1u8)
+    put_str(mut c.tx, "")
+    put_str(mut c.tx, "")
+    put_str(mut c.tx, "0.0.0.0:0")
+    c.tx.push_u64_le(0u64)
+    c.tx.push_byte(1u8)
+    put_str(mut c.tx, "")
+    put_str(mut c.tx, "")
+    put_str(mut c.tx, "slaughterhouse")
+    put_uvarint(mut c.tx, VERSION_MAJOR)
+    put_uvarint(mut c.tx, VERSION_MINOR)
+    put_uvarint(mut c.tx, REVISION)
+    // Quota key, distributed depth, patch, no trace, no parallel replicas.
+    for _ in 0u64..7u64 { c.tx.push_byte(0u8) }
+    for s in opts.settings { put_pair(mut c.tx, s.name, 1u64, s.value) }
+    put_str(mut c.tx, "")
+    // No interserver secret. Run to completion.
+    put_str(mut c.tx, "")
+    put_uvarint(mut c.tx, 2u64)
+    put_uvarint(mut c.tx, if c.compress { 1u64 } else { 0u64 })
+    put_str(mut c.tx, sql)
+    for p in opts.params { put_pair(mut c.tx, p.name, 2u64, quote_param(p.value)) }
+    put_str(mut c.tx, "")
+    // An empty block ends the external tables.
+    write_block(mut c, Block.new())?
+    c.state = .Reading
+}
+
+priv fn must_be(c: Conn, want: State) fails { Error } {
+    if c.state != want { fail Error.Usage("connection is ${std.text.show(c.state)}, needs to be ${std.text.show(want)}") }
+}
+
+/// Reads the next rows into `b`, reusing its memory. Returns `false` at the end of the result.
+pub fn Conn.next(mut c: Conn, mut b: Block) -> bool needs { Sockets } fails { Error } {
+    must_be(c, .Reading)?
+    c.state = .Broken
+    while true {
+        let packet: u64 = read_packet(mut c, mut b)?
+        if packet == 1u64 && b.rows > 0u64 {
+            c.state = .Reading
+            return true
+        }
+        if packet == 5u64 {
+            c.state = .Ready
+            return false
+        }
+    }
+    false
+}
+
+/// Runs a statement and discards any rows.
+pub fn Conn.exec(mut c: Conn, sql: str) needs { Sockets } fails { Error } {
+    c.query(sql)?
+    let b: Block = Block.new()
+    while c.next(mut b)? {}
+}
+
+/// Asks the server to stop the running query, then skips what it had already sent.
+pub fn Conn.cancel(mut c: Conn) needs { Sockets } fails { Error } {
+    must_be(c, .Reading)?
+    put_uvarint(mut c.tx, 3u64)
+    flush(mut c)?
+    let b: Block = Block.new()
+    while c.next(mut b)? {}
+}
+
+/// Starts `INSERT INTO t (a, b) VALUES` and reads the table's column types into `b`, ready to
+/// append to. Send rows with `send`, then call `finish`.
+pub fn Conn.insert(mut c: Conn, sql: str, mut b: Block) needs { Sockets } fails { Error } {
+    c.query(sql)?
+    c.state = .Broken
+    while true {
+        let packet: u64 = read_packet(mut c, mut b)?
+        if packet == 1u64 {
+            c.state = .Inserting
+            return
+        }
+        if packet == 5u64 {
+            c.state = .Ready
+            fail Error.Usage("statement does not take rows")
+        }
+    }
+}
+
+pub fn Conn.send(mut c: Conn, b: Block) needs { Sockets } fails { Error } {
+    must_be(c, .Inserting)?
+    for col in b.columns { check_column(col, b.rows)? }
+    if b.rows == 0u64 { return }
+    c.state = .Broken
+    write_block(mut c, b)?
+    c.state = .Inserting
+}
+
+/// Ends the insert and waits until the server has stored it.
+pub fn Conn.finish(mut c: Conn) needs { Sockets } fails { Error } {
+    must_be(c, .Inserting)?
+    c.state = .Broken
+    write_block(mut c, Block.new())?
+    c.state = .Reading
+    let b: Block = Block.new()
+    while c.next(mut b)? {}
+}
+
+/// Handles one packet and returns its number. Data lands in `b`.
+priv fn read_packet(mut c: Conn, mut b: Block) -> u64 needs { Sockets } fails { Error } {
+    let packet: u64 = read_uvarint(mut c)?
+    match packet {
+        1u64 => read_block(mut c, mut b, true)?,
+        2u64 => read_exception(mut c)?,
+        3u64 => for _ in 0u64..6u64 { let _ = read_uvarint(mut c)? },
+        5u64 => {}
+        6u64 => {
+            for _ in 0u64..3u64 { let _ = read_uvarint(mut c)? }
+            let _ = read_u8(mut c)?
+            let _ = read_uvarint(mut c)?
+            let _ = read_u8(mut c)?
+        }
+        // Totals and extremes, then server logs and profile events, which are never compressed.
+        7u64 | 8u64 => { let skip: Block = Block.new(); read_block(mut c, mut skip, true)? }
+        10u64 | 14u64 => { let skip: Block = Block.new(); read_block(mut c, mut skip, false)? }
+        11u64 => { let _ = read_str(mut c)?; let _ = read_str(mut c)? }
+        _ => fail Error.Unsupported("server packet ${packet}"),
+    }
+    packet
+}
+
+/// Reads a server exception and always fails with it. The connection stays usable.
+priv fn read_exception(mut c: Conn) needs { Sockets } fails { Error } {
+    let code: u32 = read_u32(mut c)?
+    let name: str = read_str(mut c)?
+    let message: str = read_str(mut c)?
+    let _stack: str = read_str(mut c)?
+    if read_u8(mut c)? != 0u8 { fail Error.Protocol("nested exception") }
+    c.state = .Ready
+    fail Error.Server { code, name, message }
+}
+
+priv fn read_block(mut c: Conn, mut b: Block, may_pack: bool) needs { Sockets } fails { Error } {
+    let _table: str = read_str(mut c)?
+    let packed: bool = may_pack && c.compress
+    if packed { set_packed(mut c, true)? }
+    while true {
+        let field: u64 = read_uvarint(mut c)?
+        if field == 0u64 { break }
+        if field == 1u64 { let _ = read_u8(mut c)? }
+        else if field == 2u64 { let _ = read_u32(mut c)? }
+        else { fail Error.Protocol("unknown block info field ${field}") }
+    }
+    let ncols: u64 = read_uvarint(mut c)?
+    let rows: u64 = read_uvarint(mut c)?
+    if rows > MAX_LEN || ncols > 65_536u64 { fail Error.Protocol("block claims ${ncols} columns and ${rows} rows") }
+    if ncols == 0u64 && rows > 0u64 { fail Error.Protocol("block has rows but no columns") }
+    b.rows = rows
+    // The last, empty block has no columns. Keep the earlier ones and their memory.
+    if ncols > 0u64 { b.columns.truncate(ncols) }
+    for i in 0u64..ncols {
+        let name: str = read_str(mut c)?
+        let ty: str = read_str(mut c)?
+        if read_u8(mut c)? != 0u8 { fail Error.Unsupported("custom serialization in column ${name}") }
+        if i < b.columns.len() && b.columns[i].name == name && b.columns[i].ty.text == ty {
+            b.columns[i].clear()
+        } else {
+            let fresh: Column = Column.new(name, ty)?
+            if i < b.columns.len() { b.columns[i] = move fresh } else { b.columns.push(move fresh) }
+        }
+        if rows > 0u64 {
+            read_state(mut c, b.columns[i].ty)?
+            read_column(mut c, mut b.columns[i], rows)?
+        }
+    }
+    if packed { set_packed(mut c, false)? }
+}
+
+/// Every dictionary column in the tree puts a version number ahead of the column's data.
+priv fn read_state(mut c: Conn, ty: Type) needs { Sockets } fails { Error } {
+    if ty.kind is .LowCardinality && read_u64(mut c)? != 1u64 { fail Error.Unsupported("dictionary version") }
+    for k in ty.kids { read_state(mut c, k)? }
+}
+
+priv fn read_column(mut c: Conn, mut col: Column, rows: u64) needs { Sockets } fails { Error } {
+    col.rows = rows
+    match col.ty.kind {
+        .Fixed => read_exact(mut c, mut col.data, rows * col.ty.width)?,
+        .String => read_strings(mut c, mut col.data, mut col.spans, rows)?,
+        .Nullable => {
+            read_exact(mut c, mut col.data, rows)?
+            read_column(mut c, mut col.kids[0u64], rows)?
+        }
+        .Tuple => for i in 0u64..col.kids.len() { read_column(mut c, mut col.kids[i], rows)? },
+        .Array => {
+            read_exact(mut c, mut col.data, rows * 8u64)?
+            let items: u64 = 0u64
+            for i in 0u64..rows {
+                let end: u64 = col.u64_at(i)
+                if end < items || end > MAX_LEN { fail Error.Protocol("bad array offsets") }
+                items = end
+            }
+            read_column(mut c, mut col.kids[0u64], items)?
+        }
+        .LowCardinality => {
+            if rows == 0u64 { return }
+            let meta: u64 = read_u64(mut c)?
+            if meta & 0x300u64 != 0x200u64 || meta & 0xffu64 > 3u64 { fail Error.Unsupported("dictionary layout") }
+            col.key_width = 1u64 << (meta & 0xffu64)
+            let size: u64 = read_u64(mut c)?
+            if size > MAX_LEN { fail Error.Protocol("dictionary is too large") }
+            read_column(mut c, mut col.kids[0u64], size)?
+            if read_u64(mut c)? != rows { fail Error.Protocol("dictionary key count mismatch") }
+            read_exact(mut c, mut col.data, rows * col.key_width)?
+            if max_key(col) >= size { fail Error.Protocol("dictionary key out of range") }
+        }
+    }
+}
+
+priv fn max_key(col: Column) -> u64 {
+    let top: u64 = 0u64
+    for i in 0u64..col.rows { top = std.num.max<u64>(top, col.key_at(i)) }
+    top
+}
+
+priv fn write_block(mut c: Conn, b: Block) needs { Sockets } fails { Error } {
+    put_uvarint(mut c.tx, 2u64)
+    put_str(mut c.tx, "")
+    let head: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Block info: not an overflow block, no bucket.
+    head.push_bytes(b"\x01\x00\x02\xff\xff\xff\xff\x00")
+    put_uvarint(mut head, b.columns.len())
+    put_uvarint(mut head, b.rows)
+    put_body(mut c, head)?
+    for col in b.columns {
+        head.clear()
+        put_str(mut head, col.name)
+        put_str(mut head, col.ty.text)
+        head.push_byte(0u8)
+        put_state(mut head, col.ty)
+        put_body(mut c, head)?
+        write_column(mut c, col)?
+    }
+    if c.compress { send_frame(mut c)? }
+    flush(mut c)?
+}
+
+priv fn put_state(mut b: std.bytes.Bytes, ty: Type) {
+    if ty.kind is .LowCardinality { b.push_u64_le(1u64) }
+    for k in ty.kids { put_state(mut b, k) }
+}
+
+priv fn write_column(mut c: Conn, col: Column) needs { Sockets } fails { Error } {
+    if col.ty.kind is .LowCardinality {
+        if col.rows == 0u64 { return }
+        let head: std.bytes.Bytes = std.bytes.Bytes.new()
+        let code: u64 = match col.key_width { 1u64 => 0u64, 2u64 => 1u64, 4u64 => 2u64, _ => 3u64 }
+        head.push_u64_le(0x600u64 | code)
+        head.push_u64_le(col.kids[0u64].rows)
+        put_body(mut c, head)?
+        write_column(mut c, col.kids[0u64])?
+        head.clear()
+        head.push_u64_le(col.rows)
+        put_body(mut c, head)?
+        return put_body(mut c, col.data)?
+    }
+    put_body(mut c, col.data)?
+    for k in col.kids { write_column(mut c, k)? }
+}

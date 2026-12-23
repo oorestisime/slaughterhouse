@@ -1,0 +1,13 @@
+/// Native-protocol ClickHouse client. Pinned to Blood 0.0.19.
+Package {
+    name: "slaughter"
+    version: "0.0.1"
+    caps: [.Net, .Clock, .Random, .Fs]
+    test_caps: [.Net, .Clock, .Random, .Fs, .Env, .Stdio, .Scheduler]
+    deps: [
+        Dep { name: "lz4", source: .Blood }
+        Dep { name: "pool", source: .Blood }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

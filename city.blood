@@ -1,0 +1,145 @@
+/// CityHash128 v1.0.2, the checksum on ClickHouse's compressed frames. Later CityHash releases
+/// give different results, so this follows the copy ClickHouse ships.
+namespace slaughter
+
+priv const K0: u64 = 0xc3a5c85c97cb3127u64
+priv const K1: u64 = 0xb492b66fbe98f273u64
+priv const K2: u64 = 0x9ae16a3b2f90404fu64
+priv const K3: u64 = 0xc949d7c7509e6557u64
+priv const HASH_MUL: u64 = 0x9ddfea08eb382d69u64
+
+@inline(always) @overflow(wrap)
+priv fn rot(v: u64, n: u64) -> u64 { if n == 0u64 { v } else { (v >> n) | (v << (64u64 - n)) } }
+
+@inline(always)
+priv fn shift_mix(v: u64) -> u64 { v ^ (v >> 47u64) }
+
+@inline(always)
+priv fn at64(s: [u8], i: u64) -> u64 { std.bytes.load_u64_le(s, i) }
+
+@inline(always)
+priv fn at32(s: [u8], i: u64) -> u64 { std.bytes.load_u32_le(s, i).to_u64() }
+
+@inline(always) @overflow(wrap)
+priv fn hash16(u: u64, v: u64) -> u64 {
+    let a: u64 = shift_mix((u ^ v) * HASH_MUL)
+    shift_mix((v ^ a) * HASH_MUL) * HASH_MUL
+}
+
+@overflow(wrap)
+priv fn hash_0_16(s: [u8]) -> u64 {
+    let n: u64 = s.len()
+    if n > 8u64 {
+        let b: u64 = at64(s, n - 8u64)
+        return hash16(at64(s, 0u64), rot(b + n, n)) ^ b
+    }
+    if n >= 4u64 { return hash16(n + (at32(s, 0u64) << 3u64), at32(s, n - 4u64)) }
+    if n > 0u64 {
+        let y: u64 = s[0u64].to_u64() + (s[n >> 1u64].to_u64() << 8u64)
+        let z: u64 = n + (s[n - 1u64].to_u64() << 2u64)
+        return shift_mix((y * K2) ^ (z * K3)) * K2
+    }
+    K2
+}
+
+@inline(always) @overflow(wrap)
+priv fn weak32(s: [u8], at: u64, a0: u64, b0: u64) -> (u64, u64) {
+    let z: u64 = at64(s, at + 24u64)
+    let a: u64 = a0 + at64(s, at)
+    let b: u64 = rot(b0 + a + z, 21u64)
+    let c: u64 = a
+    a = a + at64(s, at + 8u64) + at64(s, at + 16u64)
+    b = b + rot(a, 44u64)
+    (a + z, b + c)
+}
+
+@overflow(wrap)
+priv fn murmur(s: [u8], lo: u64, hi: u64) -> (u64, u64) {
+    let n: u64 = s.len()
+    let a: u64 = lo
+    let b: u64 = hi
+    let c: u64 = 0u64
+    let d: u64 = 0u64
+    if n <= 16u64 {
+        a = shift_mix(a * K1) * K1
+        c = b * K1 + hash_0_16(s)
+        d = shift_mix(a + (if n >= 8u64 { at64(s, 0u64) } else { c }))
+    } else {
+        c = hash16(at64(s, n - 8u64) + K1, a)
+        d = hash16(b + n, c + at64(s, n - 16u64))
+        a = a + d
+        let at: u64 = 0u64
+        while true {
+            a = (a ^ (shift_mix(at64(s, at) * K1) * K1)) * K1
+            b = b ^ a
+            c = (c ^ (shift_mix(at64(s, at + 8u64) * K1) * K1)) * K1
+            d = d ^ c
+            at = at + 16u64
+            if n - at <= 16u64 { break }
+        }
+    }
+    a = hash16(a, c)
+    b = hash16(d, b)
+    (a ^ b, hash16(b, a))
+}
+
+@overflow(wrap)
+priv fn city_seeded(s: [u8], lo: u64, hi: u64) -> (u64, u64) {
+    let n: u64 = s.len()
+    if n < 128u64 { return murmur(s, lo, hi) }
+    let x: u64 = lo
+    let y: u64 = hi
+    let z: u64 = n * K1
+    let v0: u64 = rot(y ^ K1, 49u64) * K1 + at64(s, 0u64)
+    let v1: u64 = rot(v0, 42u64) * K1 + at64(s, 8u64)
+    let w0: u64 = rot(y + z, 35u64) * K1 + x
+    let w1: u64 = rot(x + at64(s, 88u64), 53u64) * K1
+    let at: u64 = 0u64
+    let end: u64 = n - (n % 128u64)
+    while at < end {
+        x = (rot(x + y + v0 + at64(s, at + 16u64), 37u64) * K1) ^ w1
+        y = (rot(y + v1 + at64(s, at + 48u64), 42u64) * K1) ^ v0
+        z = rot(z ^ w0, 33u64)
+        let (a0, a1) = weak32(s, at, v1 * K1, x + w0)
+        let (b0, b1) = weak32(s, at + 32u64, z + w1, y)
+        v0 = a0
+        v1 = a1
+        w0 = b0
+        w1 = b1
+        let t: u64 = z
+        z = x
+        x = t
+        at = at + 64u64
+    }
+    y = y + rot(w0, 37u64) * K0 + z
+    x = x + rot(v0 + z, 49u64) * K0
+    let rest: u64 = n - end
+    let done: u64 = 0u64
+    while done < rest {
+        done = done + 32u64
+        let p: u64 = n - done
+        y = rot(y - x, 42u64) * K0 + v1
+        w0 = w0 + at64(s, p + 16u64)
+        x = rot(x, 49u64) * K0 + w0
+        w0 = w0 + v0
+        let (a0, a1) = weak32(s, p, v0, v1)
+        v0 = a0
+        v1 = a1
+    }
+    x = hash16(x, v0)
+    y = hash16(y, w0)
+    (hash16(x + v1, w1) + y, hash16(x + w1, y + v1))
+}
+
+/// The `(low, high)` halves of CityHash128 v1.0.2.
+@overflow(wrap)
+priv fn city128(s: [u8]) -> (u64, u64) {
+    let n: u64 = s.len()
+    if n >= 16u64 {
+        city_seeded(s[16u64..n], at64(s, 0u64) ^ K3, at64(s, 8u64))
+    } else if n >= 8u64 {
+        city_seeded(s[0u64..0u64], at64(s, 0u64) ^ (n * K0), at64(s, n - 8u64) ^ K1)
+    } else {
+        city_seeded(s, K0, K1)
+    }
+}

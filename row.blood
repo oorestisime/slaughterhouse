@@ -1,0 +1,246 @@
+/// Rows as structs: `@derive(slaughter.Row)` matches a struct's fields to columns by name.
+namespace slaughter
+
+/// `@slaughter.Row(column: "user_id")` reads a field from a column with another name.
+pub struct RowAttrs { pub column: str = "" }
+
+/// A struct read from one row. Columns it does not name are ignored.
+@deriver(slaughter.derive_row, attrs: slaughter.RowAttrs, uses: [slaughter.internal.find, slaughter.internal.read])
+pub trait Row {
+    /// Finds each field's column in `b` and checks its type.
+    fn bind(b: Block) -> Vec<u64> fails { Error }
+    /// Reads row `i`, given what `bind` returned.
+    fn from_row(b: Block, cols: [u64], i: u64) -> Self from {} fails { Error }
+}
+
+/// A value read from one column. Types must match exactly, so nothing is ever cut short.
+pub trait Cell {
+    fn fits(ty: Type) -> bool
+    /// The caller has checked `fits`, and that row `i` exists.
+    fn at(c: Column, i: u64) -> Self from {} fails { Error }
+}
+
+/// Every row of the block as a struct.
+pub fn Block.decode<T: Row>(b: Block) -> Vec<T> fails { Error } {
+    let out: Vec<T> = []
+    decode_into<T>(b, mut out)?
+    out
+}
+
+priv fn decode_into<T: Row>(b: Block, mut out: Vec<T>) fails { Error } {
+    let cols: Vec<u64> = T.bind(b)?
+    out.reserve(b.rows)
+    for i in 0u64..b.rows { out.push(T.from_row(b, cols, i)?) }
+}
+
+/// Runs a query and returns every row as a struct. For large results, read blocks with `next`
+/// and `decode` each one.
+pub fn Conn.rows<T: Row>(mut c: Conn, sql: str) -> Vec<T> needs { Sockets } fails { Error } {
+    c.rows_with<T>(sql, Options {})?
+}
+
+pub fn Conn.rows_with<T: Row>(mut c: Conn, sql: str, opts: Options) -> Vec<T> needs { Sockets } fails { Error } {
+    c.query_with(sql, opts)?
+    let b: Block = Block.new()
+    let out: Vec<T> = []
+    while c.next(mut b)? {
+        let bad: Option<Error> = try { decode_into<T>(b, mut out)?; .None } catch { e => .Some(e) }
+        if move bad is .Some(e) {
+            // The query itself is fine, so leave the connection ready for the next one.
+            c.cancel() ?? ()
+            fail e
+        }
+    }
+    out
+}
+
+pub fn slaughter.internal.find<T: Cell>(b: Block, name: str) -> u64 fails { Error } {
+    for i in 0u64..b.columns.len() {
+        if b.columns[i].name == name {
+            if !cell_fits<T>(b.columns[i].ty) { fail Error.Usage("column ${name} is ${b.columns[i].ty.text}, which its field cannot hold") }
+            return i
+        }
+    }
+    fail Error.Usage("the result has no column ${name}")
+}
+
+@inline
+pub fn slaughter.internal.read<T: Cell>(b: Block, cols: [u64], field: u64, i: u64) -> T from {} fails { Error } {
+    cell_at<T>(b.columns[cols[field]], i)?
+}
+
+// Dictionaries are looked through here. Only a nullable one reaches `Cell`, for `Option` to read.
+
+priv fn cell_fits<T: Cell>(ty: Type) -> bool {
+    if ty.kind is .LowCardinality && !ty.nullable { T.fits(ty.kids[0u64]) } else { T.fits(ty) }
+}
+
+@inline
+priv fn cell_at<T: Cell>(c: Column, i: u64) -> T from {} fails { Error } {
+    if c.ty.kind is .LowCardinality && !c.ty.nullable { T.at(c.kids[0u64], c.key_at(i))? } else { T.at(c, i)? }
+}
+
+impl Cell for bool {
+    fn fits(ty: Type) -> bool { ty.name == "Bool" }
+    fn at(c: Column, i: u64) -> bool fails { Error } { c.u8_at(i) != 0u8 }
+}
+impl Cell for u8 {
+    fn fits(ty: Type) -> bool { ty.name == "UInt8" }
+    fn at(c: Column, i: u64) -> u8 fails { Error } { c.u8_at(i) }
+}
+/// Also `Enum8`, as its number.
+impl Cell for i8 {
+    fn fits(ty: Type) -> bool { match ty.name { "Int8" | "Enum8" => true, _ => false } }
+    fn at(c: Column, i: u64) -> i8 fails { Error } { let v: i32 = c.u8_at(i).to_i32(); (if v > 127i32 { v - 256i32 } else { v }).to_i8() }
+}
+/// Also `Date`, in days since 1970.
+impl Cell for u16 {
+    fn fits(ty: Type) -> bool { match ty.name { "UInt16" | "Date" => true, _ => false } }
+    fn at(c: Column, i: u64) -> u16 fails { Error } { c.u16_at(i) }
+}
+/// Also `Enum16`, as its number.
+impl Cell for i16 {
+    fn fits(ty: Type) -> bool { match ty.name { "Int16" | "Enum16" => true, _ => false } }
+    fn at(c: Column, i: u64) -> i16 fails { Error } { let v: i32 = c.u16_at(i).to_i32(); (if v > 32_767i32 { v - 65_536i32 } else { v }).to_i16() }
+}
+/// Also `DateTime`, in seconds since 1970, and `IPv4`.
+impl Cell for u32 {
+    fn fits(ty: Type) -> bool { match ty.name { "UInt32" | "DateTime" | "IPv4" => true, _ => false } }
+    fn at(c: Column, i: u64) -> u32 fails { Error } { c.u32_at(i) }
+}
+/// Also `Date32`, in days since 1970, `Time`, and small `Decimal`s, without the decimal point.
+impl Cell for i32 {
+    fn fits(ty: Type) -> bool {
+        match ty.name { "Int32" | "Date32" | "Time" => true, "Decimal" | "Decimal32" => ty.width == 4u64, _ => false }
+    }
+    fn at(c: Column, i: u64) -> i32 fails { Error } { c.i32_at(i) }
+}
+impl Cell for u64 {
+    fn fits(ty: Type) -> bool { ty.name == "UInt64" }
+    fn at(c: Column, i: u64) -> u64 fails { Error } { c.u64_at(i) }
+}
+/// Also `DateTime64` and `Time64`, in ticks of their precision, intervals, and `Decimal`s of up
+/// to 18 digits, without the decimal point.
+impl Cell for i64 {
+    fn fits(ty: Type) -> bool {
+        match ty.name {
+            "Int64" | "DateTime64" | "Time64" => true,
+            "Decimal" | "Decimal64" => ty.width == 8u64,
+            _ => ty.name.starts_with("Interval"),
+        }
+    }
+    fn at(c: Column, i: u64) -> i64 fails { Error } { c.i64_at(i) }
+}
+impl Cell for f32 {
+    fn fits(ty: Type) -> bool { ty.name == "Float32" }
+    fn at(c: Column, i: u64) -> f32 fails { Error } { std.f32.from_bits(c.u32_at(i)) }
+}
+impl Cell for f64 {
+    fn fits(ty: Type) -> bool { ty.name == "Float64" }
+    fn at(c: Column, i: u64) -> f64 fails { Error } { c.f64_at(i) }
+}
+
+/// `String`, which must be UTF-8. Use `std.bytes.Bytes` for anything else.
+impl Cell for str {
+    fn fits(ty: Type) -> bool { ty.kind is .String }
+    fn at(c: Column, i: u64) -> str fails { Error } {
+        try { std.text.from_utf8_slice(c.bytes_at(i))? } catch {
+            _ => fail Error.Usage("a string is not UTF-8; read it as std.bytes.Bytes")
+        }
+    }
+}
+
+/// `String`, or any fixed-width type as the bytes ClickHouse sent, such as `UUID`.
+impl Cell for std.bytes.Bytes {
+    fn fits(ty: Type) -> bool { ty.kind is .String | .Fixed }
+    fn at(c: Column, i: u64) -> std.bytes.Bytes fails { Error } {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        if c.ty.kind is .String { out.push_bytes(c.bytes_at(i)) } else { c.row_binary(i, mut out) }
+        out
+    }
+}
+
+/// `Nullable`. A column that is never null fits too.
+impl<T: Cell> Cell for Option<T> {
+    fn fits(ty: Type) -> bool {
+        if ty.kind is .Nullable | .LowCardinality { T.fits(ty.kids[0u64]) } else { T.fits(ty) }
+    }
+    fn at(c: Column, i: u64) -> Option<T> fails { Error } {
+        match c.ty.kind {
+            .Nullable => if c.is_null(i) { .None } else { .Some(T.at(c.kids[0u64], i)?) },
+            .LowCardinality => {
+                let k: u64 = c.key_at(i)
+                if k == 0u64 { .None } else { .Some(T.at(c.kids[0u64], k)?) }
+            }
+            _ => .Some(T.at(c, i)?),
+        }
+    }
+}
+
+/// `Array`. A `Map` reads as a list of pairs.
+impl<T: Cell> Cell for Vec<T> {
+    fn fits(ty: Type) -> bool { ty.kind is .Array && cell_fits<T>(ty.kids[0u64]) }
+    fn at(c: Column, i: u64) -> Vec<T> fails { Error } {
+        let (from, to) = c.range_at(i)
+        let out: Vec<T> = Vec.with_capacity<T>(to - from)
+        for j in from..to { out.push(cell_at<T>(c.kids[0u64], j)?) }
+        out
+    }
+}
+
+impl<A: Cell, B: Cell> Cell for (A, B) {
+    fn fits(ty: Type) -> bool {
+        ty.kind is .Tuple && ty.kids.len() == 2u64 && cell_fits<A>(ty.kids[0u64]) && cell_fits<B>(ty.kids[1u64])
+    }
+    fn at(c: Column, i: u64) -> (A, B) fails { Error } { (cell_at<A>(c.kids[0u64], i)?, cell_at<B>(c.kids[1u64], i)?) }
+}
+
+impl<A: Cell, B: Cell, C: Cell> Cell for (A, B, C) {
+    fn fits(ty: Type) -> bool {
+        ty.kind is .Tuple && ty.kids.len() == 3u64 && cell_fits<A>(ty.kids[0u64]) && cell_fits<B>(ty.kids[1u64]) && cell_fits<C>(ty.kids[2u64])
+    }
+    fn at(c: Column, i: u64) -> (A, B, C) fails { Error } {
+        (cell_at<A>(c.kids[0u64], i)?, cell_at<B>(c.kids[1u64], i)?, cell_at<C>(c.kids[2u64], i)?)
+    }
+}
+
+/// Writes the `Row` impl for `@derive(slaughter.Row)`.
+@budget(max_steps: 500000)
+pub fn derive_row(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { build_row(s)? } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+priv fn build_row(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let fields: Vec<std.meta.Field> = match info.shape {
+        std.meta.DefShape.Struct { linear: false, fields } => fields,
+        _ => fail std.meta.Refused { field: "", reason: "slaughter.Row needs a plain struct" },
+    }
+    if fields.len() == 0u64 || std.meta.is_positional(fields.view_of()) {
+        fail std.meta.Refused { field: "", reason: "slaughter.Row needs named fields" }
+    }
+    let find = std.meta.declared_use(s, "slaughter.internal.find")?
+    let read = std.meta.declared_use(s, "slaughter.internal.read")?
+    let b = std.meta.builder(s)
+    let p0: std.meta.Expr = std.meta.param(mut b, 0u32)
+    let p1: std.meta.Expr = std.meta.param(mut b, 1u32)
+    let p2: std.meta.Expr = std.meta.param(mut b, 2u32)
+    let binds: Vec<std.meta.Expr> = []
+    let inits: Vec<std.meta.FieldInit> = []
+    for i in 0u64..fields.len() {
+        let f = fields[i].clone()
+        let renamed: str = std.meta.attr_str(f.attrs, "column", "")?
+        let name: str = if renamed.len() > 0u64 { renamed } else { f.name.clone() }
+        binds.push(quote { $find::<$(f.ty)>($p0, $name)? })
+        let slot = std.meta.u64_lit(mut b, i)
+        inits.push(std.meta.FieldInit { name: f.name, value: quote { $read::<$(f.ty)>($p0, $p1, $slot, $p2)? } })
+    }
+    let bind: std.meta.Expr = quote { [..$binds] }
+    let from_row: std.meta.Expr = std.meta.quote_record(mut b, s.target, inits)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "bind", overflow: std.meta.OverflowMode.Default, body: bind },
+        std.meta.ImplFn { name: "from_row", overflow: std.meta.OverflowMode.Default, body: from_row },
+    ])
+}

@@ -1,0 +1,51 @@
+/// CityHash128 against values from the C++ copy ClickHouse ships.
+namespace slaughter
+
+priv const CITY_VECTORS: [(u64, u64, u64); 31] = [
+    (0u64, 0x3df09dfc64c09a2bu64, 0x3cb540c392e51e29u64),
+    (1u64, 0x8be55b379cce0e40u64, 0x05ab4744478b1cbau64),
+    (3u64, 0xeb932eee3e24bb6bu64, 0xffec5144a8fd549du64),
+    (4u64, 0x87b5fd1e0939603fu64, 0xd7cd69f836435d60u64),
+    (7u64, 0x3e2831dbd31dcf9fu64, 0x5959f5dd3c4b0acau64),
+    (8u64, 0xddce5210a6604339u64, 0x1db0cb571c6547acu64),
+    (9u64, 0x6733bb4625142280u64, 0xe0e4c614e20ae0ffu64),
+    (15u64, 0x3deb4efe3a036639u64, 0xe6b91e513856983eu64),
+    (16u64, 0xc71ce956412e6208u64, 0xd78fd03ee23f6969u64),
+    (17u64, 0x387668c55785256au64, 0x3588b9f6db217cebu64),
+    (24u64, 0xbf4b913233a678d3u64, 0xcda38c8b92d287b2u64),
+    (31u64, 0xc5295119c1ec1d6fu64, 0x69f361c823b51986u64),
+    (32u64, 0x06ce684fd8f221eeu64, 0xc97c13d7b11dfdccu64),
+    (33u64, 0xca54db3fe1aadca1u64, 0x0a692b532a038d96u64),
+    (47u64, 0xdef27e51c30429dfu64, 0x952c912a50b7e249u64),
+    (48u64, 0x5f319761f9736c9eu64, 0x5ed3696557541ac3u64),
+    (100u64, 0xf826a20cd533917cu64, 0x523f7ce64b417977u64),
+    (127u64, 0xc6f60b05f10f3f75u64, 0x863bd149bed3f20du64),
+    (128u64, 0x5aa2a80bbafacd71u64, 0x4277e9cafa3045f3u64),
+    (143u64, 0xa1d78dfcccdd8435u64, 0x397c00cee5d98ad7u64),
+    (144u64, 0x692190918ec24dacu64, 0xad8d0c4e790929d9u64),
+    (145u64, 0x70df6d2d05754efbu64, 0xc5a0a9b7c7fd628cu64),
+    (160u64, 0x1a0c79f769e47d08u64, 0x547f9619f7087d3au64),
+    (200u64, 0x61d2cc85436ff950u64, 0x61673a1770cfc356u64),
+    (271u64, 0x191a1ef5715de48du64, 0x818b1cfe765f57c1u64),
+    (272u64, 0x21204a86cf4bc0a6u64, 0x836fcaa84a3b6421u64),
+    (273u64, 0x68f9352d381cada2u64, 0xd6985ce3e465917au64),
+    (300u64, 0xb218c85c43b6ac10u64, 0xdf9e50cc0630fd2bu64),
+    (1000u64, 0x28e6948e967ccf1au64, 0x5b6799f642181b91u64),
+    (4096u64, 0x1cd5980452be6d6bu64, 0xdf0d592e5b4ff2bfu64),
+    (5000u64, 0xd3fcee3dd1863a8au64, 0x1dedb992d9c85a75u64),
+]
+
+@overflow(wrap)
+priv fn city_input() -> Vec<u8> {
+    let v: Vec<u8> = []
+    for i in 0u64..5000u64 { v.push((((i * 131u64 + 7u64) ^ (i >> 3u64)) & 255u64).to_u8()) }
+    v
+}
+
+test "city128 matches the reference at every length class" {
+    let all: Vec<u8> = city_input()
+    for (n, lo, hi) in CITY_VECTORS {
+        let (a, b) = city128(all.view_of()[0u64..n])
+        assert a == lo && b == hi
+    }
+}

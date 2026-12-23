@@ -1,0 +1,419 @@
+/// Socket buffering, compressed frames and wire primitives.
+namespace slaughter
+
+priv const READ_CHUNK: u64 = 131_072u64
+/// The host services an open connection uses.
+pub bundle Sockets = { std.sys.Net, std.sys.Poll }
+/// What connecting needs on top: name lookup, a deadline, and keys and roots for TLS.
+pub bundle Dial = { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+
+/// Reads at least this large go straight into the column instead of through the buffer.
+priv const DIRECT_READ: u64 = 65_536u64
+/// Upper bound on any length the server sends, so a corrupt stream cannot ask for absurd memory.
+priv const MAX_LEN: u64 = 1_073_741_824u64
+/// Largest compressed frame accepted, and the size inserts are cut into.
+priv const MAX_FRAME: u64 = 134_217_728u64
+priv const SEND_FRAME: u64 = 1_048_576u64
+/// Checksum, then method, compressed size and plain size.
+priv const FRAME_HEAD: u64 = 25u64
+
+@derive(Show)
+pub enum Error {
+    /// The connection failed. It cannot be used again.
+    Io(str),
+    /// The server sent something that makes no sense. The connection cannot be used again.
+    Protocol(str),
+    Unsupported(str),
+    /// The caller misused the client, such as starting a query during another.
+    Usage(str),
+    /// ClickHouse reported an error. The connection can still be used.
+    Server { code: u32, name: str, message: str },
+}
+
+@derive(Copy, Eq, Show)
+priv enum State { Ready, Reading, Inserting, Broken }
+
+priv linear enum Link { Plain(std.os.Fd), Tls(tls.io.Stream) }
+
+pub linear struct Conn {
+    priv link: Link,
+    priv poll: std.sys.Poller,
+    priv events: Vec<std.sys.PollEvent>,
+    priv timeout_ns: Option<u64>,
+    /// What decoding reads: socket bytes, or decompressed ones while `packed`.
+    priv buf: std.bytes.Bytes,
+    /// Unread bytes are `buf[at..end]`.
+    priv at: u64,
+    priv end: u64,
+    /// The buffer not in use: decompression space normally, socket bytes while `packed`.
+    priv other: std.bytes.Bytes,
+    priv other_at: u64,
+    priv packed: bool,
+    priv tx: std.bytes.Bytes,
+    priv body: std.bytes.Bytes,
+    priv scratch: lz4.CompressScratch,
+    priv compress: bool,
+    priv state: State,
+    pub server: ServerInfo,
+}
+
+priv fn is_would_block(err: std.sys.IoError) -> bool {
+    if err.kind is .WouldBlock { return true }
+    if err.kind is .Other { code } { return code == std.os.EAGAIN }
+    false
+}
+
+/// Waits until the socket is ready, or fails once nothing has happened for the timeout.
+priv fn wait_ready(mut c: Conn, want: std.sys.Interest) needs { Sockets } fails { Error } {
+    try {
+        let token: std.sys.Token = std.sys.Token { raw: 1u64 }
+        match c.link {
+            .Plain(fd) => std.sys.Poll.modify_fd(mut c.poll, fd.borrow(), token, want)?,
+            .Tls(s) => std.sys.Poll.modify_fd(mut c.poll, s.borrow_fd(), token, want)?,
+        }
+        c.events.clear()
+        if std.sys.Poll.wait(mut c.poll, mut c.events, c.timeout_ns)? > 0u64 { return }
+    } catch { err => { if err.is_interrupted() { return }; fail Error.Io(std.text.show(err)) } }
+    fail Error.Io("timed out waiting for the server")
+}
+
+/// Reads whatever has arrived onto the end of `dst`, or nothing if that would block. Over TLS
+/// this is one record, so up to 16 KiB whatever `max` says.
+priv fn try_recv(mut c: Conn, mut dst: std.bytes.Bytes, max: u64) -> u64 needs { Sockets } fails { Error } {
+    if c.link is .Plain(fd) {
+        let n: u64 = try { std.sys.Net.recv_upto(fd, mut dst, max)? } catch {
+            err => if is_would_block(err) || err.is_interrupted() { return 0u64 } else { fail Error.Io(std.text.show(err)) }
+        }
+        if n == 0u64 { fail Error.Io("server closed the connection") }
+        return n
+    }
+    tls_moved(tls_read(mut c.link, mut dst))?
+}
+
+/// One TLS read. The stream is taken by value and handed back, so it leaves the link meanwhile.
+priv fn tls_read(mut l: Link, mut dst: std.bytes.Bytes) -> tls.io.Flow needs { Sockets } {
+    match move l {
+        .Plain(fd) => { l = .Plain(move fd); tls.io.Flow.Ended }
+        .Tls(s) => {
+            let (next, flow) = s.read(mut dst)
+            l = .Tls(move next)
+            flow
+        }
+    }
+}
+
+priv fn tls_write(mut l: Link, bytes: [u8]) -> tls.io.Flow needs { Sockets } {
+    match move l {
+        .Plain(fd) => { l = .Plain(move fd); tls.io.Flow.Ended }
+        .Tls(s) => {
+            let (next, flow) = s.write(bytes)
+            l = .Tls(move next)
+            flow
+        }
+    }
+}
+
+priv fn tls_moved(flow: tls.io.Flow) -> u64 fails { Error } {
+    match flow {
+        .Moved { n } => n,
+        .Blocked => 0u64,
+        .Ended => fail Error.Io("server closed the connection"),
+        .Failed { error } => fail Error.Io("TLS: ${std.text.show(error)}"),
+    }
+}
+
+/// Reads some bytes onto the end of `dst`.
+priv fn recv_into(mut c: Conn, mut dst: std.bytes.Bytes, max: u64) needs { Sockets } fails { Error } {
+    while try_recv(mut c, mut dst, max)? == 0u64 {
+        // A TLS key update may leave an answer to send before the server goes on.
+        let want: std.sys.Interest = std.sys.Interest.of(.Readable)
+        if c.link is .Tls(s) { if s.wants_write() { want = want.with(.Writable) } }
+        wait_ready(mut c, want)?
+    }
+}
+
+priv const LZ4_SLACK: u64 = 640u64
+
+/// Adds socket bytes or the next decompressed frame after the unread bytes.
+priv fn fill(mut c: Conn) needs { Sockets } fails { Error } {
+    if c.packed { return fill_frame(mut c)? }
+    c.buf.consume(c.at)
+    c.at = 0u64
+    let buf: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut c.buf, std.bytes.Bytes.new())
+    recv_into(mut c, mut buf, READ_CHUNK)?
+    c.buf = move buf
+    c.end = c.buf.len()
+}
+
+priv fn raw_ensure(mut c: Conn, n: u64) needs { Sockets } fails { Error } {
+    if c.other.len() - c.other_at >= n { return }
+    c.other.consume(c.other_at)
+    c.other_at = 0u64
+    let raw: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut c.other, std.bytes.Bytes.new())
+    while raw.len() < n {
+        recv_into(mut c, mut raw, std.num.max<u64>(READ_CHUNK, std.num.min<u64>(n - raw.len(), 4_194_304u64)))?
+    }
+    c.other = move raw
+}
+
+priv fn fill_frame(mut c: Conn) needs { Sockets } fails { Error } {
+    raw_ensure(mut c, FRAME_HEAD)?
+    let head: [u8] = c.other.view_of()[c.other_at..c.other_at + FRAME_HEAD]
+    let lo: u64 = std.bytes.load_u64_le(head, 0u64)
+    let hi: u64 = std.bytes.load_u64_le(head, 8u64)
+    let method: u8 = head[16u64]
+    let packed: u64 = std.bytes.load_u32_le(head, 17u64).to_u64()
+    let plain: u64 = std.bytes.load_u32_le(head, 21u64).to_u64()
+    if packed < 9u64 || packed > MAX_FRAME || plain > MAX_FRAME { fail Error.Protocol("bad compressed frame size") }
+    raw_ensure(mut c, 16u64 + packed)?
+    let left: u64 = c.end - c.at
+    if c.at > 0u64 && left > 0u64 { c.buf.copy_within(0u64, c.at, left) }
+    c.at = 0u64
+    c.end = left
+    let need: u64 = left + plain + LZ4_SLACK
+    if c.buf.len() < need { c.buf.resize(need, 0u8) }
+    let frame: [u8] = c.other.view_of()[c.other_at + 16u64..c.other_at + 16u64 + packed]
+    let (a, b) = city128(frame)
+    if a != lo || b != hi { fail Error.Protocol("compressed frame checksum mismatch") }
+    let src: [u8] = frame[9u64..packed]
+    if method == 0x82u8 {
+        let n: u64 = try { lz4.decompress_block_slice(src, mut c.buf.slice_mut(left, need))? } catch {
+            _ => fail Error.Protocol("corrupt LZ4 data")
+        }
+        if n != plain { fail Error.Protocol("LZ4 data has the wrong size") }
+    } else if method == 0x02u8 {
+        if src.len() != plain { fail Error.Protocol("bad uncompressed frame size") }
+        c.buf.copy_from_slice(left, src, 0u64, plain)
+    } else {
+        fail Error.Unsupported("compression method ${method}")
+    }
+    c.other_at = c.other_at + 16u64 + packed
+    c.end = left + plain
+}
+
+/// Swaps to or from the decompressed stream. Frames never span two blocks.
+priv fn set_packed(mut c: Conn, on: bool) fails { Error } {
+    if c.packed == on { return }
+    if !on && c.at != c.end { fail Error.Protocol("compressed block has trailing bytes") }
+    let next: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut c.other, std.bytes.Bytes.new())
+    c.other = std.mem.replace<std.bytes.Bytes>(mut c.buf, move next)
+    let next_at: u64 = c.other_at
+    c.other_at = c.at
+    c.at = if on { 0u64 } else { next_at }
+    c.end = if on { 0u64 } else { c.buf.len() }
+    c.packed = on
+}
+
+priv fn ensure(mut c: Conn, n: u64) needs { Sockets } fails { Error } {
+    if n > MAX_LEN { fail Error.Protocol("length ${n} exceeds the limit") }
+    while c.end - c.at < n { fill(mut c)? }
+}
+
+priv fn read_u8(mut c: Conn) -> u8 needs { Sockets } fails { Error } {
+    ensure(mut c, 1u64)?
+    let b: u8 = c.buf.view_of()[c.at]
+    c.at = c.at + 1u64
+    b
+}
+
+priv fn read_u32(mut c: Conn) -> u32 needs { Sockets } fails { Error } {
+    ensure(mut c, 4u64)?
+    let v: u32 = std.bytes.load_u32_le(c.buf.view_of(), c.at)
+    c.at = c.at + 4u64
+    v
+}
+
+priv fn read_u64(mut c: Conn) -> u64 needs { Sockets } fails { Error } {
+    ensure(mut c, 8u64)?
+    let v: u64 = std.bytes.load_u64_le(c.buf.view_of(), c.at)
+    c.at = c.at + 8u64
+    v
+}
+
+priv fn read_uvarint(mut c: Conn) -> u64 needs { Sockets } fails { Error } {
+    let v: u64 = 0u64
+    for i in 0u64..10u64 {
+        let b: u64 = read_u8(mut c)?.to_u64()
+        if i == 9u64 && b > 1u64 { fail Error.Protocol("varint overflows u64") }
+        v = v | ((b & 127u64) << (i * 7u64))
+        if b < 128u64 { return v }
+    }
+    fail Error.Protocol("varint is longer than 10 bytes")
+}
+
+priv fn read_str(mut c: Conn) -> str needs { Sockets } fails { Error } {
+    let n: u64 = read_uvarint(mut c)?
+    ensure(mut c, n)?
+    let s: str = std.text.from_utf8_lossy(c.buf.view_of()[c.at..c.at + n])
+    c.at = c.at + n
+    s
+}
+
+/// Appends exactly `n` bytes to `dst`, straight from the socket where that saves a copy.
+priv fn read_exact(mut c: Conn, mut dst: std.bytes.Bytes, n: u64) needs { Sockets } fails { Error } {
+    if n > MAX_LEN { fail Error.Protocol("length ${n} exceeds the limit") }
+    let left: u64 = n
+    while left > 0u64 {
+        let have: u64 = std.num.min<u64>(left, c.end - c.at)
+        if have > 0u64 {
+            dst.push_bytes(c.buf.view_of()[c.at..c.at + have])
+            c.at = c.at + have
+            left = left - have
+        } else if !c.packed && left >= DIRECT_READ {
+            // `left` is above the largest TLS record, so this cannot read past the value.
+            let was: u64 = dst.len()
+            recv_into(mut c, mut dst, std.num.min<u64>(left, 4_194_304u64))?
+            left = left - (dst.len() - was)
+        } else {
+            fill(mut c)?
+        }
+    }
+}
+
+/// Records the strings that lie fully inside `src`, whose first byte will land at `base` of the
+/// column. Returns how many there were and the bytes they take, or a length over the limit.
+priv fn scan_strings(src: [u8], base: u64, max: u64, mut spans: Vec<u64>) -> (u64, u64) fails { Error } {
+    let at: u64 = 0u64
+    let done: u64 = 0u64
+    while done < max && at < src.len() {
+        let n: u64 = src[at].to_u64()
+        let p: u64 = at + 1u64
+        if n >= 128u64 {
+            n = n & 127u64
+            let shift: u64 = 7u64
+            let more: bool = true
+            while more && p < src.len() {
+                let b: u64 = src[p].to_u64()
+                if shift > 28u64 { fail Error.Protocol("string is too long") }
+                n = n | ((b & 127u64) << shift)
+                shift = shift + 7u64
+                p = p + 1u64
+                more = b >= 128u64
+            }
+            if more { break }
+            if n > MAX_LEN { fail Error.Protocol("string is too long") }
+        }
+        if src.len() - p < n { break }
+        spans.push(((base + p) << 32u64) | n)
+        at = p + n
+        done = done + 1u64
+    }
+    (done, at)
+}
+
+priv fn read_strings(mut c: Conn, mut dst: std.bytes.Bytes, mut spans: Vec<u64>, rows: u64) needs { Sockets } fails { Error } {
+    let left: u64 = rows
+    while left > 0u64 {
+        let (n, used) = scan_strings(c.buf.view_of()[c.at..c.end], dst.len(), left, mut spans)?
+        if dst.len() + used > 0xffff_ffffu64 { fail Error.Unsupported("more than 4 GiB of strings in one block") }
+        dst.push_bytes(c.buf.view_of()[c.at..c.at + used])
+        c.at = c.at + used
+        left = left - n
+        if left > 0u64 {
+            if c.end - c.at > MAX_LEN { fail Error.Protocol("string is too long") }
+            fill(mut c)?
+        }
+    }
+}
+
+// Writing.
+
+priv fn put_uvarint(mut b: std.bytes.Bytes, v: u64) {
+    let x: u64 = v
+    while x >= 128u64 {
+        b.push_byte(((x & 127u64) | 128u64).to_u8())
+        x = x >> 7u64
+    }
+    b.push_byte(x.to_u8())
+}
+
+priv fn put_str(mut b: std.bytes.Bytes, s: str) {
+    put_uvarint(mut b, s.len())
+    b.push_str(s)
+}
+
+/// Sends some of `bytes`, or nothing if that would block.
+priv fn try_send(mut c: Conn, bytes: [u8]) -> u64 needs { Sockets } fails { Error } {
+    if c.link is .Plain(fd) {
+        return try { std.sys.Net.send_vectored2(fd, bytes, bytes[0u64..0u64])? } catch {
+            err => if is_would_block(err) || err.is_interrupted() { 0u64 } else { fail Error.Io(std.text.show(err)) }
+        }
+    }
+    tls_moved(tls_write(mut c.link, bytes))?
+}
+
+/// Whether the TLS stream still holds encrypted bytes after trying to send them.
+priv fn tls_pending(mut l: Link) -> bool needs { Sockets } fails { Error } {
+    match move l {
+        .Plain(fd) => { l = .Plain(move fd); false }
+        .Tls(s) => {
+            let done: tls.io.Flush = s.flush()
+            l = .Tls(move s)
+            match done {
+                .Done => false,
+                .Pending => true,
+                .Failed { error } => fail Error.Io("TLS: ${std.text.show(error)}"),
+            }
+        }
+    }
+}
+
+priv fn send_all(mut c: Conn, bytes: [u8]) needs { Sockets } fails { Error } {
+    let at: u64 = 0u64
+    while at < bytes.len() {
+        let n: u64 = try_send(mut c, bytes[at..std.num.min<u64>(bytes.len(), at + SEND_FRAME)])?
+        at = at + n
+        if n == 0u64 { wait_ready(mut c, std.sys.Interest.of(.Writable))? }
+    }
+    while tls_pending(mut c.link)? { wait_ready(mut c, std.sys.Interest.of(.Writable))? }
+}
+
+priv fn flush(mut c: Conn) needs { Sockets } fails { Error } {
+    if c.tx.len() == 0u64 { return }
+    let tx: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut c.tx, std.bytes.Bytes.new())
+    send_all(mut c, tx)?
+    tx.clear()
+    c.tx = move tx
+}
+
+/// Appends block bytes, sending them as they pile up. Large plain runs go out without a copy.
+priv fn put_body(mut c: Conn, bytes: [u8]) needs { Sockets } fails { Error } {
+    if !c.compress {
+        if bytes.len() >= DIRECT_READ {
+            flush(mut c)?
+            send_all(mut c, bytes)?
+        } else {
+            c.tx.push_bytes(bytes)
+            if c.tx.len() >= SEND_FRAME { flush(mut c)? }
+        }
+        return
+    }
+    let at: u64 = 0u64
+    while at < bytes.len() {
+        let n: u64 = std.num.min<u64>(bytes.len() - at, SEND_FRAME - c.body.len())
+        c.body.push_bytes(bytes[at..at + n])
+        at = at + n
+        if c.body.len() == SEND_FRAME { send_frame(mut c)? }
+    }
+}
+
+/// Compresses the pending block bytes into one frame and sends it.
+priv fn send_frame(mut c: Conn) needs { Sockets } fails { Error } {
+    if c.body.len() == 0u64 { return }
+    let start: u64 = c.tx.len()
+    let cap: u64 = start + FRAME_HEAD + lz4.compress_bound(c.body.len())
+    c.tx.resize(cap, 0u8)
+    let n: u64 = try {
+        lz4.compress_block_slice(c.body.view_of(), mut c.tx.slice_mut(start + FRAME_HEAD, cap), mut c.scratch)?
+    } catch { _ => fail Error.Usage("LZ4 compression failed") }
+    let end: u64 = start + FRAME_HEAD + n
+    c.tx.truncate(end)
+    c.tx.set(start + 16u64, 0x82u8)
+    c.tx.put_u32_le(start + 17u64, (n + 9u64).to_u32())
+    c.tx.put_u32_le(start + 21u64, c.body.len().to_u32())
+    let (lo, hi) = city128(c.tx.view_of()[start + 16u64..end])
+    c.tx.put_u64_le(start, lo)
+    c.tx.put_u64_le(start + 8u64, hi)
+    c.body.clear()
+    flush(mut c)?
+}

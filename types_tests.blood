@@ -1,0 +1,20 @@
+/// Type names, including the awkward ones.
+namespace slaughter
+
+priv fn bad_type(s: str) -> bool { try { let _ = Type.parse(s)?; false } catch { _ => true } }
+
+test "type names parse into layouts" {
+    let t: Type = Type.parse("Map(LowCardinality(String), Array(Nullable(Decimal(18, 3))))")?
+    assert t.kind == .Array && t.kids[0u64].kind == .Tuple
+    assert t.kids[0u64].kids[1u64].kids[0u64].kids[0u64].width == 8u64
+    assert Type.parse("Enum8('a, (b' = 1, 'it\\'s)' = 2)")?.width == 1u64
+    let named: Type = Type.parse("Tuple(id UInt64, `odd name(` Array(UInt8), DateTime64(3, 'UTC'))")?
+    assert named.kids.len() == 3u64 && named.kids[1u64].kind == .Array && named.kids[2u64].width == 8u64
+    assert Type.parse("LowCardinality(Nullable(String))")?.kids[0u64].kind == .String
+    for s in ["", "Array", "Array(", "Array()", "Array(UInt8", "Nope", "FixedString()", "FixedString(0)", "Map(UInt8)", "JSON"] {
+        assert bad_type(s)
+    }
+    let deep: str = "UInt8"
+    for _ in 0u64..100u64 { deep = "Array(${deep})" }
+    assert bad_type(deep)
+}

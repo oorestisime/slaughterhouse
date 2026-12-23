@@ -1,0 +1,46 @@
+/// Development tool: `slaughter rows|copy PORT plain|lz4|tls|tls-lz4 SQL [INSERT SQL]`.
+/// `rows` prints a result in RowBinary, to compare with other clients. `copy` feeds a query's
+/// rows into an insert on a second connection. TLS trusts the PEM text in `SLAUGHTER_CA`.
+/// `CH_HOST`, `CH_DATABASE`, `CH_USER` and `CH_PASSWORD` point it at another server.
+namespace dev
+
+priv fn tool(args: Vec<str>) needs { slaughter.Dial, std.sys.Stdio, std.sys.Env } fails { slaughter.Error } {
+    let port: u16 = try { std.num.parse_u64(args[1u64])?.to_u16() } catch { _ => fail slaughter.Error.Usage("bad port") }
+    let mode: str = args[2u64]
+    let cfg: slaughter.Config = slaughter.Config {
+        host: std.sys.Env.var("CH_HOST") ?? "localhost", port, database: std.sys.Env.var("CH_DATABASE") ?? "default",
+        user: std.sys.Env.var("CH_USER") ?? "default", password: std.sys.Env.var("CH_PASSWORD") ?? "", compress: mode.ends_with("lz4"), tls: mode.starts_with("tls"),
+        ca_pem: std.sys.Env.var("SLAUGHTER_CA") ?? "", timeout_ms: 3_000u64,
+    }
+    let c: slaughter.Conn = slaughter.Conn.open(cfg)?
+    defer c.close()
+    let b: slaughter.Block = slaughter.Block.new()
+    if args[0u64] == "rows" {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        c.query(args[3u64])?
+        while c.next(mut b)? {
+            out.clear()
+            for r in 0u64..b.rows { for col in b.columns { col.row_binary(r, mut out) } }
+            try { std.sys.Stdio.write_out(out)? } catch { err => fail slaughter.Error.Io(std.text.show(err)) }
+        }
+        return
+    }
+    let into: slaughter.Conn = slaughter.Conn.open(cfg)?
+    defer into.close()
+    let shape: slaughter.Block = slaughter.Block.new()
+    into.insert(args[4u64], mut shape)?
+    c.query(args[3u64])?
+    while c.next(mut b)? { into.send(b)? }
+    into.finish()?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: Vec<str> = std.os.args()
+        if args.len() < 4u64 {
+            std.sys.Stdio.eprintln("usage: slaughter rows|copy PORT plain|lz4|tls|tls-lz4 SQL [INSERT SQL]")
+            return 2u8
+        }
+        try { tool(args)?; 0u8 } catch { err => { std.sys.Stdio.eprintln(std.text.show(err)); 1u8 } }
+    }
+}

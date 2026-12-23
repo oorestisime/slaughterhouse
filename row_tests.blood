@@ -1,0 +1,71 @@
+namespace slaughter
+
+@derive(Eq, Show, slaughter.Row)
+priv struct Sample {
+    id: u64,
+    @slaughter.Row(column: "full name")
+    name: str,
+    score: Option<f64>,
+    tag: str,
+    kind: Option<str>,
+    tags: Vec<str>,
+    pairs: Vec<(str, u64)>,
+}
+
+test "rows: a struct is filled by column name" {
+    let b: Block = Block { rows: 2u64, columns: [
+        Column.new("unused", "UInt8")?, Column.new("pairs", "Map(String, UInt64)")?,
+        Column.new("tags", "Array(LowCardinality(String))")?, Column.new("tag", "LowCardinality(String)")?,
+        Column.new("kind", "LowCardinality(Nullable(String))")?, Column.new("score", "Nullable(Float64)")?,
+        Column.new("full name", "String")?, Column.new("id", "SimpleAggregateFunction(max, UInt64)")?,
+    ] }
+    b.columns[1u64].child_mut(0u64) { mut p => {
+        p.child_mut(0u64) { mut k => k.push_str("k") }
+        p.child_mut(1u64) { mut v => v.push_u64(9u64) }
+        p.rows = 1u64
+    } }
+    b.columns[2u64].child_mut(0u64) { mut v => { v.push_str("x"); v.push_str("y"); v.push_str("x") } }
+    b.columns[1u64].end_row(); b.columns[1u64].end_row()
+    b.columns[2u64].push_u64(1u64); b.columns[2u64].end_row()
+    for i in 0u64..2u64 {
+        b.columns[0u64].push_u8(0u8)
+        b.columns[3u64].push_str("t${i}")
+        b.columns[5u64].push_null_flag(i == 1u64)
+        b.columns[5u64].child_mut(0u64) { mut v => v.push_f64(1.5) }
+        b.columns[6u64].push_str("n${i}")
+        b.columns[7u64].push_u64(i + 10u64)
+    }
+    b.columns[4u64].push_str("k")
+    // Key 0 is null.
+    b.columns[4u64].push_u32(0u32)
+    let got: Vec<Sample> = b.decode<Sample>()?
+    assert got == [
+        Sample { id: 10u64, name: "n0", score: .Some(1.5), tag: "t0", kind: .Some("k"), tags: ["x"], pairs: [("k", 9u64)] },
+        Sample { id: 11u64, name: "n1", score: .None, tag: "t1", kind: .None, tags: ["y", "x"], pairs: [] },
+    ]
+}
+
+@derive(Eq, Show, slaughter.Row)
+priv struct One { v: u64 }
+@derive(Eq, Show, slaughter.Row)
+priv struct Text { v: str }
+
+priv fn why<T: Row>(name: str, ty: str) -> str {
+    try {
+        let c: Column = Column.new(name, ty)?
+        if ty == "String" { c.push_bytes(b"\xff") }
+        let n: u64 = c.rows
+        let _ = Block { rows: n, columns: [move c] }.decode<T>()?
+        "fine"
+    } catch { e => std.text.show(e) }
+}
+
+test "rows: a wrong struct is refused, never misread" {
+    assert why<One>("v", "UInt64") == "fine"
+    assert why<One>("w", "UInt64").contains("no column v")
+    for ty in ["UInt32", "Int64", "Nullable(UInt64)", "LowCardinality(Nullable(UInt64))", "Array(UInt64)", "DateTime64(3)"] {
+        assert why<One>("v", ty).contains("cannot hold")
+    }
+    assert why<Text>("v", "FixedString(4)").contains("cannot hold")
+    assert why<Text>("v", "String").contains("not UTF-8")
+}

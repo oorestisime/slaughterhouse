@@ -1,0 +1,147 @@
+/// ClickHouse type names, such as `Array(Nullable(String))`, parsed into a layout.
+namespace slaughter
+
+/// How a column is stored.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// `width` bytes per value, little-endian.
+    Fixed,
+    String,
+    /// One null flag per row, then every value of the only child.
+    Nullable,
+    /// Running end offsets, then the items as the only child. `Map` is an array of pairs.
+    Array,
+    /// Each child column in turn.
+    Tuple,
+    /// Dictionary in the only child, plus one key per row.
+    LowCardinality,
+}
+
+@derive(Eq, Show)
+pub struct Type {
+    pub kind: Kind,
+    pub width: u64,
+    /// The full name the server gave, such as `Nullable(DateTime64(3))`.
+    pub text: str,
+    /// The name without arguments, looking through `SimpleAggregateFunction` and other aliases.
+    pub name: str,
+    /// Whether key 0 of a `LowCardinality` column means null.
+    pub nullable: bool,
+    pub kids: Vec<Type>,
+}
+
+priv const MAX_TYPE_DEPTH: u64 = 32u64
+
+priv fn fixed_width(name: str) -> u64 {
+    match name {
+        "UInt8" | "Int8" | "Bool" | "Enum8" | "Nothing" => 1u64,
+        "UInt16" | "Int16" | "Date" | "Enum16" | "BFloat16" => 2u64,
+        "UInt32" | "Int32" | "Float32" | "Date32" | "DateTime" | "IPv4" | "Decimal32" | "Time" => 4u64,
+        "UInt64" | "Int64" | "Float64" | "DateTime64" | "Decimal64" | "Time64" => 8u64,
+        "UInt128" | "Int128" | "UUID" | "IPv6" | "Decimal128" => 16u64,
+        "UInt256" | "Int256" | "Decimal256" => 32u64,
+        _ => if name.starts_with("Interval") { 8u64 } else { 0u64 },
+    }
+}
+
+/// Splits `Name(a, b)` arguments on top-level commas, skipping quoted text.
+priv fn split_args(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: u64 = 0u64
+    let quote: u8 = 0u8
+    let from: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if quote != 0u8 {
+            if b == '\\' { i = i + 1u64 } else if b == quote { quote = 0u8 }
+        } else if b == '\'' || b == '`' { quote = b }
+        else if b == '(' { depth = depth + 1u64 }
+        else if b == ')' && depth > 0u64 { depth = depth - 1u64 }
+        else if b == ',' && depth == 0u64 {
+            out.push(s[from..i].trim())
+            from = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if from < s.len() { out.push(s[from..s.len()].trim()) }
+    out
+}
+
+/// Drops the element name from a named tuple field: `lat Float64` gives `Float64`.
+priv fn tuple_field_type(arg: str) -> str {
+    let i: u64 = 0u64
+    if arg.len() > 0u64 && arg.byte(0u64) == '`' {
+        i = 1u64
+        while i < arg.len() && arg.byte(i) != '`' { i = i + if arg.byte(i) == '\\' { 2u64 } else { 1u64 } }
+        i = i + 1u64
+    }
+    while i < arg.len() {
+        let b: u8 = arg.byte(i)
+        if b == '(' { return arg.clone() }
+        if b == ' ' { return arg[i + 1u64..arg.len()].trim() }
+        i = i + 1u64
+    }
+    arg.clone()
+}
+
+pub fn Type.parse(text: str) -> Type fails { Error } { parse_type(text, 0u64)? }
+
+priv fn parse_type(text: str, depth: u64) -> Type fails { Error } {
+    if depth > MAX_TYPE_DEPTH { fail Error.Unsupported("type is nested too deeply") }
+    let open: u64 = 0u64
+    while open < text.len() && text.byte(open) != '(' { open = open + 1u64 }
+    let name: str = text[0u64..open]
+    let args: Vec<str> = []
+    if open < text.len() {
+        if text.byte(text.len() - 1u64) != ')' { fail Error.Protocol("malformed type ${text}") }
+        args = split_args(text[open + 1u64..text.len() - 1u64])
+    }
+    let wrap: Option<Kind> = match name {
+        "Nullable" => .Some(.Nullable),
+        "Array" => .Some(.Array),
+        "LowCardinality" => .Some(.LowCardinality),
+        _ => .None,
+    }
+    if wrap is .Some(kind) {
+        if args.len() != 1u64 { fail Error.Protocol("malformed type ${text}") }
+        let kid: Type = parse_type(args[0u64], depth + 1u64)?
+        // Keys pick the null row, so the dictionary itself holds plain values.
+        let nullable: bool = kind is .LowCardinality && kid.kind is .Nullable
+        if nullable { kid = kid.kids[0u64].clone() }
+        return Type { kind, width: 0u64, text: text.clone(), name: name.clone(), nullable, kids: [move kid] }
+    }
+    if name == "Tuple" || name == "Map" {
+        let kids: Vec<Type> = []
+        for a in args { kids.push(parse_type(tuple_field_type(a), depth + 1u64)?) }
+        let pair: Type = Type { kind: .Tuple, width: 0u64, text: text.clone(), name: name.clone(), nullable: false, kids: move kids }
+        if name == "Tuple" { return pair }
+        if pair.kids.len() != 2u64 { fail Error.Protocol("malformed type ${text}") }
+        return Type { kind: .Array, width: 0u64, text: text.clone(), name: name.clone(), nullable: false, kids: [move pair] }
+    }
+    // Aliases for the geometric types.
+    let alias: str = match name {
+        "Point" => "Tuple(Float64, Float64)",
+        "Ring" | "LineString" | "MultiPoint" => "Array(Point)",
+        "Polygon" | "MultiLineString" => "Array(Ring)",
+        "MultiPolygon" => "Array(Polygon)",
+        "SimpleAggregateFunction" => if args.len() == 2u64 { args[1u64].clone() } else { "" },
+        _ => "",
+    }
+    if alias.len() > 0u64 {
+        let t: Type = parse_type(alias, depth + 1u64)?
+        t.text = text.clone()
+        return t
+    }
+    if name == "String" { return Type { kind: .String, width: 0u64, text: text.clone(), name: name.clone(), nullable: false, kids: [] } }
+    let width: u64 = fixed_width(name)
+    if name == "FixedString" || name == "Decimal" {
+        if args.len() == 0u64 { fail Error.Protocol("malformed type ${text}") }
+        let n: u64 = std.num.parse_u64(args[0u64]) ?? 0u64
+        width = if name == "FixedString" { n }
+            else if n <= 9u64 { 4u64 } else if n <= 18u64 { 8u64 } else if n <= 38u64 { 16u64 } else { 32u64 }
+        if n == 0u64 || width > 16_777_216u64 { fail Error.Protocol("malformed type ${text}") }
+    }
+    if width == 0u64 { fail Error.Unsupported("column type ${text}") }
+    Type { kind: .Fixed, width, text: text.clone(), name: name.clone(), nullable: false, kids: [] }
+}

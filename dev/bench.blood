@@ -1,0 +1,124 @@
+/// Slaughterhouse's entry in the benchmark. See `bench/WORKLOADS.md`.
+namespace dev.bench
+
+@inline(always) @overflow(wrap)
+priv fn str_sum(s: [u8]) -> u64 { if s.len() == 0u64 { 0u64 } else { s.len() * 31u64 + s[0u64].to_u64() } }
+
+/// Adds up rows `from..to` of a column.
+@overflow(wrap)
+priv fn sum(c: slaughter.Column, from: u64, to: u64) -> u64 {
+    let t: u64 = 0u64
+    match c.ty.kind {
+        .Fixed => {
+            let raw: [u8] = c.raw()
+            match c.ty.text {
+                "Int32" => for i in from..to { t = t + std.i64.cast_unsigned(c.i32_at(i).to_i64()) },
+                _ => match c.ty.width {
+                    1u64 => for i in from..to { t = t + raw[i].to_u64() },
+                    2u64 => for i in from..to { t = t + std.bytes.load_u16_le(raw, i * 2u64).to_u64() },
+                    4u64 => for i in from..to { t = t + std.bytes.load_u32_le(raw, i * 4u64).to_u64() },
+                    8u64 => for i in from..to { t = t + std.bytes.load_u64_le(raw, i * 8u64) },
+                    _ => for i in from * 2u64..to * 2u64 { t = t + std.bytes.load_u64_le(raw, i * 8u64) },
+                }
+            }
+        }
+        .String => for i in from..to { t = t + str_sum(c.bytes_at(i)) },
+        .Nullable => {
+            let v: view slaughter.Column = c.child(0u64)
+            if v.ty.kind is .String {
+                for i in from..to { t = t + if c.is_null(i) { 1u64 } else { str_sum(v.bytes_at(i)) } }
+            } else {
+                for i in from..to { t = t + if c.is_null(i) { 1u64 } else { v.u64_at(i) } }
+            }
+        }
+        .LowCardinality => {
+            let v: view slaughter.Column = c.child(0u64)
+            for i in from..to { t = t + str_sum(v.bytes_at(c.key_at(i))) }
+        }
+        .Array => {
+            let v: view slaughter.Column = c.child(0u64)
+            for i in from..to {
+                let (a, b) = c.range_at(i)
+                t = t + (b - a) + sum(v, a, b)
+            }
+        }
+        .Tuple => {}
+    }
+    t
+}
+
+@overflow(wrap)
+priv fn read_all(mut c: slaughter.Conn, sql: str) -> (u64, u64) needs { slaughter.Sockets } fails { slaughter.Error } {
+    let b: slaughter.Block = slaughter.Block.new()
+    let rows: u64 = 0u64
+    let t: u64 = 0u64
+    c.query(sql)?
+    while c.next(mut b)? {
+        rows = rows + b.rows
+        for col in b.columns { t = t + sum(col, 0u64, b.rows) }
+    }
+    (rows, t)
+}
+
+priv fn write_all(mut c: slaughter.Conn, table: str, total: u64) -> (u64, u64) needs { slaughter.Sockets } fails { slaughter.Error } {
+    let b: slaughter.Block = slaughter.Block.new()
+    c.insert("INSERT INTO ${table} VALUES", mut b)?
+    let i: u64 = 0u64
+    let name: std.bytes.Bytes = std.bytes.Bytes.new()
+    while i < total {
+        for k in 0u64..4u64 { b.columns[k].clear() }
+        let end: u64 = std.num.min<u64>(total, i + 65_536u64)
+        b.rows = end - i
+        while i < end {
+            b.columns[0u64].push_u64(i)
+            b.columns[1u64].push_f64(i.to_f64() * 0.5)
+            name.clear()
+            name.push_str("user-")
+            name.push_u64(i)
+            b.columns[2u64].push_bytes(name)
+            b.columns[3u64].push_u32((1_700_000_000u64 + i).to_u32())
+            i = i + 1u64
+        }
+        c.send(b)?
+    }
+    c.finish()?
+    (total, 0u64)
+}
+
+priv fn run(args: Vec<str>) -> (u64, u64) needs { slaughter.Dial, std.sys.Env } fails { slaughter.Error } {
+    let port: u16 = try { std.num.parse_u64(args[0u64])?.to_u16() } catch { _ => fail slaughter.Error.Usage("bad port") }
+    let host: Option<str> = std.sys.Env.var("CH_HOST")
+    let db: str = std.sys.Env.var("CH_DATABASE") ?? "bench"
+    let total: u64 = std.num.parse_u64(std.sys.Env.var("BENCH_ROWS") ?? "") ?? 10_000_000u64
+    let pings: u64 = std.num.parse_u64(std.sys.Env.var("BENCH_PINGS") ?? "") ?? 5_000u64
+    let c: slaughter.Conn = slaughter.Conn.open(slaughter.Config {
+        port, tls: host is .Some(_), host: host ?? "127.0.0.1", compress: args[1u64] == "lz4",
+        user: std.sys.Env.var("CH_USER") ?? "default", password: std.sys.Env.var("CH_PASSWORD") ?? "",
+    })?
+    defer c.close()
+    match args[2u64] {
+        "ping" => {
+            let t: u64 = 0u64
+            for _ in 0u64..pings { t = t + read_all(mut c, "SELECT 1")?.1 }
+            (pings, t)
+        }
+        "insert" => write_all(mut c, "${db}.sink", total)?,
+        "insert_check" => write_all(mut c, "${db}.check", total)?,
+        _ => read_all(mut c, "SELECT * FROM ${db}.${args[2u64]} SETTINGS max_threads = 1")?,
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: Vec<str> = std.os.args()
+        if args.len() != 3u64 { return 2u8 }
+        try {
+            let (rows, t) = run(args)?
+            std.sys.Stdio.write_out("${rows} ${t}\n")?
+            0u8
+        } catch {
+            std.sys.IoError { .. } => 1u8,
+            _ => 1u8,
+        }
+    }
+}

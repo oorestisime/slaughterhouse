@@ -1,0 +1,225 @@
+/// Tests against the server from `scripts/server.sh start`. They fail if it is not running.
+namespace slaughter
+
+priv fn local(compress: bool) -> Conn needs { Dial } fails { Error } {
+    Conn.open(Config { port: 19_000u16, compress })?
+}
+
+priv fn code_of(e: Error) -> u32 { if e is .Server { code, .. } { code } else { 0u32 } }
+
+test "live: parameters are values, never SQL" {
+    provide { std.sys.Host } {
+        let c: Conn = local(false)?
+        defer c.close()
+        let nasty: str = "it's \\ a 'test'); DROP TABLE x; -- é"
+        c.query_with("SELECT {s:String} AS s, {n:UInt64} + 1 AS n, toUInt64(getSetting('max_threads')) AS t", Options {
+            id: "slaughter-param-test",
+            settings: [Pair { name: "max_threads", value: "3" }],
+            params: [Pair { name: "s", value: nasty.clone() }, Pair { name: "n", value: "41" }],
+        })?
+        let b: Block = Block.new()
+        assert c.next(mut b)?
+        assert std.text.from_utf8_lossy(b.columns[0u64].bytes_at(0u64)) == nasty
+        assert b.columns[1u64].u64_at(0u64) == 42u64
+        assert b.columns[2u64].u64_at(0u64) == 3u64
+        assert !c.next(mut b)?
+    }
+}
+
+test "live: the connection survives server errors and cancelling" {
+    provide { std.sys.Host } {
+        for compress in [false, true] {
+            let c: Conn = local(compress)?
+            defer c.close()
+            let b: Block = Block.new()
+            let code: u32 = try { c.exec("SELECT nope")?; 0u32 } catch { e => code_of(e) }
+            assert code == 47u32
+            c.query("SELECT throwIf(number = 3000000) FROM numbers(5000000)")?
+            code = try { while c.next(mut b)? {}; 0u32 } catch { e => code_of(e) }
+            assert code == 395u32
+            c.query("SELECT number FROM system.numbers")?
+            assert c.next(mut b)?
+            let busy: bool = try { c.query("SELECT 1")?; false } catch { e => e is .Usage(_) }
+            assert busy
+            c.cancel()?
+            c.query("SELECT 7::UInt8")?
+            assert c.next(mut b)?
+            assert b.columns[0u64].u8_at(0u64) == 7u8
+            assert !c.next(mut b)?
+        }
+    }
+}
+
+test "live: building rows for an insert" {
+    provide { std.sys.Host } {
+        for compress in [false, true] {
+            let c: Conn = local(compress)?
+            defer c.close()
+            c.exec("DROP TABLE IF EXISTS live_t")?
+            c.exec("CREATE TABLE live_t (id UInt64, s String, l LowCardinality(String), n Nullable(Int64), a Array(String)) ENGINE = Memory")?
+            let b: Block = Block.new()
+            c.insert("INSERT INTO live_t VALUES", mut b)?
+            for i in 0u64..1000u64 {
+                b.columns[0u64].push_u64(i)
+                b.columns[1u64].push_str("row ${i}")
+                b.columns[2u64].push_str("tag ${i % 5u64}")
+                b.columns[3u64].push_null_flag(i % 2u64 == 0u64)
+                b.columns[3u64].child_mut(0u64) { mut v => v.push_i64(0i64 - i.to_i64()) }
+                b.columns[4u64].child_mut(0u64) { mut v => for j in 0u64..i % 3u64 { v.push_str("${i}-${j}") } }
+                b.columns[4u64].end_row()
+                b.rows = b.rows + 1u64
+            }
+            c.send(b)?
+            // A column that is one row short must be refused before anything is sent.
+            b.columns[0u64].clear()
+            let refused: bool = try { c.send(b)?; false } catch { e => e is .Usage(_) }
+            assert refused
+            c.finish()?
+            let check: str = "SELECT count() = 1000 AND countIf(s != concat('row ', toString(id)) OR l != concat('tag ', toString(id % 5)) OR n IS DISTINCT FROM if(id % 2 = 0, NULL, -toInt64(id)) OR a != arrayMap(x -> concat(toString(id), '-', toString(x)), range(id % 3))) = 0 FROM live_t"
+            c.query(check)?
+            assert c.next(mut b)?
+            assert b.columns[0u64].u8_at(0u64) == 1u8
+            assert !c.next(mut b)?
+            c.exec("DROP TABLE live_t")?
+        }
+    }
+}
+
+/// `live_u` is defined in the server config.
+test "live: passwords" {
+    provide { std.sys.Host } {
+        let good: Conn = Conn.open(Config { port: 19_000u16, user: "live_u", password: "pa ss" })?
+        defer good.close()
+        good.exec("SELECT 1")?
+        let code: u32 = try {
+            let bad: Conn = Conn.open(Config { port: 19_000u16, user: "live_u", password: "no" })?
+            bad.close()
+            0u32
+        } catch { e => code_of(e) }
+        assert code == 516u32
+    }
+}
+
+priv fn secure(host: str, ca_pem: str) -> Conn needs { Dial } fails { Error } {
+    Conn.open(Config { host: host.clone(), port: 19_440u16, tls: true, ca_pem: ca_pem.clone() })?
+}
+
+test "live: TLS checks who the server is" {
+    provide { std.sys.Host } {
+        let ca: str = std.sys.Fs.read_text(".tmp/ch/ca.pem")?
+        let c: Conn = secure("localhost", ca)?
+        defer c.close()
+        c.exec("SELECT number, toString(number) FROM numbers(200000)")?
+        // The certificate is for `localhost`, and only the test CA vouches for it.
+        for (host, pem) in [("127.0.0.1", ca), ("localhost", "")] {
+            let why: str = try { secure(host, pem)?.close(); "connected" } catch { e => std.text.show(e) }
+            assert why.contains("Error.Cert")
+        }
+    }
+}
+
+test "live: hosts by name and IPv6, and a clear error for a bad one" {
+    provide { std.sys.Host } {
+        for host in ["localhost", "::1"] {
+            let c: Conn = Conn.open(Config { host: host.clone(), port: 19_000u16 })?
+            defer c.close()
+            c.exec("SELECT 1")?
+        }
+        let why: str = try { Conn.open(Config { host: "no-such-host.invalid" })?.close(); "" } catch { e => std.text.show(e) }
+        assert why.contains("cannot look up no-such-host.invalid")
+    }
+}
+
+@derive(slaughter.Row)
+priv struct Reading { id: u64, name: str, at: u32, score: Option<f64>, tags: Vec<str>, by_kind: Vec<(str, u64)>, uuid: std.bytes.Bytes }
+
+test "live: query into structs" {
+    provide { std.sys.Host } {
+        let c: Conn = local(true)?
+        defer c.close()
+        let got: Vec<Reading> = c.rows_with<Reading>("SELECT number AS id, concat({p:String}, toString(number)) AS name, toDateTime(number) AS at, if(number % 2 = 0, NULL, number / 2) AS score, arrayMap(x -> toLowCardinality(toString(x)), range(number % 4)) AS tags, map('a', number) AS by_kind, toUUID('00000000-0000-0001-0000-000000000002') AS uuid FROM numbers(200000) ORDER BY number", Options {
+            params: [Pair { name: "p", value: "n" }],
+        })?
+        assert got.len() == 200_000u64
+        for i in [0u64, 3u64, 199_999u64] {
+            let r: view Reading = got[i]
+            assert r.id == i && r.name == "n${i}" && r.at.to_u64() == i && r.tags.len() == i % 4u64
+            assert r.by_kind == [("a", i)]
+            assert if r.score is .Some(s) { s == i.to_f64() / 2.0 } else { i % 2u64 == 0u64 }
+            assert std.bytes.load_u64_le(r.uuid.view_of(), 0u64) == 1u64
+        }
+        // A struct that does not fit fails, and the connection is still good.
+        let why: str = try { let _ = c.rows<Reading>("SELECT number AS id FROM system.numbers")?; "" } catch { e => std.text.show(e) }
+        assert why.contains("no column name")
+        c.exec("SELECT 1")?
+    }
+}
+
+priv fn borrow_once(p: Pool, i: u64) -> u64 needs { Dial } fails { Error } {
+    let l: Lease = p.acquire()?
+    defer p.release(move l)
+    let got: Vec<One> = l.conn.rows<One>("SELECT ${i} + sleep(0.02)::UInt64 AS v")?
+    got[0u64].v
+}
+
+test "live: a pool shares a few connections between many tasks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p: Pool = Pool.new(PoolConfig { conn: Config { port: 19_000u16 }, size: 3u64 })?
+        defer p.close()
+        let jobs: Vec<u64> = []
+        for i in 0u64..30u64 { jobs.push(i) }
+        let got: Vec<u64> = std.tasks.par_map(jobs) { i => borrow_once(p, i) ?? 0u64 }
+        assert got == jobs
+        let s: pool.Stats = p.stats()
+        assert s.in_use == 0u64 && s.idle <= 3u64 && s.hits + s.misses == 30u64 && s.invalidated == 0u64
+    }
+}
+
+/// Starts `sql` on a borrowed connection, and gives it back mid-query if `drop` is set.
+priv fn lend(p: Pool, sql: str, drop: bool) needs { Dial } fails { Error } {
+    let l: Lease = p.acquire()?
+    defer p.release(move l)
+    if drop { l.conn.query(sql)? } else { l.conn.exec(sql)? }
+}
+
+test "live: a pool replaces broken connections and times out when full" {
+    provide { std.sys.Host } {
+        let p: Pool = Pool.new(PoolConfig { conn: Config { port: 19_000u16, user: "live_idle" }, size: 1u64, wait_ms: 100u64 })?
+        defer p.close()
+        let l: Lease = p.acquire()?
+        let why: str = try { lend(p, "SELECT 1", false)?; "" } catch { e => std.text.show(e) }
+        p.release(move l)
+        assert why.contains("no connection came free")
+        // The server hangs up on this user after a second, while the connection sits in the pool.
+        assert p.stats().misses == 1u64
+        std.sys.Clock.sleep(std.time.seconds(3))
+        lend(p, "SELECT 1", false)?
+        assert p.stats().misses == 2u64
+        // This one comes back in the middle of a query.
+        lend(p, "SELECT number FROM system.numbers", true)?
+        lend(p, "SELECT 1", false)?
+        assert p.stats().misses == 3u64
+    }
+}
+
+test "live: failed connections do not use up the pool" {
+    provide { std.sys.Host } {
+        let p: Pool = Pool.new(PoolConfig { conn: Config { port: 1u16 }, size: 1u64 })?
+        defer p.close()
+        for _ in 0u64..3u64 {
+            let why: str = try { lend(p, "SELECT 1", false)?; "" } catch { e => std.text.show(e) }
+            assert why.contains("cannot connect")
+        }
+        assert p.stats().in_use == 0u64
+    }
+}
+
+test "live: a pool reuses TLS connections" {
+    provide { std.sys.Host } {
+        let ca_pem: str = std.sys.Fs.read_text(".tmp/ch/ca.pem")?
+        let p: Pool = Pool.new(PoolConfig { conn: Config { host: "localhost", port: 19_440u16, tls: true, ca_pem } })?
+        defer p.close()
+        for _ in 0u64..5u64 { lend(p, "SELECT 1", false)? }
+        assert p.stats().misses == 1u64
+    }
+}
