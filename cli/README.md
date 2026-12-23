@@ -17,7 +17,14 @@ Built with [Slaughterhouse](..), the ClickHouse library in this repository.
 
 ## Install
 
-With [Blood 0.0.19](https://github.com/anomalyco/blood) on Linux or macOS:
+On Linux (x86-64), one file that needs nothing else:
+
+```sh
+curl -fL https://github.com/oorestisime/slaughterhouse/releases/latest/download/slaughter-linux-x86_64 -o ~/.local/bin/slaughter
+chmod +x ~/.local/bin/slaughter
+```
+
+Or build it, on Linux or macOS, with [Blood 0.0.19](https://github.com/anomalyco/blood):
 
 ```sh
 git clone https://github.com/oorestisime/slaughterhouse && cd slaughterhouse
