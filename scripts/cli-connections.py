@@ -178,13 +178,13 @@ refuses("tight stops queries that read more than 1 rows, and this view takes mor
 code, _, err = run("lim", f"INSERT INTO {ME}", data="".join(f"{i}\n" for i in range(5000)))
 check("insert with limits", code == 0 and theirs(f"SELECT count() FROM {ME}") == "6000\n", err)
 gives("", "lim", f"INSERT INTO {ME} VALUES (1 + 1)")
-refuses("lim stops queries at 50 MB. Filter more rows", "lim", "SELECT uniqExact(number) FROM numbers(100000000) SETTINGS max_rows_to_read = 0")
+refuses("lim stops queries at 50 MB. Filter more rows", "lim", "SELECT length(groupArray(number)) FROM numbers(50000000) SETTINGS max_rows_to_read = 0")
 refuses("prod stops queries that read more than 1,000,000 rows. ", "prod", "SELECT count() FROM numbers(3000000) WHERE number % 3 = 1")
 refuses("prod stops queries that read more than 1,000,000 rows. ", "prod", "-f", "parquet", "SELECT number FROM numbers(3000000)")
 refuses("prod stops queries after 2 s. ", "prod", "--set", "max_block_size=1", "SELECT sleepEachRow(1) FROM numbers(9)")
 refuses("prod is read-only, which keeps its limits as they are", "prod", "SELECT 1 SETTINGS max_memory_usage = 0")
 refuses("prod is read-only, so SQL cannot change settings", "prod", "SELECT 1 SETTINGS max_threads = 1")
-for sql, own in (("SELECT uniqExact(number) FROM numbers(100000000) SETTINGS max_rows_to_read = 0, max_memory_usage = 40000000", "lim stops"), ("SELECT number FROM numbers(1000) GROUP BY number SETTINGS max_rows_to_group_by = 9", "stops queries")):
+for sql, own in (("SELECT length(groupArray(number)) FROM numbers(50000000) SETTINGS max_rows_to_read = 0, max_memory_usage = 40000000", "lim stops"), ("SELECT number FROM numbers(1000) GROUP BY number SETTINGS max_rows_to_group_by = 9", "stops queries")):
     code, _, err = run("lim", sql)
     check("a limit that is not the connection's", code == 1 and own not in err, err)
 

@@ -69,8 +69,10 @@ check("escapes stay whole", all(re.fullmatch(r"\['a{%d}(\\\\)*…\(\+\d+ chars\)
 check("a long type", "chars)" in agent("SELECT CAST('a1', 'Enum16(" + ", ".join(f"\\'a{i}\\' = {i}" for i in range(500)) + ")') AS e")[0])
 
 # A few rows have room for long values, and one of several lines is plain text.
-ddl = run(["-f", "jsonl", "SHOW CREATE TABLE system.query_log"])[1]
-got = agent("SHOW CREATE TABLE system.query_log")
+DDL = "CREATE TEMPORARY TABLE d (" + ", ".join(f"column_{i} LowCardinality(String) COMMENT 'What is in column number {i}, in a few words'" for i in range(100)) + "); SHOW CREATE TEMPORARY TABLE d"
+ddl = run(["-f", "jsonl", DDL])[1]
+got = agent(DDL)
+got = got[next(i for i, l in enumerate(got) if l.startswith("statement")):]
 check("SHOW CREATE TABLE", got[0] == f"statement String, as {len(got) - 2} lines of plain text:" and json.loads(ddl)["statement"] == "\n".join(got[1:-1]) and "cut" not in got[-1], got[0])
 check("a long error", agent("SELECT repeat('it failed. ', 300) AS exception")[1] == "it failed. " * 300)
 doc = json.dumps({"a": ["x" * 50] * 100}, separators=(",", ":"))
