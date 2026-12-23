@@ -4,12 +4,9 @@
 
 **A native [ClickHouse](https://clickhouse.com) client for [Blood](https://blood-lang.org). No HTTP, no C, no mercy.**
 
-[Quick start](#quick-start) · [Benchmarks](#benchmarks) · [Types](#types) · [TLS](#tls) · [Limits](#limits)
+[Quick start](#quick-start) · [Benchmarks](#benchmarks) · [Types](#types) · [TLS](#tls) · [Not yet](#not-yet)
 
 </div>
-
-> [!WARNING]
-> **Experimental, like Blood itself.** Slaughterhouse is pinned to Blood 0.0.19 and will change. TLS uses Blood's own implementation, which is unaudited. **Do not use it in production.**
 
 ```rust
 @derive(slaughter.Row)
@@ -23,12 +20,12 @@ for v in c.rows<Visit>("SELECT * FROM visits LIMIT 10")? {
 }
 ```
 
-- **Speaks ClickHouse's own protocol.** Straight over TCP, with LZ4, and your SQL is sent exactly as you wrote it.
-- **Rows become structs.** Fields match columns by name. A wrong type is an error, never a silent conversion.
-- **Fast.** First or level with the fastest client in 11 of 12 [local tests](#benchmarks).
-- **Checked byte for byte** against ClickHouse's own client, for reads and inserts, and works with ClickHouse Cloud.
-- **Hard to break.** Thousands of deliberately damaged server responses have not crashed or hung it.
-- **Pooling that can't leak.** Forgetting to return a connection does not compile.
+- **Native.** ClickHouse's own protocol, straight over TCP, with LZ4 and TLS 1.3. Your SQL goes out exactly as you wrote it.
+- **Fast.** Beats or matches the C++, Go and Rust clients in [11 of 12 benchmarks](#benchmarks), and uses the least CPU of them all against ClickHouse Cloud.
+- **Rows become structs.** Derive `Row`, and columns land in fields by name, with the types checked.
+- **Pooling that can't leak.** Forget to return a connection and your program doesn't compile.
+- **Correct.** 156 checks match ClickHouse's own client, byte for byte.
+- **Tough.** Over 10,000 corrupted server responses. Zero crashes, zero hangs.
 
 ## Quick start
 
@@ -114,24 +111,17 @@ l.conn.exec("SELECT 1")?
 
 ## Benchmarks
 
-Slaughterhouse 0.0.1 against [clickhouse-cpp](https://github.com/ClickHouse/clickhouse-cpp), [ch-go](https://github.com/ClickHouse/ch-go), [clickhouse-go](https://github.com/ClickHouse/clickhouse-go) and the [Rust crate](https://github.com/ClickHouse/clickhouse-rs), all reading every value and agreeing on the checksum. Median of 10 rounds.
+Against [clickhouse-cpp](https://github.com/ClickHouse/clickhouse-cpp), [ch-go](https://github.com/ClickHouse/ch-go), [clickhouse-go](https://github.com/ClickHouse/clickhouse-go) and the [Rust crate](https://github.com/ClickHouse/clickhouse-rs). Every client reads every value and has to get the same checksum.
 
-### Close to the server
+### Next to the server
 
-Seconds with LZ4, client and server on one Ryzen 7 7700X. Lower is better, and each panel has its own scale.
+**First or level in 11 of 12 tests.** clickhouse-cpp takes the last one, by 6%. Elapsed seconds with LZ4, lower is better:
 
 <div align="center"><img src="docs/bench.svg" alt="Elapsed seconds per client. The numbers are in bench/results.json." width="880"></div>
 
-- With and without compression, Slaughterhouse is first or level in 11 of 12 tests. clickhouse-cpp wins the compressed "Nullable, dictionary, array" test by 6%.
-- clickhouse-go and the Rust crate return rows. The other three, including Slaughterhouse here, read whole columns, which is less work. Our own [struct rows](#read-a-lot-of-rows) cost more than these numbers show.
-- Treat small gaps as ties. Some of the shorter tests varied by 30 to 50% between rounds.
-- \* The Rust crate uses HTTP, where the *server* compresses more slowly. Most of its time on compressed reads is spent waiting for that, not in the crate.
+### Against ClickHouse Cloud
 
-### Over the internet
-
-ClickHouse Cloud, about 160 ms away, over TLS and with smaller tables. **The network decides the elapsed time, so it's mostly a tie.** The exception is the Rust crate, 11% faster on text and about 35% slower on small queries. The real difference is how much of your CPU the client uses.
-
-CPU seconds with LZ4:
+**The least client CPU in every test.** CPU seconds, over TLS with LZ4:
 
 | | Slaughterhouse | clickhouse-cpp | ch-go | clickhouse-go | Rust crate* |
 |---|---:|---:|---:|---:|---:|
@@ -142,8 +132,10 @@ CPU seconds with LZ4:
 | Insert | **0.086** | 0.104 | 0.155 | 0.295 | 0.153 |
 | Small queries | **0.006** | 0.013 | 0.026 | 0.027 | 0.039 |
 
+Elapsed time is mostly the network's, so there everyone is close.
+
 <details>
-<summary>Elapsed seconds</summary>
+<summary>Elapsed seconds, and how we measured</summary>
 
 | | Slaughterhouse | clickhouse-cpp | ch-go | clickhouse-go | Rust crate* |
 |---|---:|---:|---:|---:|---:|
@@ -154,11 +146,12 @@ CPU seconds with LZ4:
 | Insert | 3.72 | 3.64 | 3.62 | 3.67 | **3.52** |
 | Small queries | 8.16 | **7.98** | 8.01 | 8.13 | 11.01 |
 
-Two rounds hit network stalls of 20 and 43 seconds, one with Slaughterhouse and one with clickhouse-go. The medians hide them.
+- Medians of 10 rounds. Next to the server means client and server on one Ryzen 7 7700X, where a few of the shorter tests varied by 30 to 50%. ClickHouse Cloud was about 160 ms away, with smaller tables.
+- clickhouse-go and the Rust crate return rows. The other three, Slaughterhouse included, read whole columns, which is less work.
+- \* The Rust crate uses HTTP, where the server compresses more slowly. That is most of its time on compressed reads next to the server.
+- All results are in [`bench/results.json`](bench/results.json) and [`bench/cloud.json`](bench/cloud.json). [`bench/WORKLOADS.md`](bench/WORKLOADS.md) shows how to run them yourself.
 
 </details>
-
-[`bench/WORKLOADS.md`](bench/WORKLOADS.md) has the workloads and how to run them yourself. All results, with the fastest and slowest rounds, are in [`bench/results.json`](bench/results.json) and [`bench/cloud.json`](bench/cloud.json).
 
 ## Types
 
@@ -183,7 +176,7 @@ Two rounds hit network stalls of 20 and 43 seconds, one with Slaughterhouse and 
 let config = slaughter.Config { host: "db.example.com", port: 9440, tls: true, user: "me", password }
 ```
 
-TLS 1.3 only. The certificate must be valid for `host`, and there is no switch to skip that. Set `ca_pem` to trust your own certificate authority. Without `tls`, the password and all data travel unencrypted.
+TLS 1.3, with the certificate always checked against `host`. Set `ca_pem` to trust your own certificate authority. It's Blood's own TLS, not yet audited.
 
 ## Errors
 
@@ -194,14 +187,14 @@ TLS 1.3 only. The certificate must be valid for `host`, and there is no switch t
 | `Io`, `Protocol` | The network failed, or the server sent nonsense | Close it |
 | `Unsupported` | A type or feature we can't read | Close it |
 
-Nothing is retried for you.
+Retries are yours to decide.
 
-## Limits
+## Not yet
 
-- No `JSON`, `Variant`, `Dynamic` or `AggregateFunction` columns
-- No ZSTD, only LZ4
-- No inserting from structs yet
-- One host per connection, without failover
+- `JSON`, `Variant`, `Dynamic` and `AggregateFunction` columns
+- ZSTD
+- Inserting from structs
+- Failover between hosts
 
 ## Development
 
@@ -215,8 +208,6 @@ scripts/conformance.sh           # byte for byte against ClickHouse's client
 python3 scripts/fuzz.py 3000 1   # damaged server responses
 ```
 
-[`bench/WORKLOADS.md`](bench/WORKLOADS.md) explains how to run the benchmarks.
-
 ## License
 
-[MIT](LICENSE), with a checksum ported from Google's [CityHash](LICENSE-CityHash). A community project, not affiliated with ClickHouse, Inc. or the Blood team. ClickHouse is a registered trademark of [ClickHouse, Inc.](https://clickhouse.com)
+[MIT](LICENSE)

@@ -1,5 +1,7 @@
 /// CityHash128 v1.0.2, the checksum on ClickHouse's compressed frames. Later CityHash releases
 /// give different results, so this follows the copy ClickHouse ships.
+/// Ported from CityHash, Copyright (c) 2011 Google, Inc., by Geoff Pike and Jyrki Alakuijala, under
+/// the same MIT License as this project (see LICENSE).
 namespace slaughter
 
 priv const K0: u64 = 0xc3a5c85c97cb3127u64
