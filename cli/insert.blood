@@ -492,7 +492,7 @@ priv fn value_rows(s: str, ps: Vec<Piece>, width: u64) -> Vec<(u64, u64)> fails 
         if open.len() == 0 {
             if c == ',' && row > 0 && !comma { comma = true; continue }
             comma = false
-            if c != '(' { fail .Usage("after VALUES come rows such as (1, 'a'), not ${cut_to(visible(s[ps[i].from..std.num.min<u64>(s.len(), ps[i].from + 200)], false), 40)}") }
+            if c != '(' { fail .Usage("after VALUES come rows such as (1, 'a'), not ${cut_to(visible(s[ps[i].from..s.floor_char_boundary(std.num.min<u64>(s.len(), ps[i].from + 200))], false), 40)}") }
             open.push(')')
             from = i + 1
             row += 1
@@ -745,6 +745,7 @@ priv fn fits(digits: [u8], minus: bool, name: str) -> bool {
         "Int128" => "170141183460469231731687303715884105727", "UInt128" => "340282366920938463463374607431768211455",
         "Int256" => "57896044618658097711785492504343953926634992332820282019728792003956564819967",
         "UInt256" => "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+        _ if name.starts_with("Interval") => "9223372036854775807",
         _ => return n < 19,
     }
     if minus && name.starts_with("U") { return n == 0 }

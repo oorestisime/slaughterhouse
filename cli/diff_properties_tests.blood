@@ -1,5 +1,5 @@
 /// Properties of `slaughter diff` over made-up statements, written the way ClickHouse prints them.
-/// More trials: `blood test terminal_client -k prop: --seeds 100:1000`. Each seed is a run of its own.
+/// More trials: `blood test -k prop: --seeds 100:1000`. Each seed is a run of its own.
 namespace terminal_client
 
 /// Fails with all that is known, which a plain assert would cut short.

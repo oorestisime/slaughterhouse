@@ -401,18 +401,21 @@ priv fn put_scalar(p: Plan, c: slaughter.Column, i: u64, mut out: std.bytes.Byte
         .F32 => put_float(std.f32.from_bits(c.u32_at(i)).to_f64(), true, mut out),
         .BF16 => put_float(std.f32.from_bits(c.u16_at(i).to_u32() << 16).to_f64(), true, mut out),
         .Date => put_date(c.u16_at(i).to_i64(), mut out),
-        .Date32 => put_date(c.i32_at(i).to_i64(), mut out),
+        .Date32 => put_date(std.num.clamp<i64>(c.i32_at(i).to_i64(), FIRST_DAY, LAST_DAY), mut out),
         .DateTime => put_stamp(p, c.u32_at(i).to_i64(), 0, mut out),
         .DateTime64 => {
             let unit = pow10(p.scale)
             let v = c.i64_at(i)
             let secs = floor_div(v, unit)
-            put_stamp(p, secs, (v - secs * unit).to_u64(), mut out)
+            let ticks = v % unit
+            put_stamp(p, secs, (if ticks < 0 { ticks + unit } else { ticks }).to_u64(), mut out)
         }
         .Time | .Time64 => {
             let v: i64 = if p.leaf is .Time { c.i32_at(i).to_i64() } else { c.i64_at(i) }
-            if v < 0 { out.push_byte('-'); v = -v }
             let unit = pow10(p.scale)
+            // What is outside of 999:59:59 keeps its fraction.
+            v = std.num.clamp<i64>(v / unit, -3_599_999, 3_599_999) * unit + v % unit
+            if v < 0 { out.push_byte('-'); v = -v }
             let secs = (v / unit).to_u64()
             put_padded(secs / 3600, 2, mut out)
             put_minutes(secs, mut out)
@@ -587,6 +590,10 @@ priv fn put_float(v: f64, single: bool, mut out: std.bytes.Bytes) {
     }
 }
 
+/// 1900-01-01 and 2299-12-31. A server can send days outside of these, and writes them as the nearest.
+priv const FIRST_DAY: i64 = -25_567
+priv const LAST_DAY: i64 = 120_529
+
 /// `YYYY-MM-DD` for a number of days since 1970.
 priv fn put_date(days: i64, mut out: std.bytes.Bytes) {
     // Counts from 1 March of year 0, in eras of 400 years, so leap days come last.
@@ -606,10 +613,13 @@ priv fn put_date(days: i64, mut out: std.bytes.Bytes) {
 }
 
 priv fn put_stamp(p: Plan, secs: i64, ticks: u64, mut out: std.bytes.Bytes) {
-    let local = secs + match p.zone { .Some(z) => z.offset_at(secs).offset_secs.to_i64(), .None => 0 }
+    // What is far outside comes closer, but keeps its minutes.
+    let near = std.num.clamp<i64>(secs, -3_600_000_000, 10_440_000_000 + secs % 3600)
+    let local = near + match p.zone { .Some(z) => z.offset_at(near).offset_secs.to_i64(), .None => 0 }
     let days = floor_div(local, 86_400)
-    put_date(days, mut out)
     let s = (local - days * 86_400).to_u64()
+    if days < FIRST_DAY { days = FIRST_DAY; s = 0 } else if days > LAST_DAY { days = LAST_DAY; s = 82_800 + s % 3600 }
+    put_date(days, mut out)
     out.push_byte(' ')
     put_padded(s / 3600, 2, mut out)
     put_minutes(s, mut out)

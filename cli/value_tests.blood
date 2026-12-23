@@ -1,0 +1,44 @@
+namespace terminal_client
+
+/// A value of a type of one, two, four or eight bytes as text, in UTC.
+priv fn as_written(ty: str, v: i64) -> str needs { std.sys.Fs } fails { slaughter.Error } {
+    let c = slaughter.Column.new("a", ty)?
+    let raw = std.bytes.Bytes.new()
+    raw.push_u64_le(std.i64.cast_unsigned(v))
+    raw.truncate(c.ty.width)
+    c.push_raw(raw)
+    let out = std.bytes.Bytes.new()
+    put_cell(Plan.of(c.ty, "UTC")?, c, 0, .Plain, mut out)
+    out.into_str_lossy()
+}
+
+test "dates and times outside of what ClickHouse knows are written as it writes them" {
+    provide { std.sys.Host } {
+        let cases: Vec<(str, i64, str)> = [
+            ("Date32", -25_567, "1900-01-01"), ("Date32", -25_568, "1900-01-01"), ("Date32", -3_000_000, "1900-01-01"),
+            ("Date32", 120_529, "2299-12-31"), ("Date32", 120_530, "2299-12-31"),
+            ("DateTime64(0)", -2_208_988_801, "1900-01-01 00:00:00"), ("DateTime64(3)", -3_000_000_000_001, "1900-01-01 00:00:00.999"),
+            ("DateTime64(3)", std.i64.MIN, "1900-01-01 00:00:00.192"), ("DateTime64(0)", 10_413_791_999, "2299-12-31 23:59:59"),
+            ("DateTime64(0)", 20_000_000_000, "2299-12-31 23:33:20"), ("DateTime64(0)", std.i64.MAX, "2299-12-31 23:30:07"),
+            ("Time", 2_147_483_647, "999:59:59"), ("Time64(6)", std.i64.MIN, "-999:59:59.775808"), ("Time64(0)", std.i64.MIN, "-999:59:59"),
+            ("Time64(3)", 3_599_999_700, "999:59:59.700"), ("Time64(3)", 5_000_000_700, "999:59:59.700"), ("Time64(3)", -500, "-00:00:00.500"),
+        ]
+        for (ty, v, text) in cases { assert as_written(ty, v)? == text }
+    }
+}
+
+test "intervals are as large as an Int64" {
+    assert fits(b"9223372036854775807", false, "IntervalDay")
+    assert fits(b"9223372036854775808", true, "IntervalDay")
+    assert !fits(b"9223372036854775808", false, "IntervalDay")
+}
+
+test "what is cut for the screen is cut between characters" {
+    let bad = "1${"é".repeat(150)}"
+    let why = try { value_rows(bad, solid(bad), 1)?; "" } catch { e => explain(e, "") }
+    assert why.contains("not 1")
+    let long = "(1) x${"é".repeat(150)}"
+    let said = try { value_rows(long, solid(long), 1)?; "" } catch { e => explain(e, "") }
+    assert said.contains("not xé")
+    assert shown("'password é") == "'…é"
+}

@@ -153,7 +153,7 @@ priv fn shown_in(text: str, all: bool) -> str {
             if hide is .Some(k) {
                 if k + 1 < word.len() {
                     out.push_str(text[done..ps[i].from])
-                    out.push_str("${word[0..k]}…${word[word.len() - 1..word.len()]}")
+                    out.push_str("${word[0..word.floor_char_boundary(k)]}…${word[word.floor_char_boundary(word.len() - 1)..word.len()]}")
                     done = ps[i].to
                 }
             }

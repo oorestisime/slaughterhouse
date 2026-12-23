@@ -1,0 +1,253 @@
+/// Properties of values as text, over made-up types and values: what is printed reads back the same.
+namespace terminal_client
+
+priv const SIMPLE: str = "UInt8|Int8|Int16|UInt16|Int32|UInt64|Int64|UInt128|Int256|Float32|Float64|BFloat16|Bool|Decimal(9, 3)|Decimal(18, 18)|Decimal(38, 10)|Decimal(76, 0)|Date|Date32|DateTime|DateTime('Asia/Kolkata')|DateTime64(0)|DateTime64(3, 'America/New_York')|DateTime64(9)|Time|Time64(6)|UUID|IPv4|IPv6|IntervalDay|Enum8('it\\'s, (' = 1, 'b\\t=' = 2, '\\\\' = -1)|Enum16('a' = 1, 'é' = 2, 'q\"' = -1)|FixedString(5)|String|String"
+
+priv fn a_kind(mut t: std.Tape, deep: u64) -> str {
+    match t.pick(if deep == 0 { 5 } else { 9 }) {
+        0 | 1 | 2 => pick_of(mut t, SIMPLE),
+        3 => "Nullable(${pick_of(mut t, SIMPLE)})",
+        4 => pick_of(mut t, "LowCardinality(String)|LowCardinality(Nullable(String))"),
+        5 => "Array(${a_kind(mut t, deep - 1)})",
+        6 => "Map(${pick_of(mut t, "String|UInt64|Int8|Date|LowCardinality(String)|Enum8('it\\'s' = 1, 'b' = 2, 'c' = -1)")}, ${a_kind(mut t, deep - 1)})",
+        7 => "Tuple(${a_kind(mut t, deep - 1)}, ${a_kind(mut t, deep - 1)})",
+        _ => "Tuple(a ${a_kind(mut t, deep - 1)}, `it\\`s, (\"` ${a_kind(mut t, deep - 1)})",
+    }
+}
+
+priv fn a_word(mut t: std.Tape) -> str { if t.bool() { t.utf8(6) } else { pick_of(mut t, "|\\N| x |a\tb|a,b|\"q\"|it's|\\|\n|\r\n|NULL|nan|{}|[1]|\\'|a\\nb|0|true|1970|\u{feff}|a:b, c") } }
+
+/// Takes a child out to fill it, as `child_mut` cannot be used within itself.
+priv fn put_child(mut t: std.Tape, mut c: slaughter.Column, i: u64, wild: bool) fails { slaughter.Error } {
+    let k = slaughter.Column.new("", "UInt8")?
+    c.child_mut(i) { mut x => std.mem.swap(mut x, mut k) }
+    put_made(mut t, mut k, wild)?
+    c.child_mut(i) { mut x => std.mem.swap(mut x, mut k) }
+}
+
+/// Appends a value. A `wild` one is any bytes that fit, else it is one that ClickHouse has.
+priv fn put_made(mut t: std.Tape, mut c: slaughter.Column, wild: bool) fails { slaughter.Error } {
+    let w = c.ty.width
+    match c.ty.kind {
+        .Fixed => {
+            let edge = t.pick(6)
+            let v = std.bytes.Bytes.new()
+            for i in 0..w { v.push_byte(match edge { 0 => 0, 1 => 255, 2 => if i + 1 == w { 128 } else { 0 }, 3 => if i + 1 == w { 127 } else { 255 }, _ => t.draw<u8>() }) }
+            if !wild {
+                let args = type_args(c.ty.text)
+                let unit: i64 = if c.ty.name == "DateTime64" || c.ty.name == "Time64" { pow10(number(args[0])) } else { 1 }
+                let range: (i64, i64) = match c.ty.name {
+                    "Bool" => (0, 1), "Enum8" | "Enum16" => (0, 2), "Date32" => (-25_567, 120_529), "Time" | "Time64" => (-3_599_999, 3_599_999),
+                    "DateTime64" => if unit == 1_000_000_000 { (-2_208_800_000, 9_223_000_000) } else { (-2_208_800_000, 10_413_600_000) },
+                    "Float32" | "Float64" | "BFloat16" | "Decimal" => (0, 0), _ => (0, -1),
+                }
+                if range.1 >= range.0 {
+                    let n = t.int_span(range.0, range.1) * unit + t.int_span(0, unit - 1)
+                    v.clear()
+                    match c.ty.name {
+                        "Enum8" | "Enum16" => { let one = [1i64, 2, -1][n.to_u64()]; for i in 0..w { v.push_byte(if one < 0 { 255 } else if i == 0 { one.to_u8() } else { 0 }) } }
+                        "Float32" => v.push_u32_le((t.int_span(-99_999, 99_999).to_f64() / pow10(t.pick(12)).to_f64()).to_f32().to_bits()),
+                        "Float64" => v.push_u64_le((t.int_span(-9_999_999_999, 9_999_999_999).to_f64() * (if t.bool() { 1e15 } else { 1.0 }) / pow10(t.pick(18)).to_f64()).to_bits()),
+                        "BFloat16" => v.push_u16_le(t.uint_span(0, 0x7f7f).to_u16()),
+                        "Decimal" => { let x = t.int_span(-99_999_999, 99_999_999); for i in 0..w { v.push_byte(if i < 8 { ((std.i64.cast_unsigned(x) >> (8 * i)) & 255).to_u8() } else if x < 0 { 255 } else { 0 }) } }
+                        _ => for i in 0..w { v.push_byte(((std.i64.cast_unsigned(n) >> (8 * i)) & 255).to_u8()) },
+                    }
+                }
+            }
+            c.push_raw(v)
+        }
+        .String => if t.pick(4) == 0 { c.push_bytes(t.bytes(5)) } else { c.push_str(a_word(mut t)) },
+        .Nullable => { c.push_null_flag(t.bool()); put_child(mut t, mut c, 0, wild)? }
+        .Array => { for _ in 0..t.pick(4) { put_child(mut t, mut c, 0, wild)? }; c.end_row() }
+        .Tuple => { for i in 0..c.ty.kids.len() { put_child(mut t, mut c, i, wild)? }; c.rows += 1 }
+        .LowCardinality => if c.ty.nullable && c.child(0).rows > 0 && t.bool() { c.push_u32(0) } else { c.push_str(a_word(mut t)) },
+    }
+}
+
+priv fn a_made_block(mut t: std.Tape, wild: bool) -> slaughter.Block fails { slaughter.Error } {
+    let b = slaughter.Block { rows: t.uint_span(1, 4), columns: [] }
+    for i in 0..t.uint_span(1, 3) {
+        let c = slaughter.Column.new(["a", "it's \"b\"\t", "é\\"][i], a_kind(mut t, 2))?
+        for _ in 0..b.rows { put_made(mut t, mut c, wild)? }
+        b.columns.push(move c)
+    }
+    b
+}
+
+priv fn printed(b: slaughter.Block, f: Format, width: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { slaughter.Error } {
+    let p = Printer { format: f, tty: width > 0, color: false, width }
+    let out = std.bytes.Bytes.new()
+    p.block(b, "Europe/Athens", mut out)?
+    p.end(mut out)
+    out
+}
+
+/// The rows as an insert takes them.
+priv fn sent_rows(b: slaughter.Block, f: Rows) -> std.bytes.Bytes needs { std.sys.Fs } fails { slaughter.Error } {
+    match f { .Csv => return printed(b, .Csv, 0)?, .Tsv => return printed(b, .Tsv, 0)?, .Json => return printed(b, .JsonLines, 0)?, _ => {} }
+    let out = std.bytes.Bytes.new()
+    for i in 0..b.rows {
+        out.push_str(if i > 0 { ", (" } else { "(" })
+        for k in 0..b.columns.len() {
+            let c = b.columns[k]
+            let p = Plan.of(c.ty, "Europe/Athens")?
+            let v = std.bytes.Bytes.new()
+            put_cell(p, c, i, .Plain, mut v)
+            if k > 0 { out.push_str(", ") }
+            out.push_str(if row_is_null(p, c, i) { "NULL" } else if is_simple(c.ty) { quote_text(text_from(v.view_of())) } else { text_from(v.view_of()) })
+        }
+        out.push_byte(')')
+    }
+    out
+}
+
+/// Reads rows as an insert does, up to what goes to the server. The bytes after `cut` come later.
+priv fn read_back(mut c: slaughter.Conn, like: slaughter.Block, f: Rows, text: std.bytes.Bytes, cut: u64) -> slaughter.Block needs { Shell } fails { slaughter.Error } {
+    let w = Writer { targets: [], block: slaughter.Block.new() }
+    for x in like.columns {
+        let base = base_name(x.ty)
+        let simple = is_simple(x.ty) && base != "JSON"
+        let words = base == "String" || base == "FixedString"
+        w.targets.push(Target { name: x.name.clone(), ty: x.ty.clone(), simple, nullable: is_nullable(x.ty), text: words, truth: base == "Bool" || words, map: has_map(x.ty), blank: if simple { let b = blank_of(bare(x.ty)); unquote(b) } else { blank_of(x.ty) }, base, fallback: "", flag: 0 })
+        w.block.columns.push(slaughter.Column.new(x.name, if simple { "Nullable(String)" } else { "String" })?)
+    }
+    let src = Source { text: std.bytes.Bytes.new(), piped: false }
+    // The source ends its text with a new line of its own.
+    if cut + 1 < text.len() { src.text.push_bytes(text.view_of()[cut..text.len() - 1]) }
+    let head = std.bytes.Bytes.new()
+    head.push_bytes(text.view_of()[0..if cut + 1 < text.len() { cut } else { text.len() }])
+    // Expressions are for the server to work out.
+    let worked: Vec<Option<std.bytes.Bytes>> = []
+    for _ in 0..99 { worked.push(.None) }
+    match f { .Csv => read_csv(mut c, mut w, move head, mut src, 0, 44)?, .Tsv => read_tsv(mut c, mut w, move head, mut src, 0)?, .Json => read_json(mut c, mut w, move head, mut src)?, .Values => read_values(mut c, mut w, text.view_of(), worked)? }
+    let out = slaughter.Block.new()
+    std.mem.swap(mut out, mut w.block)
+    out
+}
+
+/// A value as an insert should pass it on: its text, and maps as lists of pairs.
+priv fn wanted(p: Plan, c: slaughter.Column, i: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_cell(p, c, i, .Plain, mut out)
+    if !has_map(c.ty) { return out }
+    let pairs = std.bytes.Bytes.new()
+    maps_to_pairs(out.view_of(), mut pairs)
+    pairs
+}
+
+test "prop: values that are printed read back the same" (seed: u64) {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        // Nothing is ever sent.
+        let c = slaughter.Conn.dial(slaughter.Config { port: std.sys.Net.local_port(listener)? })?
+        defer c.close()
+        holds(verify.check(.{ name: "values", seed: seed * 100_000 + 1, trials: 300 }) { mut t =>
+            let f: Rows = [Rows.Csv, Rows.Tsv, Rows.Json, Rows.Values][t.pick(4)]
+            let why: str = try {
+                let a = a_made_block(mut t, false)?
+                let text = sent_rows(a, f)?
+                // JSON and statements hold only UTF-8.
+                t.assume(f is .Csv | .Tsv || a.columns.all({ x => all_utf8(x) }))
+                t.show("types", a.columns.map({ x => x.ty.text.clone() })); t.show("text", text_from(text.view_of()).replace("\n", "⏎"))
+                let b = read_back(mut c, a, f, text, t.pick(text.len() + 1))?
+                let bad: str = if b.rows == a.rows { "" } else { "${b.rows} rows" }
+                for k in 0..a.columns.len() {
+                    let p = Plan.of(a.columns[k].ty, "Europe/Athens")?
+                    for i in 0..std.num.min<u64>(a.rows, b.rows) {
+                        let x = b.columns[k]
+                        let simple = x.ty.kind is .Nullable
+                        let null = row_is_null(p, a.columns[k], i)
+                        let want = wanted(p, a.columns[k], i)
+                        if simple && x.is_null(i) != null { bad = "column ${k}, row ${i}: null or not" } else if !null {
+                            let got: [u8] = if simple { x.child(0).bytes_at(i) } else { x.bytes_at(i) }
+                            if got != want.view_of() && !(f is .Values && !simple && text_from(got) == blank_of(a.columns[k].ty)) { bad = "column ${k}, row ${i}: ${text_from(want.view_of())} became ${text_from(got)}" }
+                        }
+                    }
+                }
+                bad
+            } catch { e => explain(e, "") }
+            t.show("why", why)
+            why == ""
+        })
+    }
+}
+
+priv fn all_utf8(c: slaughter.Column) -> bool {
+    if c.ty.kids.len() == 0 && !(c.ty.kind is .String) && c.ty.name != "FixedString" { return true }
+    if c.ty.kids.len() == 0 { for i in 0..c.rows { if c.ty.kind is .String { if !std.bytes.is_valid_utf8(c.bytes_at(i)) { return false } } else if !std.bytes.is_valid_utf8(c.raw()[i * c.ty.width..(i + 1) * c.ty.width]) { return false } } }
+    for k in 0..c.ty.kids.len() { if !all_utf8(c.child(k)) { return false } }
+    true
+}
+
+test "prop: whatever a server sends can be printed" (seed: u64) {
+    provide { std.sys.Host } {
+        holds(verify.check(.{ name: "wild", seed: seed * 100_000 + 1, trials: 300 }) { mut t =>
+            let f: Format = [Format.Table, Format.Vertical, Format.Csv, Format.Tsv, Format.Json, Format.JsonLines, Format.Markdown, Format.Compact][t.pick(8)]
+            try { let a = a_made_block(mut t, true)?; printed(a, f, [0u64, 20, 80][t.pick(3)])?.len() > 0 } catch { _ => false }
+        })
+    }
+}
+
+/// Bytes with a few of them changed, gone, twice there, or cut off.
+priv fn broken(mut t: std.Tape, b: [u8]) -> std.bytes.Bytes {
+    let v = b.to_vec()
+    for _ in 0..t.uint_span(1, 5) {
+        let at = t.pick(v.len() + 1)
+        let to = std.num.min<u64>(v.len(), at + t.pick(4))
+        let rest = v[to..v.len()].to_vec()
+        v.truncate(at)
+        for x in std.bytes.of_str(pick_of(mut t, "||'|\"|`|\\|(|)|[|{|}|,|:|;|\n|\r|\t| |-|--|/*|*/|.|$$$$|$$a$$|\\u|\\x|0|9|e|é|\\N|FORMAT|SETTINGS|VALUES|x${"é".repeat(150)}")) { v.push(x) }
+        if t.pick(5) == 0 { v.push(t.draw<u8>()) }
+        if t.pick(12) > 0 { for x in rest { v.push(x) } }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(v)
+    out
+}
+
+/// All that comes of reading rows, or why they cannot be read.
+priv fn outcome(mut c: slaughter.Conn, like: slaughter.Block, f: Rows, text: std.bytes.Bytes, cut: u64) -> str needs { Shell } {
+    try {
+        let b = read_back(mut c, like, f, text, cut)?
+        let out = "${b.rows}"
+        for x in b.columns { for i in 0..b.rows { out = "${out} ${if x.is_null(i) { "null" } else { text_from(if x.ty.kind is .Nullable { x.child(0).bytes_at(i) } else { x.bytes_at(i) }) }}" } }
+        out
+    } catch { e => explain(e, "") }
+}
+
+test "prop: broken rows are an error or rows, the same however they arrive" (seed: u64) {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let c = slaughter.Conn.dial(slaughter.Config { port: std.sys.Net.local_port(listener)? })?
+        defer c.close()
+        holds(verify.check(.{ name: "broken", seed: seed * 100_000 + 1, trials: 300 }) { mut t =>
+            let f: Rows = [Rows.Csv, Rows.Tsv, Rows.Json, Rows.Values][t.pick(4)]
+            let a = try { a_made_block(mut t, false)? } catch { _ => return false }
+            let text = broken(mut t, (try { sent_rows(a, f)? } catch { _ => return false }).view_of())
+            text.push_byte('\n')
+            t.show("types", a.columns.map({ x => x.ty.text.clone() })); t.show("text", text_from(text.view_of()).replace("\n", "⏎"))
+            let whole = outcome(mut c, a, f, text, text.len())
+            let parts = outcome(mut c, a, f, text, t.pick(text.len()))
+            t.show("whole", whole); t.show("parts", parts)
+            whole == parts
+        })
+    }
+}
+
+test "prop: any text can be taken for SQL" (seed: u64) {
+    holds(verify.check(.{ name: "sql", seed: seed * 100_000 + 1, trials: 500 }) { mut t =>
+        let sql: str = if t.bool() { made_up(mut t) } else { pick_of(mut t, "INSERT INTO TABLE FUNCTION f('a', 1) (a, `b`) SETTINGS a = 1 VALUES (1, -2, 'x', [1, -1], {'a': 1}), (now(), NULL, DEFAULT, 1, 1)|INSERT INTO a.b (a) SETTINGS x = 1, y = 'z' FORMAT CSV SETTINGS q = 2;|SELECT 1 SETTINGS a = -1, b = 'x' FORMAT JSON; SET x = 1; SELECT $$a$$ ; $$a$$ /* /* */ */ INTO OUTFILE 'x' -- a|[prod]\nhost = \"a\\n\"\nport = 9000 # b\nsettings = 'x'") }
+        let bad = broken(mut t, std.bytes.of_str(sql)).into_str_lossy()
+        t.show("sql", bad)
+        let ps = pieces(bad)
+        let at: u64 = 0
+        for p in ps { if p.from != at || p.to <= p.from { return false }; at = p.to }
+        let _ = (statements(bad), complete(bad), take_format(bad), has_outfile(bad), has_infile(bad), settings_in(bad), resets_setting(bad), sections(bad), items(bad))
+        let _ = (shown(bad), plain(bad, "shop", true), differences(outline_of("a", "MergeTree", bad, "", "shop"), outline_of("a", "MergeTree", sql, "", "shop"), ("a", "b"), false))
+        match insert_of(bad) { .Some(i) => { let _ = i.with_tail(); let _ = try { value_rows(i.data, solid(i.data), 5)?.len() } catch { _ => 0 } }, .None => {} }
+        let _ = try { read_connections(bad)?.len() } catch { _ => 0 }
+        at == bad.len()
+    })
+}
