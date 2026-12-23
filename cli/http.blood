@@ -46,29 +46,52 @@ pub fn url_text(s: str) -> str {
     out.into_str_lossy()
 }
 
+/// What the server knows about the connection.
 @derive(slaughter.Row)
-priv struct Place { name: str }
+priv struct Place { place: str, names: Vec<str>, values: Vec<str>, roles: Vec<str>, usual: Vec<str> }
 
-/// Connects to the HTTP port and sends the head of a request: `query` and `more` go in the URL.
-priv fn Session.post(mut s: Session, more: Vec<(str, str)>, length: Option<u64>) -> slaughter.Conn needs { slaughter.Dial } fails { slaughter.Error } {
+priv const PLACE: str = "SELECT currentDatabase() AS place, groupArray(name) AS names, groupArray(value) AS values, currentRoles() AS roles, defaultRoles() AS usual FROM system.settings WHERE changed"
+
+/// Connects to the HTTP port and sends the head of a request for `sql`. `more` goes in the URL, with
+/// everything that `USE` and `SET` changed, as this is a connection of its own.
+priv fn Session.post(mut s: Session, sql: str, more: Vec<(str, str)>, length: Option<u64>) -> slaughter.Conn needs { slaughter.Dial } fails { slaughter.Error } {
     if !s.conn.ready() { s.reopen()? }
-    // `USE` may have changed it.
-    let place: Vec<Place> = try { s.conn.rows_with<Place>("SELECT currentDatabase() AS name", s.options(""))? } catch {
+    let found: Vec<Place> = try { s.conn.rows_with<Place>(PLACE, s.options(""))? } catch {
         e => {
             if !s.cfg.json || !json_refused(e) { fail e }
             s.cfg.json = false
             s.reopen()?
-            []
+            s.conn.rows_with<Place>(PLACE, s.options(""))?
         }
     }
-    let target = "/?database=${url_text(if place.len() > 0 { place[0].name } else { s.cfg.database })}"
+    if found.len() != 1 { fail .Protocol("cannot tell which database this is") }
+    let target = "/?database=${url_text(found[0].place)}"
     for (k, v) in more { target = "${target}&${url_text(k)}=${url_text(v)}" }
     let o = s.options("")
     for x in o.settings { target = "${target}&${url_text(x.name)}=${url_text(x.value)}" }
-    for (k, v) in s.changed { target = "${target}&${url_text(k)}=${url_text(v)}" }
-    for x in o.params { target = "${target}&param_${url_text(x.name)}=${url_text(x.value.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n"))}" }
+    if s.was_set {
+        // The server knows best what a SET came to, except for these two, which it takes out of every query.
+        for k in 0..found[0].names.len() {
+            let name: str = found[0].names[k].clone()
+            if name == "limit" || name == "offset" || o.settings.any({ x => x.name == name }) { continue }
+            target = "${target}&${url_text(name)}=${url_text(found[0].values[k])}"
+        }
+        for (k, v) in s.changed { if k == "limit" || k == "offset" { target = "${target}&${k}=${url_text(v)}" } }
+        let same = found[0].roles.len() == found[0].usual.len() && found[0].roles.all({ r => found[0].usual.any({ u => u == r }) })
+        if !same {
+            if found[0].roles.len() == 0 { fail .Usage("SET ROLE NONE does not carry over to this format, which takes a connection of its own") }
+            for r in found[0].roles { target = "${target}&role=${url_text(r)}" }
+        }
+    }
+    for x in o.params {
+        // The same as on the native connection: lists are read as they are, the rest as tab-separated text.
+        let v = x.value.clone()
+        if slaughter.param_is_text(sql, x)? { v = v.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r") }
+        target = "${target}&param_${url_text(x.name)}=${url_text(v)}"
+    }
     let who = "${s.cfg.user}${s.cfg.password}"
     for i in 0..who.len() { if who.byte(i) < 32 || who.byte(i) == 127 { fail .Usage("a user or password with control characters cannot go over HTTP, which this format takes") } }
+    if s.cfg.user.trim() != s.cfg.user || s.cfg.password.trim() != s.cfg.password { fail .Usage("a user or password that starts or ends with a space cannot go over HTTP, which this format takes") }
     let cfg = copy_config(s.cfg)
     cfg.port = if s.http_port != 0 { s.http_port } else if cfg.tls { 8443 } else { 8123 }
     // Until the first rows are ready, the server says nothing at all.
@@ -121,14 +144,16 @@ priv fn Reply.line(mut r: Reply) -> Option<str> {
 pub fn Reply.begin(mut r: Reply) -> bool fails { slaughter.Error } {
     while r.line() is .Some(l) {
         if r.status == 0 {
-            if !l.starts_with("HTTP/1.") || l.len() < 12 { fail .Protocol("this is not ClickHouse's HTTP port; --http-port names another") }
+            if !l.starts_with("HTTP/1.") || l.len() < 12 || !l.is_char_boundary(9) || !l.is_char_boundary(12) { fail .Protocol("this is not ClickHouse's HTTP port; --http-port names another") }
             r.status = std.num.parse_u64(l[9..12]) ?? 0
             if r.status < 100 { fail .Protocol("cannot read the server's answer") }
         } else if l == "" {
-            if r.status == 100 { r.status = 0; r.head = ""; continue }
+            if r.status < 200 { r.status = 0; r.head = ""; continue }
             r.chunked = std.text.ascii_lower_str(r.header("transfer-encoding")).contains("chunked")
             if !r.chunked {
                 let n = r.header("content-length")
+                // Then it ends with the connection, which nobody can tell from a cut. Fine for errors.
+                if n == "" && r.status != 200 { r.left = 1 << 62; return true }
                 r.left = std.num.parse_u64(n) ?? fail .Protocol("the server answered with HTTP status ${r.status} and nothing to read. Is this ClickHouse's HTTP port? --http-port names another")
                 r.done = r.left == 0
             }
@@ -217,13 +242,21 @@ pub fn far_error(text: str) -> slaughter.Error {
 /// Reads the head, and fails if it holds an error.
 priv fn Reply.open(mut r: Reply, mut c: slaughter.Conn) needs { slaughter.Sockets } fails { slaughter.Error } {
     while !r.begin()? { r.receive(mut c)? }
-    if r.status == 200 { return }
+    let ours = r.head.split("\n").any({ l => l.len() > 13 && std.text.ascii_lower_str(l).starts_with("x-clickhouse-") })
+    if r.status == 200 {
+        if !ours { fail .Protocol("something answers there, but not ClickHouse's HTTP port; --http-port names another") }
+        return
+    }
     let text = std.bytes.Bytes.new()
     try {
         r.body(mut text)?
         while !r.done && text.len() < MAX_HEAD { r.receive(mut c)?; r.body(mut text)? }
     } catch { _ => {} }
     let said = text_from(text.view_of())
+    if !ours && !said.contains("DB::Exception: ") {
+        let words: str = if said.trim() == "" { "" } else { ": ${cut_to(said.trim(), 300)}" }
+        fail .Io("HTTP status ${r.status}, and not from ClickHouse. Is it the right port? --http-port names another${words}")
+    }
     fail if said.trim() == "" { slaughter.Error.Io("the server answered with HTTP status ${r.status}") } else { far_error(said) }
 }
 
@@ -232,7 +265,8 @@ priv const KEEP: u64 = 65_536
 
 /// Runs `sql` and writes its result as `format`. False if nobody is reading it any more.
 pub fn Session.fetch(mut s: Session, sql: str, format: str) -> bool needs { Shell } fails { slaughter.Error } {
-    let c = s.post([("default_format", format.clone())], .Some(sql.len()))?
+    if s.wrote { fail .Usage("a ${format} file holds one result, so each query needs a file of its own") }
+    let c = s.post(sql, [("default_format", format.clone())], .Some(sql.len()))?
     defer c.close()
     c.send_bytes(sql)?
     let r = Reply {}
@@ -241,6 +275,7 @@ pub fn Session.fetch(mut s: Session, sql: str, format: str) -> bool needs { Shel
     let cut: Option<slaughter.Error> = .None
     loop {
         r.body(mut out)?
+        if out.len() > 0 { s.wrote = true }
         if out.len() >= KEEP + 1_048_576 {
             if !write_out(out.view_of()[0..out.len() - KEEP])? { return false }
             out.consume(out.len() - KEEP)
@@ -258,14 +293,22 @@ pub fn Session.fetch(mut s: Session, sql: str, format: str) -> bool needs { Shel
         if !whole { fail .Io("the server stopped halfway, so the ${format} file is not complete") }
         return write_out(out.view_of())?
     }
-    if cut is .Some(_) { fail .Io("the server stopped halfway, so there is no ${format} file") }
-    true
+    // Even without rows, there is a file.
+    fail .Io("the server sent nothing, so there is no ${format} file")
 }
 
 /// Whether a file has the end that its format asks for.
 priv fn ends_well(format: str, b: [u8]) -> bool {
-    let want: str = match format { "Parquet" => "PAR1", "Arrow" => "ARROW1", _ => return true }
-    b.len() >= want.len() && same_bytes(b[b.len() - want.len()..b.len()], want)
+    let n = b.len()
+    match format {
+        "Parquet" => n >= 4 && same_bytes(b[n - 4..n], "PAR1"),
+        "Arrow" => n >= 6 && same_bytes(b[n - 6..n], "ARROW1"),
+        // A last byte says how long what comes before it is.
+        "ORC" => n >= 4 && same_bytes(b[n - 4..n - 1], "ORC"),
+        "ArrowStream" => n >= 8 && b[n - 8..n - 4].all({ x => x == 255 }) && b[n - 4..n].all({ x => x == 0 }),
+        // Avro ends with random bytes, so this can only look for the end of an error.
+        _ => n >= 2 && !same_bytes(b[n - 2..n], ")\n"),
+    }
 }
 
 priv fn hex_text(n: u64) -> str {
@@ -280,29 +323,33 @@ priv fn hex_text(n: u64) -> str {
 }
 
 /// Sends a file to the server, which reads it. Returns how many rows went in.
-pub fn Session.store(mut s: Session, i: Insert, format: str, mut src: Source) -> u64 needs { Shell } fails { slaughter.Error } {
-    let c = s.post([("query", "${i.into} ${i.columns} ${i.settings} FORMAT ${format}")], .None)?
+pub fn Session.store(mut s: Session, sql: str, i: Insert, format: str, mut src: Source) -> u64 needs { Shell } fails { slaughter.Error } {
+    // Once connected, the server waits only so long.
+    if src.peek()?.len() == 0 { fail .Usage("the input is empty, so there is nothing to insert") }
+    let c = s.post(sql, [("query", "${i.into} ${i.columns} ${i.settings} FORMAT ${format}")], .None)?
     defer c.close()
     let sent: Option<slaughter.Error> = try {
         let b = std.bytes.Bytes.new()
-        let any = false
+        // The line end after a chunk goes with the next one, as `b` would grow for it, each time.
+        let gap = ""
         while src.more(mut b)? {
             if b.len() == 0 { continue }
-            c.send_bytes("${hex_text(b.len())}\r\n")?
-            b.push_str("\r\n")
+            c.send_bytes("${gap}${hex_text(b.len())}\r\n")?
             c.send_bytes(b.view_of())?
             b.clear()
-            any = true
+            gap = "\r\n"
         }
-        if !any { fail .Usage("the input is empty, so there is nothing to insert") }
-        c.send_bytes("0\r\n\r\n")?
+        c.send_bytes("${gap}0\r\n\r\n")?
         .None
     } catch { e => .Some(e) }
     // An error can come before everything is sent, and then the server stops listening.
     let r = Reply {}
     if move sent is .Some(e) {
         if e is .Usage(_) { fail e }
-        try { r.open(mut c)? } catch { slaughter.Error.Server { code, name, message } => fail .Server { code, name, message }, _ => {} }
+        try { r.open(mut c)? } catch {
+            slaughter.Error.Server { code, name, message } => fail if code == 209 { slaughter.Error.Io("the input paused for longer than the server waits, which is 30 seconds unless its http_receive_timeout says otherwise") } else { slaughter.Error.Server { code, name, message } }
+            _ => {}
+        }
         fail e
     }
     r.open(mut c)?

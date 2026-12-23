@@ -217,7 +217,8 @@ if len(sys.argv) > 3:
         theirs(f"TRUNCATE TABLE {E}")
         # Three of them say themselves what they are.
         into = f"INSERT INTO {E}" + (" (id, s, n)" if f == "Avro" else "") + (f" FORMAT {f}" if f in ("ArrowStream", "ORC") else "")
-        back = run(OURS + [into], file.stdout)
+        back_file = file.stdout
+        back = run(OURS + [into], back_file)
         same = theirs(f"SELECT count(), (SELECT count() FROM (SELECT {cols} FROM {D} EXCEPT SELECT {cols} FROM {E})) FROM {E}")
         check(f, same == b"300000\t0\n", (file.stderr + back.stderr).decode()[:300] + str(same))
     theirs(f"TRUNCATE TABLE {E}")
@@ -226,7 +227,22 @@ if len(sys.argv) > 3:
     for f in ("Parquet", "ArrowStream", "Avro"):
         r = run(OURS + [f"SELECT number, throwIf(number = 20000000) AS x FROM numbers(30000000) FORMAT {f}"])
         check(f"{f} that fails halfway", r.returncode == 1 and b"code 395" in r.stderr, r.stderr.decode()[:300])
-    r = run(OURS + [f"INSERT INTO {E} FORMAT Parquet"], file.stdout)
+    # A connection of its own has to be told all that SET changed, and read parameters the same way.
+    for sql in ("SET additional_table_filters = {'system.one': 'dummy = 1'}, max_threads = 3; SELECT count() AS c FROM system.one", "SET max_threads = 1e1; SELECT getSetting('max_threads') AS c",
+                "SET limit = 7; SELECT number AS c FROM numbers(9)", "SET max_threads = 9; SET max_threads = DEFAULT; SELECT getSetting('max_threads') = 9 AS c",
+                "SELECT match('5', {x:Array(String)}[1]) AS c", "SELECT {y:String} AS c"):
+        args = OURS + ["--set", "max_block_size=99", "--param", "x=['\\\\d+']", "--param", "y=a\\tb\\\\n'c", "-f"]
+        there, here = (run(args + [f, sql]) for f in ("parquet", "jsonl"))
+        file = run(["clickhouse", "local", "--input-format", "Parquet", "--output-format", "JSONEachRow", "-q", "SELECT * FROM table"], there.stdout)
+        check(sql, file.stdout.replace(b'"', b"") == here.stdout.replace(b'"', b"") != b"", str((file, here))[:600])
+    r = run(OURS + ["-f", "parquet", "SELECT 1; SELECT 2"])
+    check("two results in a file", r.returncode == 1 and b"one result" in r.stderr, r.stderr.decode())
+    r = run(OURS + ["-f", "parquet", f"INSERT INTO {E} (id) VALUES (7)"])
+    check("VALUES with -f", r.returncode == 0, r.stderr.decode())
+    theirs(f"TRUNCATE TABLE {E}")
+    run(OURS + [f"INSERT INTO {E} FORMAT Parquet SETTINGS max_threads = 2;"], run(OURS + ["-f", "parquet", "SELECT 'x' AS s"]).stdout)
+    check("settings after the format", theirs(f"SELECT count() FROM {E}") == b"1\n")
+    r = run(OURS + [f"INSERT INTO {E} FORMAT Parquet"], back_file)
     check("not Parquet", r.returncode == 1 and theirs(f"SELECT count() FROM {E}") == b"1\n", r.stderr.decode()[:300])
 
 print("all good" if not failed else f"{failed} failed")

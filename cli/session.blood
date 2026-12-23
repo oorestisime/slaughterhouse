@@ -12,6 +12,10 @@ pub linear struct Session {
     changed: Vec<(str, str)> = [],
     /// Where the server speaks HTTP, or 0 for the usual port.
     http_port: u16 = 0,
+    /// Whether there was a `SET` on this connection.
+    was_set: bool = false,
+    /// Whether a file such as Parquet went to the output already.
+    wrote: bool = false,
 }
 
 /// Every setting this client knows to hold for `sql`; later ones win.
@@ -52,6 +56,7 @@ pub fn Session.reopen(mut s: Session) needs { slaughter.Dial } fails { slaughter
     let old = std.mem.replace(mut s.conn, move fresh)
     old.close()
     s.changed = []
+    s.was_set = false
 }
 
 pub fn Session.options(s: Session, id: str) -> slaughter.Options {
@@ -183,7 +188,10 @@ pub fn Session.run(mut s: Session, st: Statement, format: Option<Format>, look: 
     p.end(mut out)
     if !alone && out.len() > 0 { alone = !(if wash { write_out(visible(out.view_of(), true))? } else { write_out(out.view_of())? }) }
     let ps = solid(sql)
-    if ps.len() > 0 && word_is(sql, ps[0], "SET") { for x in settings_in(sql) { s.changed.push(x.clone()) } }
+    if ps.len() > 0 && word_is(sql, ps[0], "SET") {
+        s.was_set = true
+        for x in settings_in(sql) { s.changed.push(x.clone()) }
+    }
     Outcome { rows: p.rows, columns: p.names.len(), stopped: w.stopping, cut: p.cut, full: p.full(), piped_away: alone }
 }
 
