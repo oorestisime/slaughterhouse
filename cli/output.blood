@@ -1,0 +1,339 @@
+/// Query results in the formats people read and pipe.
+namespace terminal_client
+
+@derive(Copy, Eq, Show)
+pub enum Format { Table, Vertical, Csv, CsvNames, Tsv, TsvNames, Json, JsonLines, Markdown, Null }
+
+pub const FORMATS: str = "table, vertical, csv, csvwithnames, tsv, tsvwithnames, json, jsonl, markdown, null"
+
+/// Ours and ClickHouse's names.
+pub fn Format.named(name: str) -> Option<Format> {
+    let n = std.text.ascii_lower_str(name)
+    if n.starts_with("pretty") { return .Some(.Table) }
+    match n {
+        "table" => .Some(.Table),
+        "vertical" => .Some(.Vertical),
+        "csv" => .Some(.Csv),
+        "csvwithnames" => .Some(.CsvNames),
+        "tsv" | "tabseparated" => .Some(.Tsv),
+        "tsvwithnames" | "tabseparatedwithnames" => .Some(.TsvNames),
+        "json" => .Some(.Json),
+        "jsonl" | "jsonlines" | "jsoneachrow" | "ndjson" => .Some(.JsonLines),
+        "markdown" => .Some(.Markdown),
+        "null" => .Some(.Null),
+        _ => .None,
+    }
+}
+
+/// Rows a table lines up at a time, and the most a terminal shows.
+pub const TABLE_ROWS: u64 = 10_000
+/// Narrower than this, a table is no use and values go one per line.
+priv const NARROWEST: u64 = 12
+
+pub struct Printer {
+    format: Format,
+    /// Writing to a terminal: no more than `TABLE_ROWS`, and nothing in the data may steer it.
+    tty: bool,
+    color: bool,
+    /// Columns of the terminal, or 0 for no limit.
+    width: u64,
+    names: Vec<str> = [],
+    types: Vec<str> = [],
+    plans: Vec<Plan> = [],
+    rows: u64 = 0,
+    /// Cells not yet printed, row after row.
+    held: Vec<str> = [],
+    widths: Vec<u64> = [],
+    /// Rows printed so far.
+    shown: u64 = 0,
+    /// Whether some values were too wide to show whole.
+    cut: bool = false,
+}
+
+pub fn Printer.full(p: Printer) -> bool { p.tty && p.format is .Table && p.rows >= TABLE_ROWS }
+
+/// Adds a block of rows. What is ready to print goes to `out`.
+pub fn Printer.block(mut p: Printer, b: slaughter.Block, zone: str, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { slaughter.Error } {
+    if p.plans.len() == 0 {
+        for c in b.columns {
+            p.plans.push(Plan.of(c.ty, zone)?)
+            p.names.push(c.name.clone())
+            p.types.push(c.ty.text.clone())
+            p.widths.push(0)
+        }
+        put_head(mut p, mut out)
+    }
+    let cols = b.columns.len()
+    for r in 0..b.rows {
+        if p.full() { break }
+        match p.format {
+            .Null => {}
+            .Table => {
+                for i in 0..cols { p.held.push(show_cell(p, b, i, r)) }
+                if p.held.len() >= TABLE_ROWS * cols { put_table(mut p, mut out) }
+            }
+            .Vertical => put_record(p, r, b, mut out),
+            .Csv | .CsvNames | .Tsv | .TsvNames => {
+                let csv = p.format is .Csv | .CsvNames
+                for i in 0..cols {
+                    if i > 0 { out.push_byte(if csv { ',' } else { '\t' }) }
+                    put_cell(p.plans[i], b.columns[i], r, if csv { .Csv } else { .Tsv }, mut out)
+                }
+                out.push_byte('\n')
+            }
+            .Json => {
+                out.push_str(if p.rows > 0 { ",\n\t\t{\n" } else { "\t\t{\n" })
+                for i in 0..cols {
+                    out.push_str("\t\t\t")
+                    put_json_text(p.names[i], mut out)
+                    out.push_str(": ")
+                    put_cell(p.plans[i], b.columns[i], r, .Json, mut out)
+                    out.push_str(if i + 1 < cols { ",\n" } else { "\n" })
+                }
+                out.push_str("\t\t}")
+            }
+            .JsonLines => {
+                out.push_byte('{')
+                for i in 0..cols {
+                    if i > 0 { out.push_byte(',') }
+                    put_json_text(p.names[i], mut out)
+                    out.push_byte(':')
+                    put_cell(p.plans[i], b.columns[i], r, .Json, mut out)
+                }
+                out.push_str("}\n")
+            }
+            .Markdown => {
+                out.push_byte('|')
+                for i in 0..cols {
+                    out.push_byte(' ')
+                    let cell = std.bytes.Bytes.new()
+                    put_cell(p.plans[i], b.columns[i], r, .Tsv, mut cell)
+                    for x in cell.view_of() {
+                        if x == '|' { out.push_byte('\\') }
+                        out.push_byte(x)
+                    }
+                    out.push_str(" |")
+                }
+                out.push_byte('\n')
+            }
+        }
+        p.rows += 1
+    }
+}
+
+/// What comes after the last row.
+pub fn Printer.end(mut p: Printer, mut out: std.bytes.Bytes) {
+    match p.format {
+        .Table => put_table(mut p, mut out),
+        .Json => if p.plans.len() > 0 {
+            if p.rows > 0 { out.push_byte('\n') }
+            out.push_str("\t],\n\n\t\"rows\": ")
+            out.push_u64(p.rows)
+            out.push_str("\n}\n")
+        },
+        _ => {}
+    }
+}
+
+priv fn put_head(mut p: Printer, mut out: std.bytes.Bytes) {
+    match p.format {
+        .CsvNames | .TsvNames => {
+            for i in 0..p.names.len() {
+                if p.format is .CsvNames {
+                    if i > 0 { out.push_byte(',') }
+                    out.push_byte('"')
+                    let from = out.len()
+                    out.push_str(p.names[i])
+                    double_quotes(mut out, from)
+                    out.push_byte('"')
+                } else {
+                    if i > 0 { out.push_byte('\t') }
+                    put_escaped(p.names[i], mut out)
+                }
+            }
+            out.push_byte('\n')
+        }
+        .Json => {
+            out.push_str("{\n\t\"meta\":\n\t[\n")
+            for i in 0..p.names.len() {
+                out.push_str("\t\t{\n\t\t\t\"name\": ")
+                put_json_text(p.names[i], mut out)
+                out.push_str(",\n\t\t\t\"type\": ")
+                put_json_text(p.types[i], mut out)
+                out.push_str(if i + 1 < p.names.len() { "\n\t\t},\n" } else { "\n\t\t}\n" })
+            }
+            out.push_str("\t],\n\n\t\"data\":\n\t[\n")
+        }
+        .Markdown => {
+            out.push_byte('|')
+            for n in p.names { out.push_byte(' '); out.push_str(n.replace("|", "\\|")); out.push_str(" |") }
+            out.push_str("\n|")
+            for x in p.plans { out.push_str(if x.is_number() { "-:|" } else { ":-|" }) }
+            out.push_byte('\n')
+        }
+        _ => {}
+    }
+}
+
+/// `s` with nothing in it that moves the cursor or colours the screen. `lines` keeps line breaks.
+pub fn visible(s: [u8], lines: bool) -> str {
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes(s)
+    let t = raw.into_str_lossy()
+    let clean = true
+    for i in 0..t.len() { if t.byte(i) < 32 || t.byte(i) == 127 || t.byte(i) == 0xc2 { clean = false; break } }
+    if clean { return t }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        // U+0080 to U+009F steer some terminals too.
+        let high = b == 0xc2 && t.byte(i + 1) < 0xa0
+        if high { i += 1 }
+        if lines && (b == '\n' || b == '\t') || b >= 32 && b != 127 && !high { out.push_byte(b) } else {
+            match b {
+                '\n' => out.push_str("\\n"), '\t' => out.push_str("\\t"), '\r' => out.push_str("\\r"),
+                _ => { out.push_str("\\x"); out.push_hex(t.byte(i).to_u64(), 2, .Lower) }
+            }
+        }
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn show_cell(p: Printer, b: slaughter.Block, i: u64, r: u64) -> str {
+    let cell = std.bytes.Bytes.new()
+    put_cell(p.plans[i], b.columns[i], r, .Plain, mut cell)
+    visible(cell.view_of(), false)
+}
+
+/// One value per line, below a line with the row's number.
+priv fn put_record(p: Printer, r: u64, b: slaughter.Block, mut out: std.bytes.Bytes) {
+    let title = "Row ${p.rows + 1}:"
+    let widest: u64 = 0
+    for n in p.names { widest = std.num.max<u64>(widest, std.text.str_width(n)) }
+    if p.rows > 0 { out.push_byte('\n') }
+    put_painted(title, "1;${BLOOD}", p.color, mut out)
+    out.push_byte('\n')
+    put_painted("─".repeat(title.len()), DRIED, p.color, mut out)
+    out.push_byte('\n')
+    for i in 0..p.names.len() {
+        let cell = std.bytes.Bytes.new()
+        put_cell(p.plans[i], b.columns[i], r, .Plain, mut cell)
+        put_painted("${visible(p.names[i], false)}:", "2", p.color, mut out)
+        put_spaces(widest - std.text.str_width(p.names[i]) + 1, mut out)
+        if p.tty { out.push_str(visible(cell.view_of(), true)) } else { out.push_bytes(cell.view_of()) }
+        out.push_byte('\n')
+    }
+}
+
+priv fn put_painted(s: str, sgr: str, color: bool, mut out: std.bytes.Bytes) {
+    if color { out.push_str("\x1b["); out.push_str(sgr); out.push_byte('m') }
+    out.push_str(s)
+    if color { out.push_str("\x1b[0m") }
+}
+
+priv fn put_spaces(n: u64, mut out: std.bytes.Bytes) { for _ in 0..n { out.push_byte(' ') } }
+
+/// Prints the rows held so far, as a table, or one value per line if it cannot fit.
+priv fn put_table(mut p: Printer, mut out: std.bytes.Bytes) {
+    let cols = p.names.len()
+    if cols == 0 || p.held.len() == 0 { return }
+    for i in 0..cols { p.widths[i] = std.num.max<u64>(p.widths[i], std.text.str_width(p.names[i])) }
+    for k in 0..p.held.len() { p.widths[k % cols] = std.num.max<u64>(p.widths[k % cols], std.text.str_width(p.held[k])) }
+    let cap = std.u64.MAX
+    if p.width > 0 {
+        // The highest limit under which everything fits, with 3 cells between columns.
+        let room: u64 = if p.width > 3 * cols { p.width - 3 * cols } else { 0 }
+        let total: u64 = 0
+        let widest: u64 = 0
+        for w in p.widths { total += w; widest = std.num.max<u64>(widest, w) }
+        if total > room {
+            cap = widest
+            while cap > 0 {
+                let sum: u64 = 0
+                for w in p.widths { sum += std.num.min<u64>(w, cap) }
+                if sum <= room { break }
+                cap -= 1
+            }
+            if cap < NARROWEST { return put_tall(mut p, mut out) }
+        }
+    }
+    if p.shown == 0 {
+        for i in 0..cols {
+            if i > 0 { put_painted("│", DRIED, p.color, mut out) }
+            out.push_byte(' ')
+            put_padded_cell(mut p, visible(p.names[i], false), i, cap, "1;${BLOOD}", mut out)
+        }
+        out.push_byte('\n')
+        for i in 0..cols {
+            put_painted("${if i > 0 { "┼" } else { "" }}${"─".repeat(std.num.min<u64>(p.widths[i], cap) + 2)}", DRIED, p.color, mut out)
+        }
+        out.push_byte('\n')
+    }
+    let held = std.mem.take(mut p.held)
+    for k in 0..held.len() {
+        let i = k % cols
+        if i > 0 { put_painted("│", DRIED, p.color, mut out) }
+        out.push_byte(' ')
+        put_padded_cell(mut p, held[k], i, cap, if held[k] == "NULL" { "2" } else { "" }, mut out)
+        if i + 1 == cols { out.push_byte('\n') }
+    }
+    p.shown += held.len() / cols
+}
+
+priv fn put_padded_cell(mut p: Printer, text: str, i: u64, cap: u64, sgr: str, mut out: std.bytes.Bytes) {
+    let room = std.num.min<u64>(p.widths[i], cap)
+    let s: str = text.clone()
+    let w = std.text.str_width(s)
+    if w > room {
+        s = cut_to(s, room)
+        w = std.text.str_width(s)
+        p.cut = true
+    }
+    let right = p.plans[i].is_number()
+    if right { put_spaces(room - w, mut out) }
+    put_painted(s, sgr, p.color && sgr != "", mut out)
+    // Nothing after the last column, so that lines do not end in spaces.
+    if i + 1 == p.names.len() { return }
+    if !right { put_spaces(room - w, mut out) }
+    out.push_byte(' ')
+}
+
+/// The start of `s` in `room` columns, with an ellipsis.
+pub fn cut_to(s: str, room: u64) -> str {
+    if std.text.str_width(s) <= room { return s.clone() }
+    if room == 0 { return "" }
+    let end: u64 = 0
+    let used: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let next = i + 1
+        while next < s.len() && !s.is_char_boundary(next) { next += 1 }
+        used += std.text.str_width(s[i..next])
+        if used >= room { break }
+        end = next
+        i = next
+    }
+    "${s[0..end]}…"
+}
+
+priv fn put_tall(mut p: Printer, mut out: std.bytes.Bytes) {
+    let cols = p.names.len()
+    let widest: u64 = 0
+    for n in p.names { widest = std.num.max<u64>(widest, std.text.str_width(n)) }
+    let held = std.mem.take(mut p.held)
+    for k in 0..held.len() {
+        if k % cols == 0 {
+            if p.shown > 0 { out.push_byte('\n') }
+            p.shown += 1
+            put_painted("Row ${p.shown}:", "1;${BLOOD}", p.color, mut out)
+            out.push_byte('\n')
+        }
+        let name = visible(p.names[k % cols], false)
+        put_painted("${name}:", "2", p.color, mut out)
+        put_spaces(widest + 1 - std.num.min<u64>(widest, std.text.str_width(name)), mut out)
+        out.push_str(held[k])
+        out.push_byte('\n')
+    }
+}

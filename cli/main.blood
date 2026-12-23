@@ -1,0 +1,212 @@
+/// `slaughter`: queries, inserts and a live view of a ClickHouse server, from the terminal.
+namespace terminal_client
+
+pub const VERSION: str = "slaughter 0.2.0"
+
+/// A small ClickHouse client: runs SQL, opens a prompt without any, and `slaughter top` watches the server.
+@derive(cli.Command)
+pub struct Cli {
+    @cli.Command(last_wins: true, value_name: "URL", help: "all of it at once: clickhouse://user:password@host:9440/database?tls=1") url: Option<str>,
+    @cli.Command(last_wins: true, value_name: "HOST", help: "server, or host:port [localhost]") host: Option<str>,
+    @cli.Command(last_wins: true, value_name: "PORT", help: "native protocol port [9000, or 9440 with TLS]") port: Option<u16>,
+    @cli.Command(short: "u", last_wins: true, value_name: "NAME", help: "user [default]") user: Option<str>,
+    @cli.Command(last_wins: true, value_name: "TEXT", help: "password; CLICKHOUSE_PASSWORD keeps it out of the process list") password: Option<str>,
+    @cli.Command(short: "d", last_wins: true, value_name: "NAME", help: "database [default]") database: Option<str>,
+    @cli.Command(help: "encrypt; on by itself for port 9440 and ClickHouse Cloud") tls: bool,
+    @cli.Command(last_wins: true, value_name: "FILE", help: "trust the certificates in this PEM file") ca: Option<str>,
+    @cli.Command(short: "f", last_wins: true, value_name: "FORMAT", help: "table, vertical, csv, csvwithnames, tsv, tsvwithnames, json, jsonl, markdown or null") format: Option<str>,
+    @cli.Command(value_name: "NAME=VALUE", help: "a setting for every query") set: Vec<str>,
+    @cli.Command(value_name: "NAME=VALUE", help: "fills {name:Type} in the SQL") param: Vec<str>,
+    @cli.Command(help: "compress what goes over the network") compress: bool,
+    @cli.Command(help: "with top: show the values in queries, which are hidden") values: bool,
+    @cli.Command(help: "with top: leave the text of queries on the server") no_text: bool,
+    @cli.Command(last_wins: true, default: "2", value_name: "SECONDS", help: "with top: time between refreshes") every: u64,
+    @cli.Command(help: "with top: print one snapshot and stop") once: bool,
+    @cli.Command(help: "with top: begin with the queries that have finished, by shape") recent: bool,
+    @cli.Command(last_wins: true, default: "", value_name: "TEXT", help: "with top: only these, as in 'errors', '>500ms', 'user:me' or a word of the query") filter: str,
+    @cli.Command(positional: true, value_name: "SQL", help: "what to run, or top") sql: Vec<str>,
+}
+
+/// `a=b`, as in `--set max_threads=4`.
+priv fn pairs(list: Vec<str>, flag: str) -> Vec<(str, str)> fails { slaughter.Error } {
+    let out: Vec<(str, str)> = []
+    for p in list {
+        let .Some(at) = find(p, "=", 0) else { fail .Usage("${flag} takes NAME=VALUE") }
+        out.push((p[0..at].clone(), p[at + 1..p.len()].clone()))
+    }
+    out
+}
+
+priv fn port_of(s: str) -> u16 fails { slaughter.Error } {
+    let n = std.num.parse_u64(s) ?? 0
+    if n == 0 || n > 65_535 { fail .Usage("not a port: ${s}") }
+    n.to_u16()
+}
+
+/// Splits `host:port`, leaving a bare IPv6 address whole.
+priv fn set_host(mut cfg: slaughter.Config, s: str) fails { slaughter.Error } {
+    if s.starts_with("[") {
+        let .Some(end) = find(s, "]", 0) else { fail .Usage("not a host: ${s}") }
+        cfg.host = s[1..end].clone()
+        if end + 1 < s.len() { cfg.port = port_of(s[end + 2..s.len()])? }
+        return
+    }
+    let .Some(at) = find(s, ":", 0) else { cfg.host = s.clone(); return }
+    if find(s, ":", at + 1) is .Some(_) { cfg.host = s.clone(); return }
+    cfg.host = s[0..at].clone()
+    cfg.port = port_of(s[at + 1..s.len()])?
+}
+
+/// Undoes `%40` and the like.
+priv fn percent(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '%' && i + 2 < s.len() {
+            if (out.push_hex_decoded(s[i + 1..i + 3]) ?? 0) == 1 { i += 3; continue }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// `clickhouse://user:password@host:9440/database?tls=1`
+priv fn read_url(mut cfg: slaughter.Config, url: str) fails { slaughter.Error } {
+    let .Some(scheme) = find(url, "://", 0) else { fail .Usage("a URL looks like clickhouse://user:password@host:9440/database?tls=1") }
+    let kind = url[0..scheme].clone()
+    if kind != "clickhouse" && kind != "clickhouses" { fail .Usage("the URL has to start with clickhouse://, for the native protocol") }
+    cfg.tls = kind == "clickhouses"
+    let rest = url[scheme + 3..url.len()].clone()
+    // Says what is wrong without repeating the URL, which may hold a password.
+    let odd = "cannot read the URL. It looks like clickhouse://user:password@host:9440/database, and in a user or password, / ? # @ : and % are written %2F %3F %23 %40 %3A and %25"
+    let end = std.num.min<u64>(find(rest, "/", 0) ?? rest.len(), find(rest, "?", 0) ?? rest.len())
+    if find(rest, "@", end) is .Some(_) { fail .Usage(odd) }
+    if find(rest, "?", 0) is .Some(q) {
+        let query: str = rest[q + 1..rest.len()].clone()
+        for part in query.split("&") {
+            if part == "tls=1" || part == "tls=true" || part == "secure=1" || part == "secure=true" || part == "secure" { cfg.tls = true }
+        }
+        rest = rest[0..q].clone()
+    }
+    if find(rest, "/", 0) is .Some(slash) {
+        if slash + 1 < rest.len() { cfg.database = percent(rest[slash + 1..rest.len()]) }
+        rest = rest[0..slash].clone()
+    }
+    let at: Option<u64> = .None
+    for i in 0..rest.len() { if rest.byte(i) == '@' { at = .Some(i) } }
+    if at is .Some(i) {
+        let who = rest[0..i].clone()
+        rest = rest[i + 1..rest.len()].clone()
+        if find(who, ":", 0) is .Some(c) {
+            cfg.user = percent(who[0..c])
+            cfg.password = percent(who[c + 1..who.len()])
+        } else { cfg.user = percent(who) }
+    }
+    if rest != "" { try { set_host(mut cfg, rest)? } catch { _ => fail .Usage(odd) } }
+}
+
+/// Later wins: the environment, the URL, then the flags.
+priv fn config_of(c: Cli) -> slaughter.Config needs { std.sys.Env, std.sys.Fs } fails { slaughter.Error } {
+    let cfg = slaughter.Config { host: "localhost", port: 0, compress: c.compress, json: true }
+    if std.sys.Env.var("CLICKHOUSE_HOST") is .Some(v) { set_host(mut cfg, v)? }
+    if std.sys.Env.var("CLICKHOUSE_PORT") is .Some(v) { cfg.port = port_of(v)? }
+    if std.sys.Env.var("CLICKHOUSE_USER") is .Some(v) { cfg.user = v }
+    if std.sys.Env.var("CLICKHOUSE_PASSWORD") is .Some(v) { cfg.password = v }
+    if std.sys.Env.var("CLICKHOUSE_DATABASE") is .Some(v) { cfg.database = v }
+    if std.sys.Env.var("CLICKHOUSE_URL") is .Some(v) { read_url(mut cfg, v)? }
+    if c.url is .Some(v) { read_url(mut cfg, v)? }
+    if c.host is .Some(v) { set_host(mut cfg, v)? }
+    if c.port is .Some(v) { cfg.port = v }
+    if c.user is .Some(v) { cfg.user = v.clone() }
+    if c.password is .Some(v) { cfg.password = v.clone() }
+    if c.database is .Some(v) { cfg.database = v.clone() }
+    if c.tls || cfg.port == 9440 || cfg.host.ends_with(".clickhouse.cloud") { cfg.tls = true }
+    if cfg.port == 0 { cfg.port = if cfg.tls { 9440 } else { 9000 } }
+    if c.ca is .Some(v) { cfg.ca_pem = std.sys.Fs.read_text(v) ?? fail .Usage("cannot read ${v}") }
+    cfg
+}
+
+/// Reads standard input to its end.
+priv fn read_all() -> std.bytes.Bytes needs { std.sys.Stdio } fails { slaughter.Error } {
+    let b = std.bytes.Bytes.new()
+    try { while std.sys.Stdio.read_in(mut b)? > 0 {} } catch { e => fail .Io("cannot read the input: ${std.text.show(e)}") }
+    b
+}
+
+priv fn work(c: Cli, look: Look) -> u8 needs { Shell, Screen, std.sys.Signals } fails { slaughter.Error } {
+    let format: Option<Format> = match c.format { .Some(f) => .Some(Format.named(f) ?? fail .Usage("there is no format ${f}, only ${FORMATS}")), .None => .None }
+    let given = std.text.join(c.sql, " ")
+    if given == "top" {
+        if c.every == 0 || c.every > 86_400 { fail .Usage("--every takes 1 second to a day") }
+        let s = Session.open(config_of(c)?, pairs(c.set, "--set")?, [])?
+        defer s.close()
+        run_top(mut s, TopOptions { every_ns: c.every * 1_000_000_000, values: c.values, text: !c.no_text, once: c.once || !look.tty, look, recent: c.recent, filter: c.filter.clone() })?
+        return 0
+    }
+    if given == "" && std.sys.Stdio.is_tty(0) && look.tty {
+        let s = Session.open(config_of(c)?, pairs(c.set, "--set")?, pairs(c.param, "--param")?)?
+        defer s.close()
+        run_prompt(mut s, format, look)?
+        return 0
+    }
+    let sql: str = given.clone()
+    if given == "" {
+        let raw = read_all()?
+        sql = text_from(raw.view_of())
+        if !same_bytes(sql, raw.view_of()) { fail .Usage("the SQL is not UTF-8") }
+    }
+    let s = Session.open(config_of(c)?, pairs(c.set, "--set")?, pairs(c.param, "--param")?)?
+    defer s.close()
+    for st in statements(sql) {
+        let bad: Option<slaughter.Error> = try { if !one(mut s, st, c, format, look, given != "")? { return 0 }; .None } catch { e => .Some(e) }
+        if move bad is .Some(e) {
+            std.sys.Stdio.eprintln("slaughter: ${explain(e, st.sql)}")
+            return 1
+        }
+    }
+    0
+}
+
+/// Runs one statement and says how it went. False if nobody is reading the output any more.
+priv fn one(mut s: Session, st: Statement, c: Cli, format: Option<Format>, look: Look, may_pipe: bool) -> bool needs { Shell, std.sys.Signals, std.os.Libc } fails { slaughter.Error } {
+    let t = std.time.Timer.start()
+    let .Some(i) = insert_of(st.sql) else {
+        let r = s.run(st, format, look, .None)?
+        if look.tty && !r.piped_away { std.sys.Stdio.eprintln(r.summary(t.elapsed_ms(), look.color)) }
+        return !r.piped_away
+    }
+    let named: Option<str> = if i.format is .Some(f) { .Some(f.clone()) } else { c.format.clone() }
+    let piped = may_pipe && i.data == ""
+    if piped && std.sys.Stdio.is_tty(0) { fail .Usage("this insert needs rows, as in: slaughter \"INSERT INTO visits\" < visits.csv") }
+    let text = std.bytes.Bytes.new()
+    text.push_str(i.data)
+    let n = s.insert(i, Source { text: move text, piped }, named)?
+    if n > 0 && std.sys.Stdio.is_tty(2) { std.sys.Stdio.eprintln(paint("${n} rows inserted in ${took(t.elapsed_ms())}", "2", look.color)) }
+    true
+}
+
+/// Columns of the terminal.
+priv fn screen_width() -> u64 needs { std.os.Libc } { try { std.os.term_winsize(1)?.cols.to_u64() } catch { _ => 0 } }
+
+pub fn took(ms: u64) -> str {
+    if ms < 1000 { return "${ms} ms" }
+    let s = ""
+    std.text.push_f64(mut s, ms.to_f64() / 1000.0, if ms < 100_000 { 2 } else { 0 })
+    "${s} s"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+        let c: Cli = try { cli.parse_versioned<Cli>("slaughter", VERSION, std.os.args())? } catch {
+            u => {
+                if u.kind is .Error { .. } { let code = u.code; std.sys.Stdio.eprintln(cli.show(move u)); return code }
+                std.sys.Stdio.write_out_or_broken_pipe(u.message) ?? false
+                return 0
+            }
+        }
+        let tty = std.sys.Stdio.is_tty(1)
+        let look = Look { tty, color: tty && std.sys.Env.var("NO_COLOR") is .None, width: if tty { screen_width() } else { 0 } }
+        try { work(c, look)? } catch { e => { std.sys.Stdio.eprintln("slaughter: ${explain(e, "")}"); 1 } }
+    }
+}

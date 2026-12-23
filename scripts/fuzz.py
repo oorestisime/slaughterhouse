@@ -9,11 +9,11 @@ bad = 0
 for mode in ("plain", "lz4", "zstd"):
     tape = f".tmp/fuzz-{mode}.tape"
     rec = subprocess.Popen(["bin/tape", "record", "19010", "19000", tape]); subprocess.run(["sleep", "0.3"])
-    want = subprocess.run(["bin/slaughter", "rows", "19010", mode, Q], capture_output=True); rec.wait()
+    want = subprocess.run(["bin/dev", "rows", "19010", mode, Q], capture_output=True); rec.wait()
     assert want.returncode == 0 and want.stdout, want.stderr
     srv = subprocess.Popen(["bin/tape", "fuzz", "19011", tape, seed]); subprocess.run(["sleep", "0.3"])
     def one(_):
-        try: r = subprocess.run(["bin/slaughter", "rows", "19011", mode, Q], capture_output=True, timeout=10)
+        try: r = subprocess.run(["bin/dev", "rows", "19011", mode, Q], capture_output=True, timeout=10)
         except subprocess.TimeoutExpired: return "TIMEOUT", ""
         if r.returncode == 0: return ("same rows" if r.stdout == want.stdout else "different rows"), ""
         text = r.stderr.decode(errors="replace")

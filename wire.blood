@@ -65,11 +65,15 @@ pub linear struct Conn {
     priv stubborn: bool,
     /// When to stop waiting, on top of `timeout_ns`. The highest value means never.
     priv give_up: u64,
+    /// How long `step` has waited since something last arrived.
+    priv idle_ns: u64,
     /// Why an error now might mean the server has hung up: it refused settings, which it does in its
     /// first answer, or data being inserted.
     priv doubt: Doubt,
     /// The name and type of each column the running insert takes.
     priv into: Vec<(str, str)>,
+    /// How far the running query is, as of the last `next` or `step`.
+    pub progress: Progress,
     pub server: ServerInfo,
 }
 
@@ -159,6 +163,37 @@ priv fn recv_into(mut c: Conn, mut dst: std.bytes.Bytes, max: u64) needs { Socke
         if c.link is .Tls(s) { if s.wants_write() { want = want.with(.Writable) } }
         wait_ready(mut c, want)?
     }
+}
+
+/// Whether the next packet has begun to arrive, waiting for it up to `wait_ns`.
+priv fn has_arrived(mut c: Conn, wait_ns: u64) -> bool needs { Sockets } fails { Error } {
+    if c.at < c.end { return true }
+    c.buf.clear()
+    c.at = 0u64
+    c.end = 0u64
+    for last in [false, true] {
+        let buf: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut c.buf, std.bytes.Bytes.new())
+        let n: u64 = try_recv(mut c, mut buf, READ_CHUNK)?
+        c.buf = move buf
+        c.end = c.buf.len()
+        if n > 0u64 { return true }
+        if !last {
+            try {
+                let token: std.sys.Token = std.sys.Token { raw: 1u64 }
+                let want: std.sys.Interest = std.sys.Interest.of(.Readable)
+                match c.link {
+                    .Plain(fd) => std.sys.Poll.modify_fd(mut c.poll, fd.borrow(), token, want)?,
+                    .Tls(s) => {
+                        if s.wants_write() { want = want.with(.Writable) }
+                        std.sys.Poll.modify_fd(mut c.poll, s.borrow_fd(), token, want)?
+                    }
+                }
+                c.events.clear()
+                if std.sys.Poll.wait(mut c.poll, mut c.events, .Some(wait_ns))? == 0u64 { return false }
+            } catch { err => { if err.is_interrupted() { return false }; fail Error.Io(std.text.show(err)) } }
+        }
+    }
+    false
 }
 
 priv const LZ4_SLACK: u64 = 640u64

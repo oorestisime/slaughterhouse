@@ -1,4 +1,4 @@
-/// Development tool: `slaughter rows|copy PORT plain|lz4|zstd|tls|tls-lz4 SQL [INSERT SQL]`.
+/// Development tool: `bin/dev rows|copy PORT plain|lz4|zstd|tls|tls-lz4 SQL [INSERT SQL]`.
 /// `rows` prints a result in RowBinary, to compare with other clients. `copy` feeds a query's
 /// rows into an insert on a second connection. TLS trusts the PEM text in `SLAUGHTER_CA`.
 /// `CH_HOST`, `CH_DATABASE`, `CH_USER` and `CH_PASSWORD` point it at another server.

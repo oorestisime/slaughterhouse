@@ -1,0 +1,134 @@
+/// The look: raw red on the terminal's own background, and nothing that needs more than 256 colours.
+namespace terminal_client
+
+pub const BLOOD: str = "38;5;160"
+pub const FRESH: str = "1;38;5;196"
+/// Headings and labels, to be read on any background.
+pub const LABEL: str = "38;5;167"
+pub const DRIED: str = "38;5;88"
+pub const DIM: str = "2"
+/// White on red.
+pub const BADGE: str = "1;38;5;231;48;5;124"
+pub const CHOSEN: str = "38;5;231;48;5;88"
+/// Rust, flesh and bone, for what is not red.
+pub const RUST: str = "38;5;173"
+pub const FLESH: str = "38;5;174"
+pub const BONE: str = "38;5;137"
+
+pub fn paint(s: str, sgr: str, color: bool) -> str { if color && sgr != "" { "\x1b[${sgr}m${s}\x1b[0m" } else { s.clone() } }
+
+/// One line of the screen, filled from the left and cut where the screen ends.
+pub struct Strip { out: str = "", used: u64 = 0, width: u64, color: bool, over: str = "" }
+
+/// `over` paints the whole line and wins over the colours of its parts.
+pub fn Strip.new(width: u64, color: bool, over: str) -> Strip { Strip { width, color, over: over.clone() } }
+
+pub fn Strip.put(mut l: Strip, s: str, sgr: str) {
+    if l.used >= l.width { return }
+    let t = cut_to(s, l.width - l.used)
+    l.used += std.text.str_width(t)
+    l.out = "${l.out}${paint(t, if l.over != "" { l.over } else { sgr }, l.color)}"
+}
+
+/// SQL, with its colours.
+pub fn Strip.sql(mut l: Strip, s: str) {
+    if l.used >= l.width { return }
+    let t = cut_to(s, l.width - l.used)
+    for p in pieces(t) {
+        let part: str = t[p.from..p.to].clone()
+        l.put(part, colour_of(t, p))
+    }
+}
+
+/// The line, padded if it has a colour of its own.
+pub fn Strip.end(mut l: Strip) -> str {
+    if l.over != "" && l.used < l.width { let pad = " ".repeat(l.width - l.used); l.put(pad, "") }
+    l.out.clone()
+}
+
+/// A bar that is `v` full, over a track.
+pub fn Strip.bar(mut l: Strip, v: f64, w: u64) {
+    let full = blocks(v, w)
+    let left = w - std.text.str_width(full)
+    l.put(full, BLOOD)
+    l.put("░".repeat(left), DRIED)
+}
+
+/// The same without the track, which would be a wall in a long table.
+pub fn Strip.fill(mut l: Strip, v: f64, w: u64) {
+    let full = blocks(v, w)
+    let left = w - std.text.str_width(full)
+    l.put(full, BLOOD)
+    l.put(" ".repeat(left), "")
+}
+
+priv fn blocks(v: f64, w: u64) -> str {
+    let steps = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"]
+    let n = (std.num.max<f64>(0.0, std.num.min<f64>(1.0, v)) * (w * 8).to_f64()).round().to_u64()
+    "${"█".repeat(n / 8)}${steps[n % 8]}"
+}
+
+/// The last `n` values as a row of columns.
+pub fn spark(v: Vec<f64>, n: u64) -> str {
+    let steps = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+    let from: u64 = if v.len() > n { v.len() - n } else { 0 }
+    let top: f64 = 0.0
+    for i in from..v.len() { top = std.num.max<f64>(top, v[i]) }
+    let out = ""
+    for i in from..v.len() {
+        let k: u64 = if top > 0.0 { (v[i] / top * 7.0).round().to_u64() } else { 0 }
+        out = "${out}${steps[std.num.min<u64>(k, 7)]}"
+    }
+    out
+}
+
+/// Two dots of a column as one letter.
+priv fn halves(top: bool, bottom: bool) -> str { if top && bottom { "█" } else if top { "▀" } else if bottom { "▄" } else { " " } }
+
+/// The same, thinner, for what drips.
+priv fn drop(top: bool, bottom: bool) -> str { if top && bottom { "┃" } else if top { "╹" } else if bottom { "╻" } else { " " } }
+
+/// Blood running down from the line above. It gets longer with each `tick`, then falls.
+pub fn drips(width: u64, rows: u64, tick: u64, color: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in 0..rows {
+        let s = ""
+        for c in 0..if color { width } else { 0 } {
+            let h = (c * 2_654_435_761u64) >> 11
+            let long: u64 = if c % 3 == 1 && h % 3 == 0 { std.num.min<u64>((h / 3 + tick) % (rows * 2 + 3), rows * 2) } else { 0 }
+            s = "${s}${drop(long > r * 2, long > r * 2 + 1)}"
+        }
+        out.push(paint(s, if r == 0 { "38;5;124" } else { DRIED }, color))
+    }
+    out
+}
+
+/// The sign over the door: the name on its hooks.
+pub fn logo() -> str {
+    let dots = [
+        "#### #    #### #  # #### #  # #### #### ### ",
+        "#    #    #  # #  # #    #  #  ##  #    #  #",
+        "#### #    #  # #  # #    ####  ##  ###  #  #",
+        "   # #    #### #  # # ## #  #  ##  #    ### ",
+        "   # #    #  # #  # #  # #  #  ##  #    #  #",
+        "#### #### #  # #### #### #  #  ##  #### #  #",
+        " #   #  #    #   #   #   #  #  #     #  #  #",
+        "     #       #       #   #     #           #",
+        "             #           #     #            ",
+        "                               #            ",
+    ]
+    let shades = ["38;5;196", "38;5;160", "38;5;124", "38;5;124", DRIED]
+    let rail = ""
+    for i in 0..44 { rail = "${rail}${if i % 5 == 1 { "┯" } else { "━" }}" }
+    let out = "  ${paint(rail, "38;5;245", true)}\n"
+    for r in 0..5 {
+        let s = ""
+        for c in 0..44 {
+            let a = dots[r * 2].byte(c) == '#'
+            let b = dots[r * 2 + 1].byte(c) == '#'
+            s = "${s}${if r > 2 { drop(a, b) } else { halves(a, b) }}"
+        }
+        out = "${out}  ${paint(s.trim_end(), shades[r], true)}\n"
+    }
+    out
+}

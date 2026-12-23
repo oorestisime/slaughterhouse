@@ -4,7 +4,7 @@
 
 **A native [ClickHouse](https://clickhouse.com) client for [Blood](https://blood-lang.org). No HTTP, no C, no mercy.**
 
-[Quick start](#quick-start) · [Batching](#many-small-inserts) · [Benchmarks](#benchmarks) · [Types](#types) · [TLS](#tls) · [Not yet](#not-yet)
+[Quick start](#quick-start) · [In the terminal](#in-the-terminal) · [Batching](#many-small-inserts) · [Benchmarks](#benchmarks) · [Types](#types) · [TLS](#tls) · [Not yet](#not-yet)
 
 </div>
 
@@ -39,7 +39,7 @@ Package {
     entry: "app.main"
     deps: [Dep {
         name: "slaughter"
-        source: .Git { url: "https://github.com/oorestisime/slaughterhouse", tag: "v0.1.0" }
+        source: .Git { url: "https://github.com/oorestisime/slaughterhouse", tag: "v0.2.0" }
         caps: [.Clock, .Fs, .Net, .Random]
     }]
     grants: [
@@ -82,7 +82,7 @@ while c.next(mut b)? {
 }
 ```
 
-`b.decode<Visit>()` turns one block into structs. `c.cancel()` stops a query early.
+`b.decode<Visit>()` turns one block into structs. `c.cancel()` stops a query early. To show progress or stop a query that has no rows yet, read with `c.step(mut b, 100)`, which waits 100 ms at most for the next packet to begin, and look at `c.progress`.
 
 ### Insert
 
@@ -149,6 +149,25 @@ l.conn.exec("SELECT 1")?
 ```
 
 `acquire` replaces connections the server has closed, and fails if none comes free within `wait_ms`. A connection returned in the middle of a query is closed, not reused. `SET` stays with a connection for its next user, so prefer per-query `settings`.
+
+## In the terminal
+
+`slaughter` is a small ClickHouse client built on the library: queries, inserts from files and pipes, a prompt with completion, and a live view of what the server is doing.
+
+```console
+$ slaughter "INSERT INTO visits" < visits.csv
+$ slaughter "SELECT city, count() AS visits, avg(seconds) AS avg FROM visits GROUP BY city ORDER BY city"
+ city   │ visits │   avg
+────────┼────────┼───────
+ Athens │   1204 │ 31.25
+ Berlin │    873 │  28.5
+2 rows in 3 ms
+$ slaughter top
+```
+
+<div align="center"><a href="cli"><img src="docs/recent.png" alt="slaughter top: runs per second, errors, times, memory and load for each kind of query." width="820"></a></div>
+
+It lives in [`cli/`](cli), which says how to install and use it. A program that uses the library doesn't build any of it.
 
 ## Benchmarks
 
@@ -257,11 +276,13 @@ You need `clickhouse` and `openssl` on your path. The test server is private to 
 ```sh
 scripts/server.sh start          # localhost:19000, and 19440 with TLS
 blood test
-scripts/build.sh                 # the tools the scripts below use
+scripts/build.sh                 # the terminal client, and the tools the scripts below use
 scripts/conformance.sh           # byte for byte against ClickHouse's client
 python3 scripts/fuzz.py 3000 1   # damaged server responses
 python3 scripts/chaos.py 4000000 1   # a batcher while the server is killed and connections are cut
 scripts/example.sh               # the example, against this checkout
+python3 scripts/cli-compare.py 19000   # the terminal client's output against ClickHouse's own
+python3 scripts/cli-inserts.py 19000   # and what it inserts and refuses
 ```
 
 ## License

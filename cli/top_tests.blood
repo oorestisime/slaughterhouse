@@ -1,0 +1,126 @@
+namespace terminal_client
+
+priv fn process(id: str, elapsed: f64, memory: i64) -> Process {
+    Process { id: id.clone(), user: "u", kind: "Select", query: "SELECT\n  1", elapsed, read_rows: 1_500_000, read_bytes: 9, total_rows: 3_000_000, written_rows: 0, written_bytes: 0, memory, peak: memory, threads: 4, stopping: 0, started: 0.0, rows_rate: 1000.0 }
+}
+
+test "sizes, counts and times read well" {
+    assert size_text(0.0) == "0 B" && size_text(1536.0) == "1.5 KiB" && size_text(3.4 * 1073741824.0) == "3.4 GiB"
+    assert count_text(999.0) == "999" && count_text(34_200_000.0) == "34.2M"
+    assert span_text(4.2) == "4.2s" && span_text(192.0) == "3m12s" && span_text(7500.0) == "2h05m" && span_text(273_600.0) == "3d04h"
+}
+
+test "top fits its screen and leaves values on the server" {
+    let t = Top { title: "db", options: TopOptions { every_ns: 1, values: false, text: true, once: false, look: Look { tty: true, color: false, width: 0 } } }
+    for i in 0..50 { t.list.push(process("q${i}", i.to_f64(), 1000 - i.to_i64())) }
+    t.order()
+    assert t.list[0].id == "q49"
+    let sizes: Vec<(u64, u64)> = [(80, 24), (200, 60), (20, 5)]
+    for size in sizes {
+        let lines = t.lines(size.0, size.1)
+        assert lines.len() <= size.1 || size.1 < 6
+        for l in lines { assert std.text.str_width(l) <= size.0 }
+        t.open = true
+        t.chosen = "q3"
+        for l in t.lines(size.0, size.1) { assert std.text.str_width(l) <= size.0 }
+        t.open = false
+    }
+    assert t.lines(120, 24).any({ l => l.contains("SELECT 1") && l.contains("50%") })
+    assert processes_sql(t.options, "1").contains("normalizeQuery")
+    // The query is gone, so its details do not turn into those of another.
+    t.open = true
+    t.chosen = "gone"
+    assert t.lines(120, 24).any({ l => l.contains("has ended") })
+    t.options.text = false
+    assert !processes_sql(t.options, "1").contains("substring(")
+}
+
+test "the chosen query stays when it ends" {
+    let t = Top { title: "db", options: TopOptions { every_ns: 1, values: false, text: true, once: false, look: Look { tty: true, color: false, width: 0 } } }
+    t.take([process("a", 5.0, 1), process("b", 3.0, 1)])
+    t.chosen = "b"
+    t.open = true
+    t.take([process("a", 7.0, 1)])
+    assert t.ended == "b" && t.list.len() == 2 && t.sums().0 == 1
+    let lines = t.lines(120, 24)
+    assert lines.any({ l => l.contains("last seen after 3.0s") }) && lines.any({ l => l.contains("1.5M rows") }) && !lines.any({ l => l.contains("kill") })
+    // Also when another takes its ID.
+    let other = process("b", 1.0, 1)
+    other.started = 100.0
+    t.take([other.clone()])
+    assert t.ended == "b" && t.list.len() == 1 && t.list[0].started == 0.0
+    // Back in the list it stays while chosen, but never hides one that runs.
+    t.open = false
+    t.take([process("a", 9.0, 1)])
+    assert t.ended == "b" && t.list.len() == 2 && t.lines(120, 24).any({ l => l.contains("ended") })
+    t.take([other.clone()])
+    assert t.ended == "" && t.chosen == "" && t.list.len() == 1 && t.list[0].started == 100.0
+    t.take([process("a", 9.0, 1), other.clone()])
+    t.chosen = "a"
+    t.take([other.clone()])
+    t.chosen = "b"
+    t.take([other.clone()])
+    assert t.ended == "" && t.list.len() == 1
+}
+
+test "bars, columns and drips keep their size" {
+    let l = Strip.new(80, false, "")
+    l.bar(0.5, 9)
+    assert l.out == "████▌░░░░" && l.used == 9
+    assert spark([0.0, 5.0, 10.0], 2) == "▅█" && spark([0.0], 9) == "▁"
+    for tick in 0..9 { assert std.text.str_width(visible(drips(70, 2, tick, true)[0], false)) == 70 + "\\x1b[38;5;124m\\x1b[0m".len() }
+    let sql = "SELECT 'a long text',\n  number FROM t"
+    let lines = wrap_sql(sql, 12, false)
+    for x in lines { assert std.text.str_width(x) <= 12 }
+    let all = std.text.join(lines, "").replace(" ", "")
+    assert all == sql.replace("\n", "").replace(" ", "")
+}
+
+test "long queries wrap between letters" {
+    assert fitting("AAAA😀B", 4) == 4 && fitting("AAAA😀B", 5) == 4 && fitting("AAAA😀B", 6) == 8 && fitting("😀", 1) == 4
+}
+
+test "recent queries: rates leave out what is not in the log yet" {
+    let shape = Shape { id: "1 u", user: "u", kind: "Select", query: "SELECT ?", runs: 500, errors: 2, p50: 5.0, p95: 1200.0, rows_read: 10.0, rows_written: 0.0, memory: 1.0, total_ms: 50.0, age: 10.0, all_runs: 1000, all_errors: 2, all_ms: 100.0, error: "UNKNOWN_IDENTIFIER", message: "" }
+    let r = Recent {}
+    r.take([shape.clone()], [Tick { slot: 5, runs: 7, age: 10.0 }, Tick { slot: 99, runs: 1, age: 50.0 }])
+    assert r.rate(500) == 10.0 && r.ticks.len() == 24 && r.ticks[23] == 0.0 && r.ticks.len() < 30
+    let o = TopOptions { every_ns: 1, values: false, text: true, once: false, look: Look { tty: true, color: false, width: 0 }, recent: true }
+    let out: Vec<str> = []
+    r.table(o, Filter {}, 120, 5, mut out)
+    assert out[1].contains("10.0") && out[1].contains("50%") && out[1].contains("1.2s") && out[1].contains("SELECT ?")
+    for w in [10u64, 40, 99, 111, 200] {
+        let some: Vec<str> = []
+        r.table(o, Filter {}, w, 5, mut some)
+        for l in some { assert std.text.str_width(l) <= w }
+        for l in r.details(shape, o, w) { assert std.text.str_width(l) <= w }
+        assert std.text.str_width(r.summary(Filter.of("errors"), w, false)) <= w
+    }
+    assert r.sql(o, "1").contains("normalizeQuery") && !r.sql(o, "1").contains("clusterAllReplicas")
+    r.wide = true
+    assert r.sql(o, "1").contains("clusterAllReplicas")
+    // Values in a query that does not parse cannot be told apart.
+    assert r.sql(o, "1").contains("exception_code = 62")
+    r.held = .Some(shape.clone())
+    r.take([], [])
+    assert r.gone && r.details(shape, o, 100)[1].contains("any more")
+    let none: Vec<str> = []
+    r.table(o, Filter {}, 80, 5, mut none)
+    assert none.len() == 2 && std.text.str_width(none[1]) <= 80
+    let shy = TopOptions { text: false, ..o }
+    assert !r.sql(shy, "1").contains("any(query)")
+}
+
+test "filters" {
+    let f = Filter.of(" Grafana -now64  user:me >1.5s errors ")
+    assert f.text == "Grafana -now64 user:me >1.5s errors" && f.words == ["Grafana"] && f.without == ["now64"] && f.users == ["me"] && f.errors && f.slower == .Some(1500.0)
+    assert Filter.of(">500ms").slower == .Some(500.0) && Filter.of(">2m").slower == .Some(120_000.0) && Filter.of(">70").slower == .Some(70.0) && Filter.of(">x").words == [">x"]
+    let params: Vec<slaughter.Pair> = []
+    let sql = f.sql(false, mut params)
+    assert params.len() == 3 && params[0].value == "Grafana" && !sql.contains("Grafana") && sql.contains(">= 1500")
+    assert Filter {}.sql(true, mut params) == "1"
+    let next = Filter.of("a").next()
+    assert next.text == "a errors" && next.next().text == "a >1s" && next.next().next().text == "a"
+    let running = f.sql(true, mut params)
+    assert running.contains("q.elapsed * 1000 >= 1500") && running.contains("AND 0") && !running.contains("query_duration_ms")
+}

@@ -1,0 +1,14 @@
+/// `slaughter`, the ClickHouse client for the terminal. Not part of the library.
+Package {
+    name: "terminal_client"
+    version: "0.2.0"
+    entry: "terminal_client.main"
+    caps: [.Net, .Clock, .Random, .Fs, .Env, .Stdio, .Tty, .Process]
+    deps: [
+        Dep { name: "slaughter", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "time", source: .Blood, caps: [.Fs] }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+    ]
+    // None of its own: this lets it hand the C library to the terminal package.
+    ffi: Ffi { symbols: [] }
+}

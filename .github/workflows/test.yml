@@ -44,5 +44,8 @@ jobs:
       - run: python3 scripts/chaos.py 2000000 "$GITHUB_RUN_NUMBER"
       - run: blood run dev.tour.main -- 19000
       - run: scripts/example.sh
+      - run: python3 scripts/cli-compare.py 19000
+      - run: python3 scripts/cli-inserts.py 19000 10
+      - run: bin/slaughter --port 19000 top --once
       - if: failure()
         run: tail -c 5000 .tmp/ch/err.log || true

@@ -1,0 +1,565 @@
+/// The prompt: a line editor with history, completion and colours, and Ctrl-C for the running query.
+namespace terminal_client
+
+priv const MENU: u64 = 8
+/// A connection quiet for longer is checked before the next statement.
+priv const IDLE_NS: u64 = 20_000_000_000
+priv const HISTORY: u64 = 10_000
+
+/// A word that completion offers. `kind` is what `system.completions` calls it.
+@derive(slaughter.Row)
+pub struct Word { word: str, kind: str, parent: str }
+
+/// For servers without `system.completions`, and to colour before the words arrive.
+priv const KEYWORDS: str = "ADD ALL ALTER AND ANTI ANY ARRAY AS ASC ASOF ATTACH BETWEEN BY CASE CLUSTER COLUMN CREATE CROSS DATABASE DEDUPLICATE DEFAULT DELETE DESC DESCRIBE DETACH DISTINCT DROP ELSE END ENGINE EXCEPT EXISTS EXPLAIN FINAL FORMAT FROM FULL FUNCTION GLOBAL GRANT GROUP HAVING IF ILIKE IN INDEX INNER INSERT INTERSECT INTERVAL INTO IS JOIN KILL LEFT LIKE LIMIT MATERIALIZED MODIFY NOT NULL NULLS OFFSET ON OPTIMIZE OR ORDER OUTER OVER PARTITION PIPELINE PLAN PREWHERE PRIMARY QUALIFY QUERY RENAME RIGHT SAMPLE SELECT SEMI SET SETTINGS SHOW SYSTEM TABLE TABLES THEN TO TRUNCATE TTL UNION UPDATE USE USING VALUES VIEW WHEN WHERE WINDOW WITH"
+
+pub struct Editor {
+    text: str = "",
+    /// Byte position in `text`.
+    at: u64 = 0,
+    past: Vec<str> = [],
+    /// Where in `past` the arrows are; its length for the line being written.
+    spot: u64 = 0,
+    draft: str = "",
+    words: Vec<Word> = [],
+    menu: Vec<str> = [],
+    kinds: Vec<str> = [],
+    pick: u64 = 0,
+    /// Where the word being completed starts.
+    from: u64 = 0,
+    /// What Ctrl-R looks for.
+    search: Option<str> = .None,
+    /// How far back in history the search is.
+    hit: u64 = 0,
+    label: str = "",
+    color: bool = true,
+    /// Rows drawn above the cursor.
+    above: u64 = 0,
+}
+
+priv fn is_keyword(w: str) -> bool {
+    let up = std.text.ascii_upper_str(w)
+    let k: u64 = 0
+    while find(KEYWORDS, up, k) is .Some(i) {
+        let end = i + up.len()
+        if (i == 0 || KEYWORDS.byte(i - 1) == ' ') && (end == KEYWORDS.len() || KEYWORDS.byte(end) == ' ') { return true }
+        k = end
+    }
+    false
+}
+
+/// The colour of each piece of SQL.
+priv fn colour_of(s: str, p: Piece) -> str {
+    match p.kind {
+        .Comment => DIM,
+        .Text => RUST,
+        .Number => BONE,
+        .Quoted | .Space | .Other => "",
+        // `default.events` is a name, whatever its parts mean elsewhere.
+        .Word if p.to < s.len() && s.byte(p.to) == '.' || p.from > 0 && s.byte(p.from - 1) == '.' => "",
+        .Word => if is_keyword(s[p.from..p.to]) { "1;${BLOOD}" } else if p.to < s.len() && s.byte(p.to) == '(' { FLESH } else { "" },
+    }
+}
+
+priv fn next_char(s: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < s.len() && !s.is_char_boundary(i) { i += 1 }
+    std.num.min<u64>(i, s.len())
+}
+priv fn prev_char(s: str, at: u64) -> u64 {
+    if at == 0 { return 0 }
+    let i = at - 1
+    while i > 0 && !s.is_char_boundary(i) { i -= 1 }
+    i
+}
+priv fn in_word(b: u8) -> bool { is_word_byte(b) || is_digit(b) }
+priv fn word_left(s: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && !in_word(s.byte(i - 1)) { i -= 1 }
+    while i > 0 && in_word(s.byte(i - 1)) { i -= 1 }
+    i
+}
+priv fn word_right(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && !in_word(s.byte(i)) { i += 1 }
+    while i < s.len() && in_word(s.byte(i)) { i += 1 }
+    i
+}
+
+pub fn Editor.insert(mut e: Editor, s: str) {
+    e.text = "${e.text[0..e.at]}${s}${e.text[e.at..e.text.len()]}"
+    e.at += s.len()
+}
+
+/// Removes from `a` to `b` and leaves the cursor there.
+priv fn Editor.cut(mut e: Editor, a: u64, b: u64) {
+    e.text = "${e.text[0..a]}${e.text[b..e.text.len()]}"
+    e.at = a
+}
+
+priv fn Editor.set_text(mut e: Editor, move s: str) { e.at = s.len(); e.text = move s }
+
+priv fn Editor.line_start(e: Editor, at: u64) -> u64 { let i = at; while i > 0 && e.text.byte(i - 1) != '\n' { i -= 1 }; i }
+priv fn Editor.line_end(e: Editor, at: u64) -> u64 { let i = at; while i < e.text.len() && e.text.byte(i) != '\n' { i += 1 }; i }
+
+/// Up or down a line in the text, or through history from its first or last line.
+priv fn Editor.vertical(mut e: Editor, up: bool) {
+    let start = e.line_start(e.at)
+    let end = e.line_end(e.at)
+    let column = e.at - start
+    if up && start > 0 {
+        let s = e.line_start(start - 1)
+        e.at = std.num.min<u64>(s + column, start - 1)
+    } else if !up && end < e.text.len() {
+        e.at = std.num.min<u64>(end + 1 + column, e.line_end(end + 1))
+    } else {
+        if up && e.spot == 0 || !up && e.spot >= e.past.len() { return }
+        if e.spot == e.past.len() { e.draft = e.text.clone() }
+        e.spot = if up { e.spot - 1 } else { e.spot + 1 }
+        let s: str = if e.spot == e.past.len() { e.draft.clone() } else { e.past[e.spot].clone() }
+        e.set_text(move s)
+        return
+    }
+    while !e.text.is_char_boundary(e.at) { e.at -= 1 }
+}
+
+/// Finds an earlier statement that holds what Ctrl-R looks for.
+priv fn Editor.look_back(mut e: Editor, from: u64) {
+    let what: str = match e.search { .Some(s) => std.text.ascii_lower_str(s), .None => return }
+    let i = from
+    while i > 0 {
+        i -= 1
+        if find(std.text.ascii_lower_str(e.past[i]), what, 0) is .Some(_) {
+            e.hit = i
+            let s = e.past[i].clone()
+            e.set_text(move s)
+            return
+        }
+    }
+}
+
+/// Fills the menu with what could finish the word before the cursor.
+pub fn Editor.complete(mut e: Editor) {
+    e.menu = []
+    e.kinds = []
+    e.pick = 0
+    let from = e.at
+    while from > 0 && in_word(e.text.byte(from - 1)) { from -= 1 }
+    e.from = from
+    // Nothing inside a string or a comment.
+    for p in pieces(e.text) { if p.from < e.at && e.at <= p.to && (p.kind is .Text | .Comment) { return } }
+    let typed: str = e.text[from..e.at].clone()
+    let start = std.text.ascii_lower_str(typed)
+    let owner = ""
+    if from > 0 && e.text.byte(from - 1) == '.' {
+        let k = from - 1
+        while k > 0 && in_word(e.text.byte(k - 1)) { k -= 1 }
+        owner = e.text[k..from - 1].clone()
+    } else if start == "" { return }
+    let used: Vec<str> = []
+    for p in pieces(e.text) { if p.kind is .Word { used.push(e.text[p.from..p.to].clone()) } }
+    // `FROM t AS x` or `FROM t x`, then `x.`.
+    let real = owner.clone()
+    for i in 0..used.len() {
+        if used[i] == owner && i > 0 {
+            let before: u64 = if i > 1 && std.text.eq_ignore_ascii_case(used[i - 1], "AS") { i - 2 } else { i - 1 }
+            if e.words.any({ w => w.kind == "table" && w.word == used[before] }) { real = used[before].clone() }
+        }
+    }
+    // What the word before says may follow.
+    let last = ""
+    for p in pieces(e.text) { if p.kind is .Word && p.to <= from { let w: str = e.text[p.from..p.to].clone(); last = std.text.ascii_upper_str(w) } }
+    let source = match last { "FROM" | "JOIN" | "INTO" | "TABLE" | "DESCRIBE" | "DESC" | "TRUNCATE" | "OPTIMIZE" => true, _ => false }
+    let settings = used.any({ u => std.text.eq_ignore_ascii_case(u, "SETTINGS") || std.text.eq_ignore_ascii_case(u, "SET") })
+    let lower = start != "" && start == typed
+    let ranked: Vec<(u64, str, str)> = []
+    for w in e.words {
+        if owner != "" && w.parent != real { continue }
+        if !std.text.ascii_lower_str(w.word).starts_with(start) || w.word.len() == start.len() && w.word == typed { continue }
+        let fits = match w.kind {
+            "setting" => settings, "format" => last == "FORMAT", "table engine" => last == "ENGINE",
+            "table" | "database" | "table function" => true,
+            _ => !source && last != "FORMAT",
+        }
+        if !fits { continue }
+        let near = w.kind == "column" && used.any({ u => u == w.parent })
+        let rank: u64 = if near { 0 } else { match w.kind { "keyword" => 1, "table" => 2, "database" => 3, "function" => 4, "column" => 6, _ => 5 } }
+        // Columns of tables that are not in the query would drown the rest.
+        if rank == 6 && owner == "" { continue }
+        let text: str = if w.kind == "keyword" && lower { std.text.ascii_lower_str(w.word) } else { w.word.clone() }
+        ranked.push((rank, move text, w.kind.clone()))
+    }
+    ranked.sort_by({ (a: (u64, str, str), b: (u64, str, str)) -> std.Ordering =>
+        if a.0 != b.0 { a.0.cmp(b.0) } else if a.1.len() != b.1.len() { a.1.len().cmp(b.1.len()) } else { a.1.cmp(b.1) }
+    })
+    for r in ranked {
+        if e.menu.len() >= 100 { break }
+        if !e.menu.any({ m => m == r.1 }) { e.menu.push(r.1.clone()); e.kinds.push(r.2.clone()) }
+    }
+}
+
+priv fn Editor.accept(mut e: Editor) {
+    let w: str = e.menu[e.pick].clone()
+    // Names that are not plain words need quotes.
+    let plain = w.len() > 0 && !is_digit(w.byte(0))
+    for i in 0..w.len() { if !in_word(w.byte(i)) { plain = false } }
+    let kind = e.kinds[e.pick].clone()
+    if !plain && (kind == "table" || kind == "column" || kind == "database") { w = quote_name(w) }
+    let a = e.from
+    let b = e.at
+    e.cut(a, b)
+    e.insert(w)
+    e.menu = []
+}
+
+/// Everything to draw: rows of text, and the row and column of the cursor.
+pub fn Editor.rows(e: Editor, width: u64) -> (Vec<str>, u64, u64) {
+    let room = std.num.max<u64>(width, 20) - 1
+    let rows: Vec<str> = []
+    let row = std.bytes.Bytes.new()
+    let label: str = match e.search { .Some(s) => "history: ${s}  ", .None => "${e.label} " }
+    let indent = std.num.min<u64>(std.text.str_width(label), room / 2)
+    row.push_str(paint(label, FRESH, e.color))
+    let used = std.text.str_width(label)
+    let spot: (u64, u64) = (0, used)
+    let ps = pieces(e.text)
+    for p in ps {
+        let sgr: str = if e.color { colour_of(e.text, p) } else { "" }
+        if sgr != "" { row.push_str("\x1b[${sgr}m") }
+        let i = p.from
+        while i < p.to {
+            if i == e.at { spot = (rows.len(), used) }
+            let n = next_char(e.text, i)
+            let c = e.text[i..n].clone()
+            let line = c == "\n"
+            let shown: str = if line { "" } else if c == "\t" { "  " } else { visible(c, false) }
+            let w = std.text.str_width(shown)
+            if line || used + w > room {
+                if sgr != "" { row.push_str("\x1b[0m") }
+                rows.push(std.mem.replace(mut row, std.bytes.Bytes.new()).into_str_lossy())
+                let pad: u64 = if line { indent } else { 0 }
+                put_spaces(pad, mut row)
+                used = pad
+                if sgr != "" { row.push_str("\x1b[${sgr}m") }
+                if !line && i == e.at { spot = (rows.len(), used) }
+            }
+            row.push_str(shown)
+            used += w
+            i = n
+        }
+        if sgr != "" { row.push_str("\x1b[0m") }
+    }
+    if e.at == e.text.len() { spot = (rows.len(), used) }
+    rows.push(row.into_str_lossy())
+    if e.menu.len() > 0 {
+        let first: u64 = if e.pick >= MENU { e.pick + 1 - MENU } else { 0 }
+        let wide: u64 = 0
+        let last = std.num.min<u64>(e.menu.len(), first + MENU)
+        for i in first..last { wide = std.num.max<u64>(wide, std.num.min<u64>(40, std.text.str_width(e.menu[i]))) }
+        for i in first..last {
+            let line = " ${fit(visible(e.menu[i], false), wide, false)}  ${fit(e.kinds[i], 10, false)}"
+            rows.push("  ${paint(cut_to(line, room - 2), if i == e.pick { CHOSEN } else { DIM }, e.color)}")
+        }
+        if e.menu.len() > last { rows.push(paint("   and ${e.menu.len() - last} more", "2", e.color)) }
+    }
+    (rows, spot.0, spot.1)
+}
+
+/// Bytes that replace the last picture with this one.
+priv fn Editor.frame(mut e: Editor, width: u64, height: u64) -> std.bytes.Bytes {
+    let (rows, y, x) = e.rows(width)
+    // On a small screen, only the rows around the cursor.
+    let tall = std.num.max<u64>(height, 2) - 1
+    let first: u64 = if y >= tall { y + 1 - tall } else { 0 }
+    let last = std.num.min<u64>(rows.len(), first + tall)
+    let out = std.bytes.Bytes.new()
+    out.push_str("\x1b[?2026h\x1b[?25l")
+    if e.above > 0 { out.push_str("\x1b[${e.above}A") }
+    out.push_str("\r\x1b[J")
+    for i in first..last {
+        if i > first { out.push_str("\r\n") }
+        out.push_str(rows[i])
+    }
+    if last - 1 > y { out.push_str("\x1b[${last - 1 - y}A") }
+    out.push_byte('\r')
+    if x > 0 { out.push_str("\x1b[${x}C") }
+    out.push_str("\x1b[?25h\x1b[?2026l")
+    e.above = y - first
+    out
+}
+
+@derive(Copy, Eq)
+pub enum Did { Edit, Run, Quit, Clear }
+
+/// Handles a key.
+pub fn Editor.key(mut e: Editor, code: u32, mods: u8) -> Did {
+    let ctrl = mods & terminal.MOD_CTRL != 0
+    let alt = mods & terminal.MOD_ALT != 0
+    if e.search is .Some(what) {
+        let s = what.clone()
+        let typed = code >= 32 && code < 0xe000 && !ctrl && !alt
+        if ctrl && code == 'r' { let h = e.hit; e.look_back(h); return .Edit }
+        if typed || code == terminal.KEY_BACKSPACE {
+            if typed { let b = std.bytes.Bytes.new(); let _ = b.push_scalar(code); s = "${s}${b.into_str_lossy()}" } else { let n = prev_char(s, s.len()); s = s[0..n].clone() }
+            e.search = .Some(s)
+            let n = e.past.len()
+            e.look_back(n)
+            return .Edit
+        }
+        e.search = .None
+        if ctrl && (code == 'c' || code == 'g') || code == terminal.KEY_ESCAPE { e.set_text(""); return .Edit }
+    }
+    if e.menu.len() > 0 {
+        let n = e.menu.len()
+        if code == terminal.KEY_TAB && mods & terminal.MOD_SHIFT == 0 || code == terminal.KEY_DOWN { e.pick = (e.pick + 1) % n; return .Edit }
+        if code == terminal.KEY_TAB || code == terminal.KEY_UP { e.pick = (e.pick + n - 1) % n; return .Edit }
+        if code == terminal.KEY_ENTER { e.accept(); return .Edit }
+        e.menu = []
+        if code == terminal.KEY_ESCAPE { return .Edit }
+        // Typing on narrows the menu.
+        if !ctrl && !alt && (code < 128 && in_word(code.to_u8()) || code == terminal.KEY_BACKSPACE && e.at > e.from + 1) {
+            if code == terminal.KEY_BACKSPACE { let a = prev_char(e.text, e.at); let b = e.at; e.cut(a, b) } else { let b = std.bytes.Bytes.new(); let _ = b.push_scalar(code); e.insert(b.into_str_lossy()) }
+            e.complete()
+            return .Edit
+        }
+    }
+    let at = e.at
+    if ctrl {
+        match code {
+            'a' => e.at = e.line_start(at),
+            'e' => e.at = e.line_end(at),
+            'b' => e.at = prev_char(e.text, at),
+            'f' => if at < e.text.len() { e.at = next_char(e.text, at) },
+            'p' => e.vertical(true),
+            'n' => e.vertical(false),
+            'k' => { let b = e.line_end(at); let b2: u64 = if b == at && b < e.text.len() { b + 1 } else { b }; e.cut(at, b2) }
+            'u' => { let a = e.line_start(at); e.cut(a, at) }
+            'w' => { let a = word_left(e.text, at); e.cut(a, at) }
+            'j' => { e.insert("\n") }
+            'l' => return .Clear,
+            'r' => { e.search = .Some(""); e.hit = e.past.len() }
+            'c' => { e.set_text(""); e.spot = e.past.len() }
+            'd' => { if e.text == "" { return .Quit }; if at < e.text.len() { let b = next_char(e.text, at); e.cut(at, b) } }
+            x if x == terminal.KEY_LEFT => e.at = word_left(e.text, at),
+            x if x == terminal.KEY_RIGHT => e.at = word_right(e.text, at),
+            _ => {}
+        }
+        return .Edit
+    }
+    match code {
+        x if x == terminal.KEY_ENTER => {
+            if alt { e.insert("\n"); return .Edit }
+            if e.text.trim() == "" { return .Edit }
+            if complete(e.text) { return .Run }
+            e.insert("\n")
+        }
+        x if x == terminal.KEY_TAB => {
+            let start = e.line_start(at)
+            if e.text[start..at].trim() == "" { e.insert("  "); return .Edit }
+            e.complete()
+            if e.menu.len() == 1 { e.accept() }
+        }
+        x if x == terminal.KEY_BACKSPACE => { let a: u64 = if alt { word_left(e.text, at) } else { prev_char(e.text, at) }; e.cut(a, at) }
+        x if x == terminal.KEY_DELETE => if at < e.text.len() { let b = next_char(e.text, at); e.cut(at, b) },
+        x if x == terminal.KEY_LEFT => e.at = if alt { word_left(e.text, at) } else { prev_char(e.text, at) },
+        x if x == terminal.KEY_RIGHT => if at < e.text.len() { e.at = if alt { word_right(e.text, at) } else { next_char(e.text, at) } },
+        x if x == terminal.KEY_HOME => e.at = e.line_start(at),
+        x if x == terminal.KEY_END => e.at = e.line_end(at),
+        x if x == terminal.KEY_UP => e.vertical(true),
+        x if x == terminal.KEY_DOWN => e.vertical(false),
+        'b' if alt => e.at = word_left(e.text, at),
+        'f' if alt => e.at = word_right(e.text, at),
+        _ => if code >= 32 && code < 0xe000 || code > 0xf8ff && code < 0x110000 {
+            if alt { return .Edit }
+            let b = std.bytes.Bytes.new()
+            let _ = b.push_scalar(code)
+            e.insert(b.into_str_lossy())
+        }
+    }
+    .Edit
+}
+
+/// Reads one statement or several. `None` to leave.
+priv fn Editor.read(mut e: Editor) -> Option<str> needs { Screen } {
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false, inline: 1 })
+    let keys = terminal.input_stream()
+    let pending = std.bytes.Bytes.new()
+    e.set_text("")
+    e.spot = e.past.len()
+    e.above = 0
+    let did: Did = .Edit
+    while did is .Edit | .Clear {
+        let size = host.size()
+        if did is .Clear {
+            if !host.write(b"\x1b[H\x1b[2J") { did = .Quit; break }
+            e.above = 0
+            did = .Edit
+        }
+        let f = e.frame(size.ws_col.to_u64(), size.ws_row.to_u64())
+        if !host.write(f.view_of()) || !read_keys(mut host, mut keys, mut pending, 0) { did = .Quit; break }
+        loop {
+            match terminal.decode(mut keys, pending.view_of(), host.now()) {
+                .None => break,
+                .Key { code, mods, .. } => { did = e.key(code, mods); if !(did is .Edit) { break } }
+                .Paste { span } => {
+                    let s = text_from(pending.view_of()[span.off..span.off + span.len])
+                    let clean = s.replace("\r\n", "\n").replace("\r", "\n")
+                    e.menu = []
+                    e.insert(clean)
+                }
+                _ => {}
+            }
+        }
+        terminal.compact_input(mut keys, mut pending)
+    }
+    // Leaves the statement on the screen, with the cursor at its end for the host to go on below.
+    e.menu = []
+    e.search = .None
+    e.at = e.text.len()
+    let size = host.size()
+    let f = e.frame(size.ws_col.to_u64(), size.ws_row.to_u64())
+    f.push_str("\x1b7")
+    let _ = host.write(f.view_of())
+    let _ = host.close()
+    if did is .Run { .Some(e.text.clone()) } else { .None }
+}
+
+/// `$XDG_STATE_HOME/slaughter/history`, one statement per line.
+priv fn history_path() -> Option<str> needs { std.sys.Env } {
+    let dir: str = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+    if dir == "" { dir = "${std.sys.Env.var("HOME") ?? return .None}/.local/state" }
+    .Some("${dir}/slaughter/history")
+}
+
+priv fn Editor.load(mut e: Editor) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = history_path() else { return }
+    let all: str = std.sys.Fs.read_text(path) ?? ""
+    for line in all.split("\n") {
+        if line == "" { continue }
+        let b = std.bytes.Bytes.new()
+        unescape(line, mut b)
+        e.past.push(b.into_str_lossy())
+    }
+    if e.past.len() > HISTORY {
+        let n = e.past.len() - HISTORY
+        let keep: Vec<str> = []
+        for i in n..e.past.len() { keep.push(e.past[i].clone()) }
+        e.past = move keep
+    }
+}
+
+/// Keeps a statement, unless it starts with a space or may hold a password.
+pub fn worth_keeping(s: str) -> bool {
+    if s.starts_with(" ") { return false }
+    let low = std.text.ascii_lower_str(s)
+    for w in ["identified", "password", "secret", "access_key", "accountkey", "credential", "token", "crypt(", "hmac("] { if low.contains(w) { return false } }
+    // `scheme://user:password@host`
+    let at: u64 = 0
+    while find(low, "://", at) is .Some(i) {
+        at = i + 3
+        while at < low.len() && !is_space(low.byte(at)) && low.byte(at) != '\'' && low.byte(at) != '/' { if low.byte(at) == '@' { return false }; at += 1 }
+    }
+    // These take a password or key by position.
+    // Also inside comments.
+    let bare = low.replace("--", " ").replace("//", " ").replace("/*", " ").replace("*/", " ").replace("#", " ")
+    let ps = solid(bare)
+    let texts: u64 = 0
+    let outside = false
+    for p in ps {
+        if p.kind is .Text { texts += 1 }
+        if p.kind is .Word {
+            match bare[p.from..p.to] {
+                "s3" | "s3cluster" | "s3queue" | "gcs" | "oss" | "cosn" | "azureblobstorage" | "azureblobstoragecluster" | "azurequeue" | "mysql" | "postgresql" | "materializedpostgresql" | "mongodb" | "redis" | "remote" | "remotesecure" | "iceberg" | "icebergs3" | "icebergazure" | "deltalake" | "hudi" | "jdbc" | "odbc" => outside = true,
+                _ => {}
+            }
+        }
+    }
+    !(outside && texts > 2)
+}
+
+priv fn Editor.remember(mut e: Editor, s: str) needs { std.sys.Env, std.sys.Fs } {
+    if !worth_keeping(s) || e.past.len() > 0 && e.past[e.past.len() - 1] == s { return }
+    e.past.push(s.clone())
+    let .Some(path) = history_path() else { return }
+    let line = std.bytes.Bytes.new()
+    for i in 0..s.len() { match s.byte(i) { '\\' => line.push_str("\\\\"), '\n' => line.push_str("\\n"), '\r' => line.push_str("\\r"), b => line.push_byte(b) } }
+    line.push_byte('\n')
+    // Without a history file, everything else still works.
+    try {
+        std.sys.Fs.make_dir_all(path[0..path.len() - 8])?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o600)?
+        defer { std.sys.Fs.close(move fd) ?? () }
+        std.sys.Fs.write_all(fd, line.view_of())?
+    } catch { _ => {} }
+}
+
+priv fn Editor.learn(mut e: Editor, mut s: Session) needs { slaughter.Dial } {
+    let sql = "SELECT toValidUTF8(word) AS word, toString(context) AS kind, toValidUTF8(ifNull(belongs, '')) AS parent FROM system.completions WHERE context IN ('keyword', 'function', 'table function', 'table', 'column', 'database', 'data type', 'table engine', 'format', 'setting')"
+    e.words = try { s.conn.rows_with<Word>(sql, slaughter.Options {})? } catch { _ => [] }
+    if e.words.len() == 0 { for k in KEYWORDS.split(" ") { e.words.push(Word { word: k.clone(), kind: "keyword", parent: "" }) } }
+}
+
+/// An error, marked so that it stands out where much is red.
+priv fn oops(s: str, color: bool) -> str { if color { "${paint(" ERROR ", BADGE, true)} ${s}" } else { s.clone() } }
+
+priv const HELP: str = "Enter runs a statement once its brackets and quotes are closed; Alt-Enter starts a new line.\nTab completes. Up and Down go through history, Ctrl-R searches it.\nEnd a query with \\G for one value per line, or with FORMAT CSV, JSON, Markdown and so on.\nCtrl-C stops a running query. Ctrl-D, exit or quit leaves. A leading space keeps a line out of history."
+
+pub fn run_prompt(mut s: Session, format: Option<Format>, look: Look) needs { Shell, Screen, std.sys.Signals } fails { slaughter.Error } {
+    let signals = try { std.sys.Signals.open([.Int])? } catch { x => fail .Io("cannot listen for Ctrl-C: ${std.text.show(x)}") }
+    defer { signals.close() ?? () }
+    let e = Editor { color: look.color }
+    e.load()
+    e.learn(mut s)
+    if look.color && look.width >= 48 { std.sys.Stdio.eprintln("\n${logo()}") }
+    std.sys.Stdio.eprintln("${if look.width >= 48 { "  " } else { "" }}ClickHouse ${s.conn.server.major}.${s.conn.server.minor}.${s.conn.server.patch} at ${visible(s.cfg.host, false)}. Type help for the keys.\n")
+    let quiet_since = std.sys.Clock.now()
+    loop {
+        e.label = "${visible(s.cfg.database, false)} ❯"
+        let .Some(text) = e.read() else { break }
+        let word = std.text.ascii_lower_str(text.trim().replace(";", ""))
+        if word == "exit" || word == "quit" || word == "\\q" { break }
+        if word == "help" || word == "?" { std.sys.Stdio.eprintln(HELP); continue }
+        e.remember(text)
+        // The size may have changed since.
+        let view = Look { width: screen_width(), ..look }
+        if !s.conn.ready() || std.sys.Clock.now() - quiet_since > IDLE_NS {
+            let lost: str = try { s.wake()?; "" } catch { x => explain(x, "") }
+            if lost != "" { std.sys.Stdio.eprintln(oops(lost, look.color)); continue }
+        }
+        for st in statements(text) {
+            let t = std.time.Timer.start()
+            let bad: Option<slaughter.Error> = if insert_of(st.sql) is .Some(i) {
+                try {
+                    if i.data == "" { fail .Usage("write the rows after VALUES or FORMAT, or leave the prompt and pipe them in") }
+                    let named: Option<str> = i.format.clone()
+                    let data = std.bytes.Bytes.new()
+                    data.push_str(i.data)
+                    let n = s.insert(i, Source { text: move data, piped: false }, named)?
+                    std.sys.Stdio.eprintln(paint(if n > 0 { "${n} rows inserted in ${took(t.elapsed_ms())}" } else { "Done in ${took(t.elapsed_ms())}" }, "2", look.color))
+                    .None
+                } catch { x => .Some(x) }
+            } else {
+                match (try s.run(st, format, view, .Some(signals))) {
+                    .Ok(o) => {
+                        std.sys.Stdio.eprintln(o.summary(t.elapsed_ms(), look.color))
+                        // Ctrl-C is for everything that was still to run.
+                        if o.stopped { break }
+                        .None
+                    }
+                    .Err(x) => .Some(x),
+                }
+            }
+            if move bad is .Some(x) {
+                let stopped = match x { .Server { code, .. } => code == 394, _ => false }
+                std.sys.Stdio.eprintln(if stopped { paint("Stopped after ${took(t.elapsed_ms())}", "2", look.color) } else { oops(explain(x, st.sql), look.color) })
+                break
+            }
+            // What changes the names to complete, or the database to come back to.
+            let ps = solid(st.sql)
+            if ps.len() == 2 && word_is(st.sql, ps[0], "USE") { let name: str = st.sql[ps[1].from..ps[1].to].clone(); s.cfg.database = unquote(name) }
+            if ps.len() > 1 && (word_is(st.sql, ps[0], "CREATE") || word_is(st.sql, ps[0], "ALTER") || word_is(st.sql, ps[0], "USE")) { e.learn(mut s) }
+        }
+        std.sys.Stdio.eprintln("")
+        quiet_since = std.sys.Clock.now()
+    }
+}

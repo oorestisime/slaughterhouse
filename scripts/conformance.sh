@@ -1,6 +1,6 @@
 #!/bin/bash
 # Compares Slaughterhouse with ClickHouse's own client, byte for byte, for reads and inserts.
-cd "$(dirname "$0")/.."; S=bin/slaughter; P=19000; export SLAUGHTER_CA=$(cat .tmp/ch/ca.pem); T=.tmp/conf; mkdir -p $T; pass=0; fail=0
+cd "$(dirname "$0")/.."; S=bin/dev; P=19000; export SLAUGHTER_CA=$(cat .tmp/ch/ca.pem); T=.tmp/conf; mkdir -p $T; pass=0; fail=0
 port() { case $1 in tls*) echo 19440 ;; *) echo $P ;; esac; }
 ch() { clickhouse client --port $P "$@"; }
 SET="SETTINGS allow_suspicious_low_cardinality_types=1, output_format_binary_write_json_as_string=1"

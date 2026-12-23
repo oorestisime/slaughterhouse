@@ -1,0 +1,1322 @@
+/// Inserts of rows from a pipe, a file or the statement itself. Values go to ClickHouse as text and
+/// it turns them into the columns' types, so whatever it can read works here, and it does the checking.
+namespace terminal_client
+
+priv const BATCH_ROWS: u64 = 65_536
+priv const BATCH_BYTES: u64 = 16_777_216
+/// The most a single row may take while looking for its end.
+priv const MAX_ROW: u64 = 268_435_456
+
+@derive(Copy, Eq, Show)
+priv enum Rows { Csv, Tsv, Json, Values }
+
+/// ClickHouse settings for reading rows. As that happens here, these are the ones it knows.
+priv struct Reading { header: bool = true, null_default: bool = true, comma: u8 = 44 }
+
+priv fn Reading.of(settings: Vec<(str, str)>, rows: Rows) -> Reading fails { slaughter.Error } {
+    let r = Reading {}
+    for (name, value) in settings {
+        let low = std.text.ascii_lower_str(value)
+        let off = low == "0" || low == "false"
+        let known = off || low == "1" || low == "true"
+        match name {
+            "input_format_csv_detect_header" if known => if rows is .Csv { r.header = !off },
+            "input_format_tsv_detect_header" if known => if rows is .Tsv { r.header = !off },
+            "input_format_null_as_default" if known => r.null_default = !off,
+            "format_csv_delimiter" => {
+                if value.len() != 1 || value == "\"" || value == "\n" { fail .Usage("format_csv_delimiter has to be a single letter") }
+                r.comma = value.byte(0)
+            }
+            "input_format_parallel_parsing" => {}
+            "input_format_skip_unknown_fields" | "input_format_with_names_use_header" if known && !off => {}
+            "date_time_input_format" if value == "best_effort" => {}
+            n if n.starts_with("input_format_") || n.starts_with("format_") || n == "date_time_input_format" => fail .Usage("cannot insert with ${n} = ${value}: slaughter reads the rows itself, its own way. Leave the setting out"),
+            _ => {}
+        }
+    }
+    r
+}
+
+/// Where the rows come from: text after the statement, then standard input if `piped`.
+pub struct Source { text: std.bytes.Bytes, piped: bool }
+
+/// Appends some more input to `into`. False at the end.
+priv fn Source.more(mut s: Source, mut into: std.bytes.Bytes) -> bool needs { std.sys.Stdio } fails { slaughter.Error } {
+    if s.text.len() > 0 {
+        into.push_bytes(s.text.view_of())
+        into.push_byte('\n')
+        s.text.clear()
+        return true
+    }
+    if !s.piped { return false }
+    into.reserve(1_048_576)
+    try { std.sys.Stdio.read_in(mut into)? > 0 } catch { e => fail .Io("cannot read the input: ${std.text.show(e)}") }
+}
+
+/// One column being filled. `blank` is the text sent where there is no value.
+priv struct Target {
+    name: str, ty: slaughter.Type, simple: bool, nullable: bool, text: bool, truth: bool, map: bool, blank: str,
+    /// The type without `Nullable` and `LowCardinality`.
+    base: str,
+    /// SQL for a missing value, if the table has defaults.
+    fallback: str,
+    /// Which column of the block says that a value is missing, or 0 if a null says it.
+    flag: u64,
+}
+
+priv fn is_simple(ty: slaughter.Type) -> bool {
+    match ty.kind { .Array | .Tuple => false, .Nullable | .LowCardinality => is_simple(ty.kids[0]), _ => true }
+}
+/// The name of a type, looking through `Nullable` and `LowCardinality`.
+priv fn base_name(ty: slaughter.Type) -> str { if ty.kind is .Nullable | .LowCardinality { base_name(ty.kids[0]) } else { ty.name.clone() } }
+priv fn has_map(ty: slaughter.Type) -> bool {
+    if ty.name == "Map" { return true }
+    for k in ty.kids { if has_map(k) { return true } }
+    false
+}
+
+priv fn is_int(name: str) -> bool { name.starts_with("Int") || name.starts_with("UInt") }
+priv fn is_whole(s: [u8]) -> bool { s.len() > 0 && s.all({ x => is_digit(x) || x == '-' }) }
+priv fn is_time(name: str) -> bool { match name { "Date" | "Date32" | "DateTime" | "DateTime64" => true, _ => false } }
+
+/// Whether ClickHouse would read this type from text in a way that is not good enough: it has no
+/// text for maps, cuts integers that do not fit, and turns dates it cannot read into 1970. Alone,
+/// integers and dates are read by `read_leaf`; this is for those inside arrays, maps and tuples.
+priv fn is_loose(ty: slaughter.Type) -> bool {
+    if ty.name == "Map" || ty.kids.len() == 0 && (is_int(ty.name) || is_time(ty.name)) { return true }
+    for k in ty.kids { if is_loose(k) { return true } }
+    false
+}
+
+/// The type to read such a value as first.
+priv fn wide(ty: slaughter.Type) -> str {
+    if !is_loose(ty) { return ty.text.clone() }
+    match ty.kind {
+        .Nullable => "Nullable(${wide(ty.kids[0])})",
+        .LowCardinality => if ty.nullable { "Nullable(${wide(ty.kids[0])})" } else { wide(ty.kids[0]) },
+        .Array => "Array(${wide(ty.kids[0])})",
+        .Tuple => {
+            let s = ""
+            for k in ty.kids { s = "${s}${if s == "" { "" } else { ", " }}${wide(k)}" }
+            "Tuple(${s})"
+        }
+        _ => if is_time(ty.name) { "String" } else if ty.name == "UInt256" { "UInt256" } else { "Int256" },
+    }
+}
+
+/// SQL that turns `value`, of type `wide(ty)`, into `ty`, or fails if it does not fit.
+priv fn narrow(value: str, ty: slaughter.Type, depth: u64) -> str {
+    if !is_loose(ty) { return value.clone() }
+    let x = "x${depth}"
+    match ty.kind {
+        .LowCardinality if !ty.nullable => narrow(value, ty.kids[0], depth),
+        .LowCardinality | .Nullable => if is_time(ty.kids[0].name) { "if(isNull(${value}), NULL, ${read_leaf("ifNull(${value}, '1970-01-01')", ty.kids[0])})" } else { "accurateCast(${value}, ${quote_text("Nullable(${ty.kids[0].text})")})" },
+        .Array => {
+            let list: str = if is_loose(ty.kids[0]) { "arrayMap(${x} -> ${narrow(x, ty.kids[0], depth + 1)}, ${value})" } else { value.clone() }
+            if ty.name == "Map" { "CAST(${list}, ${quote_text(ty.text)})" } else { list }
+        }
+        .Tuple => {
+            let s = ""
+            for k in 0..ty.kids.len() { s = "${s}${if s == "" { "" } else { ", " }}${narrow("tupleElement(${value}, ${k + 1})", ty.kids[k], depth)}" }
+            "tuple(${s})"
+        }
+        _ => read_leaf(value, ty),
+    }
+}
+
+/// SQL that reads the text `x` as a plain type, and fails on what does not fit instead of cutting it.
+priv fn read_leaf(x: str, ty: slaughter.Type) -> str {
+    let args = type_args(ty.text)
+    // These read ISO 8601 and Unix times too. With 0 digits after the second they would stop at 1970
+    // and 2106, and a plain conversion to the smaller types would start over at their ends.
+    match ty.name {
+        "Date" => "toDate(accurateCast(toInt32(toDate32(parseDateTime64BestEffort(${x}, 3, 'UTC'))), 'UInt16'))",
+        "Date32" => "toDate32(parseDateTime64BestEffort(${x}, 3, 'UTC'))",
+        "DateTime" => {
+            let zone: str = if args.len() > 0 { ", ${args[0]}" } else { "" }
+            "toDateTime(accurateCast(intDiv(toUnixTimestamp64Milli(parseDateTime64BestEffort(${x}, 3${zone})), 1000), 'UInt32')${zone})"
+        }
+        "DateTime64" => "parseDateTime64BestEffort(${x}, ${if args.len() == 0 || args[0] == "0" { "3" } else { args[0].clone() }}${if args.len() > 1 { ", ${args[1]}" } else { "" }})",
+        _ => "accurateCast(${x}, ${quote_text(ty.text)})",
+    }
+}
+
+/// The type inside `Nullable` and `LowCardinality`.
+priv fn bare(ty: slaughter.Type) -> slaughter.Type { if ty.kind is .Nullable | .LowCardinality { bare(ty.kids[0]) } else { ty.clone() } }
+
+/// An empty value of a type that cannot be null, as text.
+priv fn blank_of(ty: slaughter.Type) -> str {
+    match ty.kind {
+        .Nullable => "NULL",
+        .Array => "[]",
+        .LowCardinality => if ty.nullable { "NULL" } else { blank_of(ty.kids[0]) },
+        .Tuple => {
+            let s = ""
+            for k in ty.kids { s = "${s}${if s == "" { "" } else { "," }}${blank_of(k)}" }
+            "(${s})"
+        }
+        _ => match ty.name {
+            "Date" | "Date32" => "'1970-01-01'", "DateTime" | "DateTime64" => "'1970-01-01 00:00:00'",
+            "Time" | "Time64" => "'00:00:00'", "UUID" => "'00000000-0000-0000-0000-000000000000'", "IPv4" => "'0.0.0.0'", "IPv6" => "'::'",
+            "Bool" => "false", "String" | "FixedString" => "''", "JSON" => "'{}'",
+            "Enum8" | "Enum16" => type_args(ty.text)[0].split("=")[0].trim().clone(),
+            _ => "0",
+        },
+    }
+}
+
+priv fn quote_text(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('\'')
+    put_escaped(s, mut out)
+    out.push_byte('\'')
+    out.into_str_lossy()
+}
+
+/// What turns the text in column `c` of the input into the type of its target.
+priv fn read_as(t: Target, c: str, flag: str) -> str {
+    let value: str = if t.base == "JSON" || t.base == "String" { c.clone() } else if t.simple { "if(isNull(${c}), NULL, ${read_leaf("assumeNotNull(${c})", bare(t.ty))})" } else { narrow("CAST(${c}, ${quote_text(wide(t.ty))})", t.ty, 0) }
+    if t.fallback == "" { return value }
+    let ty = quote_text(t.ty.text)
+    let other = "CAST((${t.fallback}), ${ty})"
+    if t.flag == 0 { "ifNull(${value}, ${other})" } else { "if(${flag} = 1, ${other}, ${if t.simple { value } else { "CAST(${value}, ${ty})" }})" }
+}
+
+/// A column of the table and the SQL for its value in a row that has none.
+priv struct Default { name: str, sql: str, given: bool, ty: str }
+
+/// The table's columns, or none if no column has a default.
+priv fn Session.defaults(mut s: Session, into: str) -> Vec<Default> needs { slaughter.Dial } fails { slaughter.Error } {
+    let out: Vec<Default> = []
+    let ps = solid(into)
+    let i: u64 = 0
+    while i < ps.len() && (word_is(into, ps[i], "INSERT") || word_is(into, ps[i], "INTO") || word_is(into, ps[i], "TABLE")) { i += 1 }
+    if i >= ps.len() || word_is(into, ps[i], "FUNCTION") { return out }
+    s.conn.query_with("DESCRIBE TABLE ${into[ps[i].from..into.len()]}", s.options(""))?
+    let b = slaughter.Block.new()
+    let any = false
+    while s.conn.next(mut b)? {
+        for r in 0..b.rows {
+            // Name, type, kind of default, default.
+            let sql = text_from(b.columns[3].bytes_at(r))
+            let given = sql != ""
+            let ty = quote_text(text_from(b.columns[1].bytes_at(r)))
+            if given { any = true } else { sql = "defaultValueOfTypeName(${ty})" }
+            out.push(Default { name: text_from(b.columns[0].bytes_at(r)), sql, given, ty })
+        }
+    }
+    if any { out } else { [] }
+}
+
+/// Whether `sql` uses the column `name`.
+priv fn mentions(sql: str, name: str) -> bool {
+    for p in pieces(sql) { if p.kind is .Word | .Quoted { let w: str = sql[p.from..p.to].clone(); if unquote(w) == name { return true } } }
+    // `a.b` of a Nested column is three pieces.
+    name.contains(".") && sql.contains(name)
+}
+
+/// Runs an insert whose rows come from here. Returns how many.
+pub fn Session.insert(mut s: Session, i: Insert, move src: Source, named: Option<str>) -> u64 needs { Shell } fails { slaughter.Error } {
+    if !s.conn.ready() { s.reopen()? }
+    let b = slaughter.Block.new()
+    let o = s.options("")
+    // An insert without rows, to learn the table's columns.
+    try { s.conn.insert_with("${i.into} ${i.columns} VALUES", o, mut b)? } catch {
+        slaughter.Error.Unsupported(why) => {
+            s.reopen()?
+            fail .Unsupported("${why}. To leave a column out, name the others: ${i.into} (a, b)")
+        }
+        e => {
+            if !s.cfg.json || !json_refused(e) { fail e }
+            s.cfg.json = false
+            s.reopen()?
+            s.conn.insert_with("${i.into} ${i.columns} VALUES", s.options(""), mut b)?
+        }
+    }
+    s.conn.finish()?
+    let head = std.bytes.Bytes.new()
+    if i.values {
+        head.push_str(i.data)
+        if i.data == "" { while src.more(mut head)? {} }
+        let text = text_from(head.view_of())
+        if solid(text).len() == 0 { return 0 }
+        if !same_bytes(text, head.view_of()) { fail .Usage("the rows are not UTF-8, which VALUES has to be. FORMAT CSV takes any bytes") }
+    }
+    let eof = i.values
+    while !eof && (head.len() < 65_536 || head.view_of().all({ x => is_space(x) })) {
+        if head.len() > MAX_ROW { fail .Usage("the input starts with nothing but blank lines") }
+        eof = !src.more(mut head)?
+    }
+    if head.len() >= 3 && head.byte(0) == 0xef && head.byte(1) == 0xbb && head.byte(2) == 0xbf { head.consume(3) }
+    let from: u64 = 0
+    while from < head.len() && (head.byte(from) == ' ' || head.byte(from) == '\n' || head.byte(from) == '\r') { from += 1 }
+    if from == head.len() {
+        // Blank lines are rows only for a single column, and then it matters what they are written in.
+        if head.len() == 0 || b.columns.len() > 1 { return 0 }
+        if named is .None { fail .Usage("the input is blank lines only. For a row each, add FORMAT CSV or FORMAT TSV") }
+    }
+    let names: Vec<str> = []
+    for c in b.columns { names.push(c.name.clone()) }
+    let rows: Rows = if i.values { .Values } else if named is .Some(n) { rows_named(n)? } else { guess(head.view_of()[from..head.len()]) }
+    let reading = Reading.of(s.effective(i.settings), rows)?
+    // For a single column, blank lines are rows too.
+    if b.columns.len() == 1 && (rows is .Csv | .Tsv) { from = 0 }
+    // Which column each field belongs to.
+    let order: Vec<u64> = []
+    // How many lines at the top are not rows.
+    let skip: u64 = 0
+    if rows is .Csv | .Tsv {
+        let first: Vec<str> = []
+        let after = from
+        while true {
+            if first_line(head.view_of(), rows, eof, reading.comma, mut after, mut first) { break }
+            // The line goes on beyond what has been read.
+            let goal = head.len() * 2
+            if goal > MAX_ROW { fail .Usage("line 1 does not end") }
+            while !eof && head.len() < goal { eof = !src.more(mut head)? }
+        }
+        // A header is a first line that only has names of columns. ClickHouse has a setting against that.
+        let kind: str = match named { .Some(n) => std.text.ascii_lower_str(n), .None => "" }
+        let typed = kind.ends_with("types")
+        let titled = typed || kind.ends_with("names")
+        let look = titled || reading.header
+        let header = look && first.len() > 0 && first.all({ f => names.any({ n => n == f }) })
+        if titled && !header { for f in first { if !names.any({ n => n == f }) { fail .Usage("the first line names ${f}, which is not a column of the table") } } }
+        if header {
+            skip = 1
+            // A second line may name their types, unless the format says that it does not.
+            if typed || named is .None || !titled {
+                let second: Vec<str> = []
+                while !first_line(head.view_of(), rows, eof, reading.comma, mut after, mut second) && head.len() < MAX_ROW / 2 { eof = !src.more(mut head)? }
+                // TSV has the quotes in them escaped.
+                for j in 0..second.len() { second[j] = std.text.replace(second[j], "\\'", "'") }
+                if second.len() > 0 && (typed || second.all({ t => is_type(t) })) {
+                    // As in ClickHouse, these have to be the types of the table.
+                    let same = second.len() == first.len()
+                    if same { for j in 0..first.len() { for k in 0..names.len() { if names[k] == first[j] && b.columns[k].ty.text != second[j] { same = false } } } }
+                    if !same {
+                        let all = std.text.join(second, ", ")
+                        fail .Usage(if typed { "the second line has to name the types of the columns, and says ${all}" } else { "the second line reads like types, ${all}, but not those of the table. If it is a row, add FORMAT ${if rows is .Csv { "CSV" } else { "TSV" }}WithNames" })
+                    }
+                    skip = 2
+                }
+            }
+        }
+        if header { for f in first { for k in 0..names.len() { if names[k] == f { order.push(k) } } } } else { for k in 0..names.len() { order.push(k) } }
+    } else { for k in 0..names.len() { order.push(k) } }
+
+    let defaults = s.defaults(i.into)?
+    // Names for the input that no column has.
+    let mark = "_in_"
+    while defaults.any({ d => d.name.starts_with(mark) }) || names.any({ n => n.starts_with(mark) }) { mark = "_${mark}" }
+    let targets: Vec<Target> = []
+    let columns = ""
+    let shape = ""
+    let flags: u64 = 0
+    for k in order {
+        let ty = b.columns[k].ty.clone()
+        let base = base_name(ty)
+        let simple = is_simple(ty) && base != "JSON"
+        let text = base == "String" || base == "FixedString"
+        let nullable = is_nullable(ty)
+        let fallback = ""
+        for d in defaults { if d.name == names[k] && (d.given || simple && !nullable) { fallback = d.sql.clone() } }
+        let flag: u64 = if fallback != "" && (nullable || !simple) { flags += 1; order.len() + flags - 1 } else { 0 }
+        let blank: str = if base == "JSON" { "{}" } else if simple { let t = blank_of(bare(ty)); unquote(t) } else { blank_of(ty) }
+        let t = Target { name: names[k].clone(), simple, nullable, text, truth: base == "Bool" || text, map: has_map(ty), blank, base, fallback, flag, ty: move ty }
+        let sep: str = if columns == "" { "" } else { ", " }
+        columns = "${columns}${sep}${quote_name(t.name)}"
+        shape = "${shape}${sep}${mark}${targets.len()} ${if t.simple { "Nullable(String)" } else { "String" }}"
+        targets.push(move t)
+    }
+    for k in 0..flags { shape = "${shape}, ${mark}${order.len() + k} UInt8" }
+    let reads = ""
+    for k in 0..targets.len() {
+        let t = targets[k]
+        reads = "${reads}${if k > 0 { ", " } else { "" }}${read_as(t, "${mark}${k}", "${mark}${t.flag}")}${if defaults.len() > 0 { " AS ${quote_name(t.name)}" } else { "" }}"
+    }
+    let source = "FROM input(${quote_text(shape)})"
+    if defaults.len() > 0 {
+        // Defaults may use other columns, by name, also ones this insert leaves out.
+        let used = ""
+        for t in targets { used = "${used} ${t.fallback}" }
+        let left: Vec<u64> = []
+        for d in 0..defaults.len() { if !targets.any({ t => t.name == defaults[d].name }) { left.push(d) } }
+        let more = true
+        while more {
+            more = false
+            for j in 0..left.len() {
+                let d = defaults[left[j]]
+                if !mentions(used, d.name) { continue }
+                reads = "${reads}, CAST((${d.sql}), ${d.ty}) AS ${quote_name(d.name)}"
+                used = "${used} ${d.sql}"
+                let _ = left.remove(j) ?? 0
+                more = true
+                break
+            }
+        }
+        source = "FROM (SELECT ${reads} ${source})"
+        reads = columns.clone()
+    }
+    let worked: Vec<Option<std.bytes.Bytes>> = if rows is .Values { s.work_out(targets, head.view_of(), settings_in(i.settings))? } else { [] }
+    let out = slaughter.Block.new()
+    let sql = "${i.into} (${columns}) ${i.settings} SELECT ${reads} ${source} FORMAT Native"
+    let o = s.options("")
+    // Without this ClickHouse may read a float one step off.
+    o.settings.push(slaughter.Pair { name: "precise_float_parsing", value: "1" })
+    o.settings.push(slaughter.Pair { name: "insert_null_as_default", value: "1" })
+    s.conn.insert_with(sql, o, mut out)?
+    let w = Writer { targets: move targets, block: move out, strict: !reading.null_default }
+    let bad: Option<slaughter.Error> = try {
+        match rows {
+            .Csv => read_csv(mut s.conn, mut w, move head, mut src, skip, reading.comma)?,
+            .Tsv => read_tsv(mut s.conn, mut w, move head, mut src, skip)?,
+            .Json => read_json(mut s.conn, mut w, move head, mut src)?,
+            .Values => read_values(mut s.conn, mut w, head.view_of(), worked)?,
+        }
+        w.flush(mut s.conn)?
+        s.conn.finish()?
+        .None
+    } catch { e => .Some(e) }
+    if move bad is .Some(e) {
+        // An insert cannot be called off, only hung up on. What was not sent is not stored.
+        let safe = w.sent == 0
+        if !s.conn.ready() { s.reopen()? }
+        let more: str = match e {
+            .Server { .. } => if w.sends < 2 { ". Nothing was inserted" } else { ". Some of the rows may be in the table" },
+            _ => if safe { ". Nothing was inserted" } else { ". Some of the rows before it may be in the table" },
+        }
+        match move e {
+            .Usage(why) => fail .Usage("${why}${more}"),
+            .Io(why) => fail .Io("${why}${more}"),
+            .Server { code, name, message } => fail .Server { code, name, message: "${plain_reason(message, w.targets)}${more}" },
+            x => fail x,
+        }
+    }
+    if w.ignored.len() > 0 { std.sys.Stdio.eprintln("Left out, as the table has no such column: ${visible(std.text.join(w.ignored, ", "), false)}") }
+    w.rows
+}
+
+/// Why the server refused a value and in which column, without the SQL this client wrote around it.
+priv fn plain_reason(m: str, targets: Vec<Target>) -> str {
+    let end = find(m, ": while ", 0) ?? m.len()
+    if find(m, ". Note: there are", 0) is .Some(n) { end = std.num.min<u64>(end, n) }
+    let column = ""
+    if find(m, "_in_", end) is .Some(at) {
+        let to = at + 4
+        while to < m.len() && is_digit(m.byte(to)) { to += 1 }
+        let k = std.num.parse_u64(m[at + 4..to]) ?? std.u64.MAX
+        if k < targets.len() { column = ", for column ${targets[k].name}" }
+    }
+    "${m[0..end]}${column}"
+}
+
+priv fn is_nullable(ty: slaughter.Type) -> bool { ty.kind is .Nullable || ty.kind is .LowCardinality && ty.nullable }
+
+/// A value after `VALUES`: its text, nothing, or an expression that only the server can work out.
+priv enum Given { Text(std.bytes.Bytes), Number(str), Null, Missing, Formula }
+
+/// What the pieces `ps[a..b]` of `s` say for a column.
+priv fn given(t: Target, s: str, ps: Vec<Piece>, a: u64, b: u64) -> Given {
+    let p = ps[a]
+    let out = std.bytes.Bytes.new()
+    if b - a == 1 {
+        if word_is(s, p, "NULL") { return .Null }
+        if word_is(s, p, "DEFAULT") { return .Missing }
+        if p.kind is .Text && s.byte(p.from) == '\'' { unquote_to(s[p.from..p.to], mut out); return .Text(move out) }
+    }
+    if t.simple {
+        let last = ps[b - 1]
+        let time = is_time(t.base)
+        let sign = b - a == 2 && p.kind is .Other && s.byte(p.from) == '-' && p.to == last.from
+        if !(last.kind is .Number) || b - a > 1 && !sign { return .Formula }
+        for i in last.from..last.to { if !is_digit(s.byte(i)) && !(s.byte(i) == '.' && (time || t.base.starts_with("Float") || t.base.starts_with("Decimal"))) { return .Formula } }
+        if time { return .Number(s[p.from..last.to].clone()) }
+        if !(is_int(t.base) || t.base.starts_with("Float") || t.base.starts_with("Decimal") || t.base == "String") { return .Formula }
+        out.push_str(s[p.from..last.to])
+        return .Text(move out)
+    }
+    // An array, map or tuple written out in full reads as it is.
+    if !(p.kind is .Other) || t.base == "JSON" { return .Formula }
+    for i in a..b {
+        let q = ps[i]
+        let c = s.byte(q.from)
+        let plain = match q.kind {
+            .Text => c == '\'',
+            .Number => true,
+            .Word => word_is(s, q, "NULL") || word_is(s, q, "true") || word_is(s, q, "false"),
+            .Other => c == '[' || c == ']' || c == '(' || c == ')' || c == '{' || c == '}' || c == ',' || c == ':' || c == '-' && i > a && ps[i - 1].kind is .Other && q.to == ps[i + 1].from,
+            _ => false,
+        }
+        if !plain { return .Formula }
+        if i > a && ps[i - 1].to != q.from { out.push_byte(' ') }
+        if q.kind is .Text {
+            let raw = std.bytes.Bytes.new()
+            unquote_to(s[q.from..q.to], mut raw)
+            out.push_byte('\'')
+            put_escaped(raw.view_of(), mut out)
+            out.push_byte('\'')
+        } else { out.push_str(s[q.from..q.to]) }
+    }
+    .Text(move out)
+}
+
+/// Where each value of each row is, as ranges of `ps`.
+priv fn value_rows(s: str, ps: Vec<Piece>, width: u64) -> Vec<(u64, u64)> fails { slaughter.Error } {
+    let out: Vec<(u64, u64)> = []
+    // The brackets that are open.
+    let open: Vec<u8> = []
+    let from: u64 = 0
+    let row: u64 = 0
+    let comma = false
+    for i in 0..ps.len() {
+        if !ps[i].closed { fail .Usage("row ${row + 1} does not end") }
+        let c: u8 = if ps[i].kind is .Other { s.byte(ps[i].from) } else { 0 }
+        if open.len() == 0 {
+            if c == ',' && row > 0 && !comma { comma = true; continue }
+            comma = false
+            if c != '(' { fail .Usage("after VALUES come rows such as (1, 'a'), not ${cut_to(visible(s[ps[i].from..std.num.min<u64>(s.len(), ps[i].from + 200)], false), 40)}") }
+            open.push(')')
+            from = i + 1
+            row += 1
+            continue
+        }
+        let shut = c == ')' || c == ']' || c == '}'
+        if shut && c != open[open.len() - 1] { fail .Usage("row ${row} has brackets that do not match") }
+        if open.len() == 1 && (c == ',' || shut) {
+            if i == from { fail .Usage("row ${row} has a value missing") }
+            out.push((from, i))
+            from = i + 1
+            if shut {
+                open.clear()
+                if out.len() != row * width { fail .Usage("row ${row} has ${out.len() + width - row * width} values, not ${width}") }
+            }
+        } else if c == '(' { open.push(')') } else if c == '[' { open.push(']') } else if c == '{' { open.push('}') } else if shut { open.truncate(open.len() - 1) }
+    }
+    if open.len() > 0 { fail .Usage("row ${row} does not end") }
+    out
+}
+
+/// Has the server work out the expressions among the values, in the order they come.
+priv fn Session.work_out(mut s: Session, targets: Vec<Target>, data: [u8], settings: Vec<(str, str)>) -> Vec<Option<std.bytes.Bytes>> needs { slaughter.Dial } fails { slaughter.Error } {
+    let text = text_from(data)
+    let ps = solid(text)
+    let spans = value_rows(text, ps, targets.len())?
+    let out: Vec<Option<std.bytes.Bytes>> = []
+    // The row each is in, and whether its value has come.
+    let rows: Vec<u64> = []
+    let came: Vec<bool> = []
+    let sql = ""
+    for i in 0..spans.len() {
+        let t = targets[i % targets.len()]
+        if given(t, text, ps, spans[i].0, spans[i].1) is .Formula {
+            let from = ps[spans[i].0].from
+            let to = ps[spans[i].1 - 1].to
+            // Each in a query of its own, or the server would call generateUUIDv4() once for all of them.
+            // Nothing here has a name that an expression could use.
+            sql = "${sql}${if sql == "" { "" } else { " UNION ALL " }}SELECT toUInt32(${out.len()}), CAST(${as_text(t, text[from..to])}, 'Nullable(String)')"
+            out.push(.None)
+            rows.push(i / targets.len() + 1)
+            came.push(false)
+        }
+        if sql != "" && (i + 1 == spans.len() || out.len() % 200 == 0) {
+            let o = s.options("")
+            for (name, value) in settings { o.settings.push(slaughter.Pair { name: name.clone(), value: value.clone() }) }
+            o.settings.push(slaughter.Pair { name: "max_query_size", value: "${sql.len() + 1_000_000}" })
+            s.conn.query_with(sql, o)?
+            let b = slaughter.Block.new()
+            let twice: u64 = 0
+            while s.conn.next(mut b)? {
+                for r in 0..b.rows {
+                    let k = b.columns[0].u32_at(r).to_u64()
+                    if came[k] { twice = rows[k] }
+                    came[k] = true
+                    if !b.columns[1].is_null(r) {
+                        let v = std.bytes.Bytes.new()
+                        v.push_bytes(b.columns[1].child(0).bytes_at(r))
+                        out[k] = .Some(move v)
+                    }
+                }
+            }
+            if twice > 0 { fail .Usage("row ${twice} has an expression with more than one value") }
+            for k in 0..came.len() { if !came[k] { fail .Usage("row ${rows[k]} has an expression without a value") } }
+            sql = ""
+        }
+    }
+    out
+}
+
+/// SQL for the text of an expression once it has the type of its column.
+priv fn as_text(t: Target, e: str) -> str {
+    let ty = quote_text(t.ty.text)
+    // To a float, accurateCast refuses all that is not exact, such as 0.1.
+    if !t.simple { return if t.base == "JSON" { "toString(${e})" } else { "toString(${if is_loose(t.ty) { "accurateCast" } else { "CAST" }}((${e}), ${ty}))" } }
+    let inner = quote_text("Nullable(${bare(t.ty).text})")
+    if t.base == "DateTime" || t.base == "DateTime64" { return "concat(toString(toTimeZone(accurateCast((${e}), ${inner}), 'UTC')), 'Z')" }
+    "toString(${if t.base.starts_with("Float") { "CAST" } else { "accurateCast" }}((${e}), ${inner}))"
+}
+
+priv fn read_values(mut c: slaughter.Conn, mut w: Writer, data: [u8], worked: Vec<Option<std.bytes.Bytes>>) needs { Shell } fails { slaughter.Error } {
+    let text = text_from(data)
+    let ps = solid(text)
+    let width = w.targets.len()
+    let spans = value_rows(text, ps, width)?
+    let next: u64 = 0
+    for i in 0..spans.len() {
+        let k = i % width
+        match given(w.targets[k], text, ps, spans[i].0, spans[i].1) {
+            .Text(v) => if v.len() == 0 && !w.targets[k].text { fail .Usage("row ${i / width + 1} has '' for column ${w.targets[k].name}") } else { w.put_text(k, v.view_of()) },
+            .Number(v) => w.put_number(k, v),
+            .Null => w.put_null(k, false),
+            .Missing => w.put_null(k, true),
+            .Formula => {
+                match worked[next] { .Some(v) => w.put_text(k, v.view_of()), .None => w.put_null(k, false) }
+                next += 1
+            }
+        }
+        if k + 1 == width { w.end_row(mut c)? }
+    }
+}
+
+priv fn rows_named(n: str) -> Rows fails { slaughter.Error } {
+    match std.text.ascii_lower_str(n) {
+        "csv" | "csvwithnames" | "csvwithnamesandtypes" => .Csv,
+        "tsv" | "tsvwithnames" | "tsvwithnamesandtypes" | "tabseparated" | "tabseparatedwithnames" | "tabseparatedwithnamesandtypes" => .Tsv,
+        "json" | "jsonl" | "jsonlines" | "jsoneachrow" | "ndjson" => .Json,
+        _ => fail .Usage("cannot read ${n}; there is csv, tsv, jsonl and VALUES"),
+    }
+}
+
+priv fn guess(b: [u8]) -> Rows {
+    if b[0] == '{' || b[0] == '[' { return .Json }
+    let i: u64 = 0
+    let fresh = true
+    while i < b.len() && b[i] != '\n' {
+        if b[i] == '\t' && !fresh { return .Tsv }
+        if fresh && b[i] == '"' {
+            // A tab inside quotes says nothing, if these are the quotes of a CSV field.
+            let f = CsvField {}
+            if csv_field(b, i, 44, true, mut f) is .Ready {
+                if f.last { return .Csv }
+                i = f.next
+                continue
+            }
+        }
+        if b[i] == '\t' { return .Tsv }
+        fresh = b[i] == ',' || fresh && b[i] == ' '
+        i += 1
+    }
+    .Csv
+}
+
+priv fn is_type(t: str) -> bool { t != "" && (try { let c = slaughter.Column.new("x", t)?; c.name == "x" } catch { _ => false }) }
+
+/// Reads the fields of the line at `at` into `out` and moves past it. False if it is not all there.
+priv fn first_line(b: [u8], rows: Rows, eof: bool, comma: u8, mut at: u64, mut out: Vec<str>) -> bool {
+    out.clear()
+    if at >= b.len() { return eof }
+    if rows is .Csv {
+        let f = CsvField { next: at }
+        while true {
+            match csv_field(b, f.next, comma, eof, mut f) {
+                .Ready => {}
+                .More => return false,
+                // Reading the rows will say what is wrong.
+                _ => { out.clear(); return true }
+            }
+            let raw = std.bytes.Bytes.new()
+            f.put(b, mut raw)
+            out.push(raw.into_str_lossy())
+            if f.last { at = f.next; return true }
+        }
+    }
+    let from = at
+    for i in at..b.len() {
+        if b[i] == '\t' || b[i] == '\n' {
+            out.push(text_from(b[from..i]).trim().clone())
+            from = i + 1
+            if b[i] == '\n' { at = from; return true }
+        }
+    }
+    if !eof { return false }
+    out.push(text_from(b[from..b.len()]).trim().clone())
+    at = b.len()
+    true
+}
+
+pub fn text_from(b: [u8]) -> str { let x = std.bytes.Bytes.new(); x.push_bytes(b); x.into_str_lossy() }
+
+/// Whether this is digits, with a sign or a point at most.
+priv fn is_number(v: [u8]) -> bool {
+    let from: u64 = if v.len() > 0 && v[0] == '-' { 1 } else { 0 }
+    let points: u64 = 0
+    for i in from..v.len() { if v[i] == '.' && i > from && i + 1 < v.len() { points += 1 } else if !is_digit(v[i]) { return false } }
+    v.len() > from && points < 2
+}
+
+/// The date or time that a bare number stands for, written out, or `None` if it stands for none.
+/// As ClickHouse has it: seconds since 1970 for DateTime, days for dates. For DateTime64, `ticks` are
+/// units of its last digit; that is how JSON and VALUES are read. Elsewhere they are seconds up to the
+/// year 2299 and units beyond, and a date is 20260131.
+priv fn time_text(v: str, ty: slaughter.Type, ticks: bool) -> Option<str> {
+    let minus = v.starts_with("-")
+    let digits: str = v[(if minus { 1u64 } else { 0u64 })..v.len()].clone()
+    let part = ""
+    if find(digits, ".", 0) is .Some(p) { part = digits[p + 1..digits.len()].clone(); digits = digits[0..p].clone() }
+    if digits.len() > 19 { return .None }
+    let n = std.num.parse_u64(digits) ?? return .None
+    if ty.name == "Date" || ty.name == "Date32" {
+        if part != "" { return .None }
+        if ticks { return if n > 200_000 || ty.name == "Date" && (minus || n > 65_535) { .None } else { day_text(n.to_i64() * (if minus { -1 } else { 1 })) } }
+        if digits.len() != 8 || minus { return .None }
+        return .Some("${digits[0..4]}-${digits[4..6]}-${digits[6..8]}")
+    }
+    // 4 digits are more likely a year.
+    if !ticks && part == "" && digits.len() < 5 { return .None }
+    let scale: u64 = 0
+    if ty.name == "DateTime64" { let args = type_args(ty.text); scale = if args.len() > 0 { number(args[0]) } else { 3 } }
+    let one: u64 = 1
+    for _ in 0..scale { one = one * 10 }
+    if ty.name == "DateTime" && part != "" || part.len() > 9 { return .None }
+    let secs = n
+    if ty.name == "DateTime64" && part == "" && (ticks || n >= 10_413_792_000) {
+        secs = n / one
+        part = "${n % one}"
+        while part.len() < scale { part = "0${part}" }
+    }
+    if secs > 20_000_000_000 { return .None }
+    // Before 1970 the fraction still counts forward.
+    let whole: i64 = secs.to_i64()
+    if minus {
+        whole = 0 - whole
+        let left = number(part)
+        if left > 0 {
+            let full: u64 = 1
+            for _ in 0..part.len() { full = full * 10 }
+            let rest = "${full - left}"
+            while rest.len() < part.len() { rest = "0${rest}" }
+            part = rest
+            whole -= 1
+        }
+    }
+    let day = floor_div(whole, 86_400)
+    let s = (whole - day * 86_400).to_u64()
+    .Some("${day_text(day) ?? return .None} ${two(s / 3600)}:${two(s / 60 % 60)}:${two(s % 60)}${if part != "" { ".${part}" } else { "" }}Z")
+}
+
+/// The date that is `n` days after 1 January 1970, if ClickHouse has it.
+priv fn day_text(n: i64) -> Option<str> {
+    if n < -25_567 || n > 120_529 { return .None }
+    // Counted from 1 March of the year 0, so that leap days come last.
+    let z = (n + 719_468).to_u64()
+    let era = z / 146_097
+    let doe = z % 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    .Some("${yoe + era * 400 + (if month <= 2 { 1 } else { 0 })}-${two(month)}-${two(doy - (153 * mp + 2) / 5 + 1)}")
+}
+
+/// Whether a whole number fits an integer type. ClickHouse checks the smaller ones itself.
+priv fn fits(digits: [u8], minus: bool, name: str) -> bool {
+    let i: u64 = 0
+    while i < digits.len() && digits[i] == '0' { i += 1 }
+    let n = digits.len() - i
+    let top: str = match name {
+        "Int64" => "9223372036854775807", "UInt64" => "18446744073709551615",
+        "Int128" => "170141183460469231731687303715884105727", "UInt128" => "340282366920938463463374607431768211455",
+        "Int256" => "57896044618658097711785492504343953926634992332820282019728792003956564819967",
+        "UInt256" => "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+        _ => return n < 19,
+    }
+    if minus && name.starts_with("U") { return n == 0 }
+    if n != top.len() { return n < top.len() }
+    for k in 0..n {
+        // One more fits below zero.
+        let most = top.byte(k) + (if minus && k + 1 == n { 1u8 } else { 0u8 })
+        if digits[i + k] != most { return digits[i + k] < most }
+    }
+    true
+}
+
+priv fn has_int(ty: slaughter.Type) -> bool {
+    if ty.kids.len() == 0 && is_int(ty.name) { return true }
+    for k in ty.kids { if has_int(k) { return true } }
+    false
+}
+
+/// Whether every type inside that is an integer is a UInt256, for which `wide` has no larger type.
+priv fn only_u256(ty: slaughter.Type) -> bool {
+    if ty.kids.len() == 0 && is_int(ty.name) && ty.name != "UInt256" { return false }
+    for k in ty.kids { if !only_u256(k) { return false } }
+    true
+}
+
+/// Whether the integers in a value are ones ClickHouse can read without starting over from 0.
+priv fn fits_all(v: [u8], t: Target) -> bool {
+    if v.len() < 19 || t.text { return true }
+    if t.simple {
+        if !is_int(t.base) { return true }
+        let from: u64 = if v[0] == '-' || v[0] == '+' { 1 } else { 0 }
+        return !v[from..v.len()].all({ x => is_digit(x) }) || fits(v[from..v.len()], v[0] == '-', t.base)
+    }
+    if v.len() < 77 || !has_int(t.ty) { return true }
+    let large = only_u256(t.ty)
+    let most: str = if large { "UInt256" } else { "Int256" }
+    let i: u64 = 0
+    while i < v.len() {
+        if v[i] == '\'' {
+            i += 1
+            while i < v.len() && v[i] != '\'' { i += if v[i] == '\\' { 2 } else { 1 } }
+            i += 1
+            continue
+        }
+        let from = i
+        while i < v.len() && is_digit(v[i]) { i += 1 }
+        if i > from && !fits(v[from..i], !large && from > 0 && v[from - 1] == '-', most) { return false }
+        if i == from { i += 1 }
+    }
+    true
+}
+
+priv fn same_bytes(a: [u8], b: [u8]) -> bool { a == b }
+
+/// Fills a block and sends it whenever it is large enough. `odd` is a value that cannot go in.
+priv struct Writer { targets: Vec<Target>, block: slaughter.Block, bytes: u64 = 0, rows: u64 = 0, sent: u64 = 0, sends: u64 = 0, ignored: Vec<str> = [], odd: str = "", strict: bool = false }
+
+priv fn Writer.put(mut w: Writer, k: u64, v: [u8]) {
+    w.bytes += v.len()
+    let f = w.targets[k].flag
+    if f > 0 { w.block.columns[f].push_u8(0) }
+    if w.targets[k].simple {
+        w.block.columns[k].push_null_flag(false)
+        w.block.columns[k].child_mut(0) { mut c => c.push_bytes(v) }
+    } else { w.block.columns[k].push_bytes(v) }
+}
+
+/// Null, or no value at all if `missing`. Both become the default of a column that cannot be null.
+priv fn Writer.put_null(mut w: Writer, k: u64, missing: bool) {
+    if w.strict && !missing && !w.targets[k].nullable { w.odd = "column ${w.targets[k].name} cannot hold NULL" }
+    let blank = w.targets[k].blank.clone()
+    let f = w.targets[k].flag
+    if f > 0 { w.block.columns[f].push_u8(if missing || !w.targets[k].nullable { 1 } else { 0 }) }
+    if w.targets[k].simple {
+        w.block.columns[k].push_null_flag(true)
+        // The server reads the text under a null too, and must be able to.
+        w.block.columns[k].child_mut(0) { mut c => c.push_str(blank) }
+    } else { w.block.columns[k].push_str(blank) }
+}
+
+/// Says that a value cannot go into its column. The end of the row fails with it.
+priv fn Writer.refuse(mut w: Writer, k: u64, v: str) {
+    w.odd = "column ${w.targets[k].name} of type ${w.targets[k].ty.text} cannot hold ${cut_to(visible(v, false), 100)}"
+    w.put_null(k, true)
+}
+
+/// A number for a column of dates or times.
+priv fn Writer.put_number(mut w: Writer, k: u64, v: str) {
+    match time_text(v, bare(w.targets[k].ty), true) { .Some(t) => w.put(k, t), .None => w.refuse(k, v) }
+}
+
+/// The text of a value.
+priv fn Writer.put_text(mut w: Writer, k: u64, v: [u8]) {
+    if v.len() == 0 && !w.targets[k].text {
+        // Empty is not missing. ClickHouse reads it as 0 where that is a number.
+        if w.targets[k].simple && (is_int(w.targets[k].base) || w.targets[k].base.starts_with("Float") || w.targets[k].base.starts_with("Decimal")) { w.put(k, b"0") } else { w.refuse(k, "''") }
+        return
+    }
+    // ClickHouse would move years it does not know to the nearest it does.
+    if (w.targets[k].base == "Date32" || w.targets[k].base == "DateTime64") && v.len() > 4 && !is_digit(v[4]) && v[0..4].all({ x => is_digit(x) }) {
+        let year = std.num.parse_u64(text_from(v[0..4])) ?? 0
+        if year < 1900 || year > 2299 { w.odd = "column ${w.targets[k].name} cannot hold ${text_from(v)}, only the years 1900 to 2299" }
+    }
+    if is_time(w.targets[k].base) && w.targets[k].simple && is_number(v) {
+        let text = text_from(v)
+        match time_text(text, bare(w.targets[k].ty), false) { .Some(t) => w.put(k, t), .None => w.refuse(k, text) }
+        return
+    }
+    if !fits_all(v, w.targets[k]) { w.refuse(k, text_from(v)); return }
+    if w.targets[k].map {
+        let t = std.bytes.Bytes.new()
+        maps_to_pairs(v, mut t)
+        w.put(k, t.view_of())
+    } else { w.put(k, v) }
+}
+
+priv fn Writer.end_row(mut w: Writer, mut c: slaughter.Conn) needs { slaughter.Sockets } fails { slaughter.Error } {
+    w.rows += 1
+    w.block.rows += 1
+    if w.odd != "" { fail .Usage("row ${w.rows}: ${w.odd}") }
+    if w.block.rows >= BATCH_ROWS || w.bytes >= BATCH_BYTES { w.flush(mut c)? }
+}
+
+priv fn Writer.flush(mut w: Writer, mut c: slaughter.Conn) needs { slaughter.Sockets } fails { slaughter.Error } {
+    if w.block.rows == 0 { return }
+    try { c.send(w.block)? } catch {
+        // The server may have hung up after saying why.
+        slaughter.Error.Io(why) => {
+            try { c.finish()? } catch {
+                slaughter.Error.Server { code, name, message } => fail .Server { code, name, message }
+                _ => {}
+            }
+            fail .Io(why.clone())
+        }
+        _ => ?
+    }
+    w.sent += w.block.rows
+    w.sends += 1
+    w.block.rows = 0
+    w.bytes = 0
+    for k in 0..w.block.columns.len() { w.block.columns[k].clear() }
+}
+
+/// `{'k':1}` as `[('k',1)]`.
+priv fn maps_to_pairs(v: [u8], mut out: std.bytes.Bytes) {
+    // Whether each open bracket is a map.
+    let open: Vec<bool> = []
+    let i: u64 = 0
+    while i < v.len() {
+        let b = v[i]
+        let map = open.len() > 0 && open[open.len() - 1]
+        i += 1
+        match b {
+            '\'' | '"' => {
+                out.push_byte(b)
+                while i < v.len() {
+                    out.push_byte(v[i])
+                    if v[i] == '\\' && i + 1 < v.len() { out.push_byte(v[i + 1]); i += 2; continue }
+                    i += 1
+                    if v[i - 1] == b { break }
+                }
+            }
+            '{' => {
+                while i < v.len() && v[i] == ' ' { i += 1 }
+                if i < v.len() && v[i] == '}' { out.push_str("[]"); i += 1 } else { out.push_str("[("); open.push(true) }
+            }
+            '[' | '(' => { out.push_byte(b); open.push(false) }
+            '}' | ']' | ')' => {
+                if map { out.push_str(")]") } else { out.push_byte(b) }
+                if open.len() > 0 { open.truncate(open.len() - 1) }
+            }
+            ':' if map => out.push_byte(','),
+            ',' if map => out.push_str("),("),
+            _ => out.push_byte(b),
+        }
+    }
+}
+
+/// A field of CSV: `b[from..to]`, without its quotes and the blanks around it.
+priv struct CsvField { from: u64 = 0, to: u64 = 0, quoted: bool = false, doubled: bool = false, next: u64 = 0, last: bool = false, lines: u64 = 0,
+    /// Where it ends with the blanks after it, if it has no quotes.
+    end: u64 = 0,
+}
+
+@derive(Copy, Eq)
+priv enum Found { Ready, More, Open, Trailing }
+
+priv fn is_blank(b: u8) -> bool { b == ' ' || b == '\t' }
+
+/// Reads the field at `at` the way ClickHouse does, which skips blanks around it.
+priv fn csv_field(b: [u8], at: u64, comma: u8, eof: bool, mut f: CsvField) -> Found {
+    let n = b.len()
+    let i = at
+    f.lines = 0
+    f.doubled = false
+    while i < n && is_blank(b[i]) && b[i] != comma { i += 1 }
+    if i == n && !eof { return .More }
+    f.quoted = i < n && b[i] == '"'
+    if !f.quoted {
+        let j = i
+        while j < n && b[j] != comma && b[j] != '\n' { j += 1 }
+        if j == n && !eof { return .More }
+        f.last = j == n || b[j] == '\n'
+        f.next = if j == n { n } else { j + 1 }
+        if f.last && j > i && b[j - 1] == '\r' { j -= 1 }
+        f.end = j
+        while j > i && is_blank(b[j - 1]) { j -= 1 }
+        f.from = i
+        f.to = j
+        return .Ready
+    }
+    let j = i + 1
+    while true {
+        while j < n && b[j] != '"' { if b[j] == '\n' { f.lines += 1 }; j += 1 }
+        if j == n { return if eof { .Open } else { .More } }
+        if j + 1 == n && !eof { return .More }
+        if j + 1 < n && b[j + 1] == '"' { f.doubled = true; j += 2; continue }
+        break
+    }
+    f.from = i + 1
+    f.to = j
+    j += 1
+    while j < n && is_blank(b[j]) && b[j] != comma { j += 1 }
+    if j < n && b[j] == '\r' {
+        if j + 1 == n && !eof { return .More }
+        if j + 1 == n || b[j + 1] == '\n' { j += 1 }
+    }
+    if j == n && !eof { return .More }
+    if j < n && b[j] != comma && b[j] != '\n' { return .Trailing }
+    f.last = j == n || b[j] == '\n'
+    f.next = if j == n { n } else { j + 1 }
+    .Ready
+}
+
+/// Appends the text of a field.
+priv fn CsvField.put(f: CsvField, b: [u8], mut out: std.bytes.Bytes) {
+    if !f.doubled { out.push_bytes(b[f.from..f.to]); return }
+    let i = f.from
+    while i < f.to {
+        out.push_byte(b[i])
+        i += if b[i] == '"' { 2 } else { 1 }
+    }
+}
+
+priv fn read_csv(mut c: slaughter.Conn, mut w: Writer, move buf: std.bytes.Bytes, mut src: Source, header: u64, comma: u8) needs { Shell } fails { slaughter.Error } {
+    let skip = header
+    let fields: Vec<CsvField> = []
+    for _ in 0..w.targets.len() { fields.push(CsvField {}) }
+    let f = CsvField {}
+    let text = std.bytes.Bytes.new()
+    let line: u64 = 1
+    let at: u64 = 0
+    let done = false
+    let wanted: u64 = 0
+    while at < buf.len() || !done {
+        // The fields of the next line.
+        let count: u64 = 0
+        let lines: u64 = 1
+        let step: Found = if !done && buf.len() - at < wanted || at >= buf.len() { .More } else { .Ready }
+        let tried = step is .Ready
+        f.next = at
+        f.last = false
+        while step is .Ready && !f.last {
+            step = csv_field(buf.view_of(), f.next, comma, done, mut f)
+            if !(step is .Ready) { break }
+            if count < fields.len() { std.mem.swap(mut fields[count], mut f); f.next = fields[count].next; f.last = fields[count].last; f.lines = fields[count].lines }
+            lines += f.lines
+            count += 1
+        }
+        match step {
+            .Open => fail .Usage("line ${line} has a quote that does not end"),
+            .Trailing => fail .Usage("line ${line} has something after a closing quote"),
+            .More => {
+                // Twice as much next time, so that a huge line is not looked at over and over.
+                if tried { wanted = (buf.len() - at) * 2 }
+                buf.consume(at)
+                at = 0
+                if buf.len() > MAX_ROW { fail .Usage("line ${line} does not end") }
+                done = !src.more(mut buf)?
+                continue
+            }
+            .Ready => {}
+        }
+        wanted = 0
+        let blank = count == 1 && !fields[0].quoted && fields[0].from == fields[0].to
+        at = f.next
+        if skip > 0 && !blank { skip -= 1; line += lines; continue }
+        // A blank line is a row only if there is a single column.
+        if blank && w.targets.len() > 1 { line += lines; continue }
+        if count != w.targets.len() { fail .Usage("line ${line} has ${count} fields, not ${w.targets.len()}") }
+        for k in 0..count {
+            let g = fields[k]
+            if g.doubled {
+                text.clear()
+                g.put(buf.view_of(), mut text)
+                w.put_text(k, text.view_of())
+                continue
+            }
+            // Like ClickHouse, keeps blanks where the input ends, and takes only a bare \N for a null.
+            let bare_end = !g.quoted && g.last && g.next == buf.len() && done && g.end == buf.len() && w.targets[k].text
+            let raw = buf.view_of()[g.from..if bare_end { g.end } else { g.to }]
+            if g.quoted { w.put_text(k, raw) } else if raw.len() == 0 { w.put_null(k, true) } else if buf.view_of()[g.from..g.end] == b"\\N" { w.put_null(k, false) } else { w.put_text(k, raw) }
+        }
+        w.end_row(mut c)?
+        line += lines
+    }
+}
+
+priv fn read_tsv(mut c: slaughter.Conn, mut w: Writer, move buf: std.bytes.Bytes, mut src: Source, header: u64) needs { Shell } fails { slaughter.Error } {
+    let skip = header
+    let line: u64 = 0
+    let at: u64 = 0
+    let seen: u64 = 0
+    let field = std.bytes.Bytes.new()
+    let done = false
+    while true {
+        // The end of the next line.
+        let end = seen
+        // A backslash takes the byte after it along, even a new line.
+        while end < buf.len() && buf.byte(end) != '\n' {
+            if buf.byte(end) == '\\' { if end + 1 == buf.len() { break }; end += 1 }
+            end += 1
+        }
+        if done && end < buf.len() && buf.byte(end) != '\n' { end = buf.len() }
+        if !done && (end == buf.len() || buf.byte(end) != '\n') {
+            buf.consume(at)
+            seen = end - at
+            at = 0
+            if buf.len() > MAX_ROW { fail .Usage("line ${line + 1} does not end") }
+            done = !src.more(mut buf)?
+            continue
+        }
+        if at >= buf.len() { break }
+        line += 1
+        let stop = if end > at && buf.byte(end - 1) == '\r' { end - 1 } else { end }
+        if skip > 0 && stop > at { skip -= 1 } else if stop > at || w.targets.len() == 1 && skip == 0 {
+            let k: u64 = 0
+            let from = at
+            while true {
+                let to = from
+                let odd = false
+                while to < stop && buf.byte(to) != '\t' { if buf.byte(to) == '\\' { odd = true; to += 1 }; to += 1 }
+                if to > stop { to = stop }
+                if k < w.targets.len() {
+                    let raw = buf.view_of()[from..to]
+                    if raw == b"\\N" { w.put_null(k, false) } else if odd && (w.targets[k].simple || w.targets[k].blank == "{}") {
+                        field.clear()
+                        unescape(raw, mut field)
+                        w.put_text(k, field.view_of())
+                    } else { w.put_text(k, raw) }
+                }
+                k += 1
+                if to == stop { break }
+                from = to + 1
+            }
+            if k != w.targets.len() { fail .Usage("line ${line} has ${k} fields, not ${w.targets.len()}") }
+            w.end_row(mut c)?
+        }
+        at = end + 1
+        seen = at
+    }
+}
+
+/// Undoes the escapes of tab-separated text. Arrays, maps and tuples are not escaped a second time.
+priv fn unescape(s: [u8], mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == '\\' && i + 1 < s.len() { i = put_unescaped(s, i, mut out) } else { out.push_byte(s[i]); i += 1 }
+    }
+}
+
+priv fn read_json(mut c: slaughter.Conn, mut w: Writer, move buf: std.bytes.Bytes, mut src: Source) needs { Shell } fails { slaughter.Error } {
+    let index: Map<str, u64> = Map.new()
+    for k in 0..w.targets.len() { let _ = index.insert(w.targets[k].name.clone(), k) }
+    let found: Vec<(u64, u64)> = []
+    for _ in 0..w.targets.len() { found.push((0, 0)) }
+    let at: u64 = 0
+    let done = false
+    let wanted: u64 = 0
+    // Whether the rows are in a list, whether that has ended, and what came last.
+    let list = false
+    let over = false
+    let comma = false
+    let started = false
+    while true {
+        // Between objects.
+        while at < buf.len() {
+            let x = buf.byte(at)
+            if x > ' ' {
+                if x == '[' && !started { list = true } else if x == ',' && w.rows > 0 && !comma && !over { comma = true } else if x == ']' && list && !over && !comma { over = true } else { break }
+                started = true
+            }
+            at += 1
+        }
+        if over && at < buf.len() { fail .Usage("there is more after the list of rows") }
+        let end = at
+        let tried = at < buf.len() && (done || buf.len() - at >= wanted)
+        let whole = tried && (try { std.json.skip_value(buf.view_of(), mut end)?; true } catch { _ => false })
+        if !whole {
+            if done {
+                if at >= buf.len() {
+                    if list && !over { fail .Usage("the list of rows does not end") }
+                    break
+                }
+                fail .Usage("row ${w.rows + 1} is not a JSON object: ${cut_to(visible(buf.view_of()[at..std.num.min<u64>(at + 200, buf.len())], false), 60)}")
+            }
+            // Twice as much next time, so that a huge row is not looked at over and over.
+            if tried { wanted = (buf.len() - at) * 2 }
+            buf.consume(at)
+            at = 0
+            if buf.len() > MAX_ROW { fail .Usage("row ${w.rows + 1} does not end") }
+            done = !src.more(mut buf)?
+            continue
+        }
+        wanted = 0
+        started = true
+        comma = false
+        let ok = buf.byte(at) == '{' && try { json_row(mut w, index, mut found, buf.view_of()[0..end], at)?; w.put_row(buf.view_of(), found)?; true } catch { _ => false }
+        if !ok { fail .Usage("row ${w.rows + 1} is not a JSON object: ${cut_to(visible(buf.view_of()[at..end], false), 60)}") }
+        w.end_row(mut c)?
+        at = end
+    }
+}
+
+priv fn Writer.ignore(mut w: Writer, name: str) {
+    for n in w.ignored { if n == name { return } }
+    if w.ignored.len() < 20 { w.ignored.push(name.clone()) }
+}
+
+/// Finds the members of the object at `at_`: where the value for each column is.
+priv fn json_row(mut w: Writer, index: Map<str, u64>, mut found: Vec<(u64, u64)>, b: [u8], at_: u64) fails { std.json.Bad } {
+    let at = at_
+    for k in 0..found.len() { found[k] = (0, 0) }
+    at = std.json.skip_ws(b, at + 1)
+    while b[at] != '}' {
+        let key = std.json.get_str_bytes(b, mut at)?.into_str_lossy()
+        at = std.json.skip_ws(b, std.json.skip_ws(b, at) + 1)
+        let from = at
+        std.json.skip_value(b, mut at)?
+        let k = index.get(key) ?? std.u64.MAX
+        if k < found.len() {
+            if found[k].1 > 0 { w.odd = "${key} is there twice" }
+            found[k] = (from, at)
+        } else { w.ignore(key) }
+        at = std.json.skip_ws(b, at)
+        if b[at] == ',' { at = std.json.skip_ws(b, at + 1) }
+    }
+}
+
+priv fn Writer.put_row(mut w: Writer, b: [u8], found: Vec<(u64, u64)>) fails { std.json.Bad } {
+    for k in 0..found.len() { w.put_json(k, b[found[k].0..found[k].1])? }
+}
+
+/// The JSON value of a member, or nothing if the row does not have it.
+priv fn Writer.put_json(mut w: Writer, k: u64, v: [u8]) fails { std.json.Bad } {
+    if v.len() == 0 || v[0] == 'n' { w.put_null(k, v.len() == 0); return }
+    let json = w.targets[k].blank == "{}"
+    let i: u64 = 0
+    if !w.targets[k].simple && !json {
+        let t = std.bytes.Bytes.new()
+        json_to_text(v, mut i, w.targets[k].ty, mut t)?
+        if fits_all(t.view_of(), w.targets[k]) { w.put(k, t.view_of()) } else { let x = text_from(v); w.refuse(k, x) }
+        return
+    }
+    if v[0] == '"' && !json {
+        let s = std.json.get_str_bytes(v, mut i)?
+        w.put_text(k, s.view_of())
+        return
+    }
+    if is_time(w.targets[k].base) && !json && is_number(v) {
+        let n = text_from(v)
+        if n.contains(".") { w.refuse(k, n) } else { w.put_number(k, n) }
+        return
+    }
+    if v[0] == 't' && !w.targets[k].truth { w.put(k, b"1"); return }
+    if v[0] == 'f' && !w.targets[k].truth { w.put(k, b"0"); return }
+    if !json && !fits_all(v, w.targets[k]) { let x = text_from(v); w.refuse(k, x); return }
+    w.put(k, v)
+}
+
+/// A JSON value as ClickHouse writes it, with maps as lists of pairs.
+priv fn json_to_text(b: [u8], mut at: u64, ty: slaughter.Type, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    at = std.json.skip_ws(b, at)
+    if ty.kind is .Nullable | .LowCardinality && b[at] != 'n' { json_to_text(b, mut at, ty.kids[0], mut out)?; return }
+    match b[at] {
+        'n' => { std.json.skip_value(b, mut at)?; out.push_str(blank_of(ty)) }
+        '"' => {
+            let s = std.json.get_str_bytes(b, mut at)?
+            // Many write large numbers as strings.
+            if is_int(ty.name) && is_whole(s.view_of()) { out.push_bytes(s.view_of()); return }
+            out.push_byte('\'')
+            put_escaped(s.view_of(), mut out)
+            out.push_byte('\'')
+        }
+        '[' => {
+            let tuple = ty.kind is .Tuple
+            out.push_byte(if tuple { '(' } else { '[' })
+            at = std.json.skip_ws(b, at + 1)
+            let n: u64 = 0
+            while b[at] != ']' {
+                if n > 0 { out.push_byte(',') }
+                json_to_text(b, mut at, if ty.kids.len() == 0 { ty } else { ty.kids[if tuple && n < ty.kids.len() { n } else { 0 }] }, mut out)?
+                n += 1
+                at = std.json.skip_ws(b, at)
+                if b[at] == ',' { at = std.json.skip_ws(b, at + 1) }
+            }
+            at += 1
+            out.push_byte(if tuple { ')' } else { ']' })
+        }
+        '{' if ty.name == "Map" || ty.kind is .Tuple => {
+            let map = ty.name == "Map"
+            let names: Vec<str> = if map { [] } else { tuple_names(ty) }
+            if !map && names.all({ x => x == "" }) {
+                // Which goes where is not said. The server refuses this.
+                std.json.skip_value(b, mut at)?
+                out.push_str("object")
+                return
+            }
+            let parts: Vec<str> = []
+            for k in 0..names.len() { parts.push(blank_of(ty.kids[k])) }
+            let seen: Vec<u64> = []
+            let twice = false
+            if map { out.push_byte('[') }
+            at = std.json.skip_ws(b, at + 1)
+            let n: u64 = 0
+            while b[at] != '}' {
+                let key = std.json.get_str_bytes(b, mut at)?
+                at = std.json.skip_ws(b, std.json.skip_ws(b, at) + 1)
+                if map {
+                    out.push_str(if n > 0 { ",(" } else { "(" })
+                    if is_int(base_name(ty.kids[0].kids[0])) && is_whole(key.view_of()) { out.push_bytes(key.view_of()) } else {
+                        out.push_byte('\'')
+                        put_escaped(key.view_of(), mut out)
+                        out.push_byte('\'')
+                    }
+                    out.push_byte(',')
+                    json_to_text(b, mut at, ty.kids[0].kids[1], mut out)?
+                    out.push_byte(')')
+                } else {
+                    let name = key.into_str_lossy()
+                    let hit = false
+                    for k in 0..names.len() {
+                        if names[k] != name { continue }
+                        if seen.any({ x => x == k }) { twice = true }
+                        seen.push(k)
+                        let part = std.bytes.Bytes.new()
+                        json_to_text(b, mut at, ty.kids[k], mut part)?
+                        parts[k] = part.into_str_lossy()
+                        hit = true
+                        break
+                    }
+                    if !hit { std.json.skip_value(b, mut at)? }
+                }
+                n += 1
+                at = std.json.skip_ws(b, at)
+                if b[at] == ',' { at = std.json.skip_ws(b, at + 1) }
+            }
+            at += 1
+            // The server refuses this.
+            if twice { out.push_str("the same name twice"); return }
+            out.push_str(if map { "]" } else { "(${std.text.join(parts, ",")})" })
+        }
+        _ => {
+            let from = at
+            std.json.skip_value(b, mut at)?
+            if is_int(ty.name) && (b[from] == 't' || b[from] == 'f') { out.push_byte(if b[from] == 't' { '1' } else { '0' }); return }
+            if is_time(ty.name) {
+                // The server says no to what is not a time.
+                let raw = text_from(b[from..at])
+                out.push_byte('\'')
+                let time: Option<str> = if is_number(b[from..at]) && !raw.contains(".") { time_text(raw, ty, true) } else { .None }
+                out.push_str(time ?? "number ${raw}")
+                out.push_byte('\'')
+                return
+            }
+            let quote = ty.name == "String"
+            if quote { out.push_byte('\'') }
+            out.push_bytes(b[from..at])
+            if quote { out.push_byte('\'') }
+        }
+    }
+}
+
+priv fn tuple_names(ty: slaughter.Type) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in type_args(ty.text) {
+        let ps = pieces(a)
+        let word: str = a[ps[0].from..ps[0].to].clone()
+        out.push(if ps.len() > 2 && ps[1].kind is .Space { unquote(word) } else { "" })
+    }
+    out
+}

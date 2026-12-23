@@ -1,0 +1,207 @@
+/// The second view of `slaughter top`: queries that have finished, by their shape. Most take a few
+/// milliseconds, so no look at what is running would ever catch them. Reads `system.query_log`.
+namespace terminal_client
+
+@derive(slaughter.Row)
+pub struct Shape {
+    id: str, user: str, kind: str, query: str, runs: u64, errors: u64, p50: f64, p95: f64, rows_read: f64, rows_written: f64,
+    memory: f64, total_ms: f64, age: f64,
+    /// Of all shapes, also those that are not in the list.
+    all_runs: u64, all_errors: u64, all_ms: f64,
+    /// The last error by name, and what it said if values may be shown.
+    error: str, message: str,
+}
+
+@derive(slaughter.Row)
+pub struct Tick { slot: u64, runs: u64, age: f64 }
+
+@derive(Copy, Eq, Show)
+pub enum By { Load, Runs, Slow, Errors }
+
+pub struct Recent {
+    list: Vec<Shape> = [],
+    /// The open one, as it was last seen.
+    held: Option<Shape> = .None,
+    /// It is not in the list any more, so what is known of it is from before.
+    gone: bool = false,
+    chosen: str = "",
+    /// Seconds to look back.
+    window: u64 = 60,
+    by: By = .Load,
+    ticks: Vec<f64> = [],
+    /// Whether to ask every replica, as ClickHouse Cloud has several.
+    wide: bool = false,
+    cloud: bool = false,
+    /// How far behind the log is, in seconds.
+    late: f64 = 0.0,
+}
+
+/// How many slots the window has.
+priv const SLOTS: u64 = 30
+
+priv fn Recent.source(r: Recent) -> str {
+    let from: str = if r.wide { "clusterAllReplicas('default', system.query_log) AS q" } else { "system.query_log AS q" }
+    // Not its own queries, nor the parts of one that runs on several servers.
+    "${from} WHERE event_date >= toDate(now() - ${r.window}) AND event_time >= now() - ${r.window} AND type != 'QueryStart' AND is_initial_query AND NOT hasAny(tables, ['system.query_log', 'system.processes', 'system.merges', 'system.events'])"
+}
+
+pub fn Recent.sql(r: Recent, o: TopOptions, cond: str) -> str {
+    // What an error says can hold values.
+    let said: str = if o.values && o.text { "toValidUTF8(substring(argMaxIf(q.exception, q.event_time, q.type != 'QueryFinish'), 1, 2000))" } else { "''" }
+    // In a query that does not parse, nobody can tell where the values are.
+    let text: str = if o.text && !o.values { "if(countIf(q.exception_code = 62) > 0, '(syntax error, v shows the query)', ${text_sql("any(query)", o)})" } else { text_sql("any(query)", o) }
+    "SELECT concat(toString(normalized_query_hash), ' ', user) AS id, toValidUTF8(user) AS user, toString(any(query_kind)) AS kind, ${text} AS query, count() AS runs, countIf(type != 'QueryFinish') AS errors, toFloat64(quantile(0.5)(query_duration_ms)) AS p50, toFloat64(quantile(0.95)(query_duration_ms)) AS p95, avg(read_rows) AS rows_read, avg(written_rows) AS rows_written, avg(memory_usage) AS memory, toFloat64(sum(query_duration_ms)) AS total_ms, toFloat64(now()) - toFloat64(max(event_time)) AS age, sum(count()) OVER () AS all_runs, sum(countIf(type != 'QueryFinish')) OVER () AS all_errors, toFloat64(sum(sum(query_duration_ms)) OVER ()) AS all_ms, if(errors > 0, toString(errorCodeToName(argMaxIf(q.exception_code, q.event_time, q.type != 'QueryFinish'))), '') AS error, ${said} AS message FROM ${r.source()} AND ${cond} GROUP BY normalized_query_hash, user ORDER BY ${match r.by { .Load => "total_ms", .Runs => "runs", .Slow => "p95", .Errors => "errors" }} DESC, runs DESC, id LIMIT 200"
+}
+
+/// Asks the server once.
+pub fn Recent.look(mut r: Recent, mut s: Session, o: TopOptions, f: Filter) needs { slaughter.Dial } fails { slaughter.Error } {
+    let opts = s.options("")
+    let cond = f.sql(false, mut opts.params)
+    let list: Vec<Shape> = try { s.conn.rows_with<Shape>(r.sql(o, cond), opts.clone())? } catch {
+        // Without the permission or the cluster for it, the server at hand will do.
+        slaughter.Error.Server { code, .. } if r.wide && (code == 497 || code == 701 || code == 170) => {
+            r.wide = false
+            if !s.conn.ready() { s.reopen()? }
+            s.conn.rows_with<Shape>(r.sql(o, cond), opts.clone())?
+        }
+        e => fail e
+    }
+    let each = r.window / SLOTS
+    let found = s.conn.rows_with<Tick>("SELECT toUInt64(intDiv(greatest(0, toInt64(now()) - toInt64(toUnixTimestamp(event_time))), ${each})) AS slot, countIf(${cond}) AS runs, toFloat64(now()) - toFloat64(max(event_time)) AS age FROM ${r.source()} GROUP BY slot", opts)?
+    r.take(move list, found)
+}
+
+pub fn Recent.take(mut r: Recent, move list: Vec<Shape>, found: Vec<Tick>) {
+    let ticks: Vec<f64> = []
+    for _ in 0..SLOTS { ticks.push(0.0) }
+    for t in found { if t.slot < SLOTS { ticks[SLOTS - 1 - t.slot] = t.runs.to_f64() } }
+    // The server writes its log every few seconds, so the newest slots may be empty still.
+    r.late = if found.len() > 0 { 15.0 } else { 0.0 }
+    for t in found { r.late = std.num.max<f64>(0.0, std.num.min<f64>(r.late, t.age)) }
+    let late = std.num.min<u64>(r.late.to_u64() / (r.window / SLOTS) + 1, 8)
+    for _ in 0..late { let _ = ticks.pop() ?? 0.0 }
+    r.ticks = move ticks
+    let open: str = match r.held { .Some(h) => h.id.clone(), .None => "" }
+    r.gone = true
+    for x in list { if x.id == open { r.held = .Some(x.clone()); r.gone = false } }
+    r.list = move list
+}
+
+/// Runs a second. What is not in the log yet does not count as quiet.
+pub fn Recent.rate(r: Recent, runs: u64) -> f64 {
+    runs.to_f64() / (r.window.to_f64() - r.late)
+}
+
+pub fn Recent.position(r: Recent) -> u64 {
+    for i in 0..r.list.len() { if r.list[i].id == r.chosen { return i } }
+    0
+}
+
+/// `412`, `3.4`, `0.07`
+pub fn rate_text(v: f64) -> str {
+    if v >= 100.0 || v == 0.0 { return count_text(v) }
+    if v < 0.005 { return "<0.01" }
+    let s = ""
+    std.text.push_f64(mut s, v, if v >= 1.0 { 1 } else { 2 })
+    s
+}
+
+/// `5ms`, `1.2s`, `3m12s`
+pub fn ms_text(ms: f64) -> str { if ms < 1.0 { "<1ms" } else if ms < 1000.0 { "${ms.round().to_u64()}ms" } else { span_text(ms / 1000.0) } }
+
+pub fn window_text(secs: u64) -> str { if secs < 3600 { "${secs / 60}m" } else { "${secs / 3600}h" } }
+
+/// The line that sums it up.
+pub fn Recent.summary(r: Recent, f: Filter, width: u64, color: bool) -> str {
+    let l = Strip.new(width, color, "")
+    let runs: u64 = if r.list.len() > 0 { r.list[0].all_runs } else { 0 }
+    let errors: u64 = if r.list.len() > 0 { r.list[0].all_errors } else { 0 }
+    l.put("  ${rate_text(r.rate(runs))}", "1")
+    l.put(" queries/s ", DIM)
+    if width >= 100 { l.put(spark(r.ticks, SLOTS), BLOOD) }
+    l.put("   ${count_text(runs.to_f64())}", "1")
+    l.put(" in the last ${window_text(r.window)}", DIM)
+    l.put("   ${count_text(errors.to_f64())}", if errors > 0 { FRESH } else { "1" })
+    l.put(if errors == 1 { " error" } else { " errors" }, DIM)
+    if r.cloud { l.put(if r.wide { "   all replicas" } else { "   this replica only" }, DIM) }
+    if f.text != "" { l.put("   only ", DIM); l.put(visible(f.text, false), "1;${RUST}") }
+    l.end()
+}
+
+/// The table, `room` rows and a heading.
+pub fn Recent.table(r: Recent, o: TopOptions, f: Filter, width: u64, room: u64, mut out: Vec<str>) {
+    let color = o.look.color
+    let margin: str = if o.once { "" } else { "  " }
+    let bar: u64 = if width >= 100 { 8 } else { 0 }
+    let users = width >= 110
+    let head = Strip.new(width, color, "")
+    head.put("${margin}${fit("RUNS/S", 7, true)}  ${fit("ERRORS", 6, true)}  ${fit("P50", 6, true)}  ${fit("P95", 6, true)}  ${fit("ROWS", 6, true)}  ${fit("MEMORY", 8, true)}  ${fit("LOAD", if bar > 0 { bar + 5 } else { 4 }, bar == 0)}${if users { "  ${fit("USER", 10, false)}" } else { "" }}  ${if o.text { "QUERY" } else { "KIND" }}", LABEL)
+    out.push(head.end())
+    let at = r.position()
+    let first: u64 = if at >= room { at + 1 - room } else { 0 }
+    for i in first..std.num.min<u64>(r.list.len(), first + room) {
+        let x = r.list[i]
+        let mine = i == at && !o.once
+        let l = Strip.new(width, color, if mine { CHOSEN } else { "" })
+        l.put(if mine { "❯ " } else { margin }, "")
+        l.put("${fit(rate_text(r.rate(x.runs)), 7, true)}  ", "1")
+        l.put("${fit(if x.errors > 0 { count_text(x.errors.to_f64()) } else { "" }, 6, true)}  ", FRESH)
+        l.put("${fit(ms_text(x.p50), 6, true)}  ", heat(x.p50, 1000.0, 10_000.0))
+        l.put("${fit(ms_text(x.p95), 6, true)}  ", heat(x.p95, 1000.0, 10_000.0))
+        l.put("${fit(count_text(std.num.max<f64>(x.rows_read, x.rows_written)), 6, true)}  ", "")
+        l.put("${fit(size_text(x.memory), 8, true)}  ", heat(x.memory, 1.0e9, 1.0e10))
+        let load: f64 = if x.all_ms > 0.0 { x.total_ms / x.all_ms } else { 0.0 }
+        if bar > 0 { l.fill(load, bar); l.put(" ", "") }
+        l.put(fit(percent_text(load), 4, true), "")
+        if users { l.put("  ${fit(visible(x.user, false), 10, false)}", "") }
+        l.put("  ", "")
+        if f.errors { l.put("${x.error}  ", FRESH) }
+        if o.text { l.sql(one_line(x.query)) } else { l.put(x.kind, "") }
+        out.push(l.end())
+    }
+    if r.list.len() == 0 { out.push(paint(cut_to("${margin}${if f.text != "" { "Nothing like that" } else { "No query" }} finished in the last ${window_text(r.window)}, or the server has not written it to its log yet.", width), DIM, color)) }
+}
+
+/// One shape in full.
+pub fn Recent.details(r: Recent, x: Shape, o: TopOptions, width: u64) -> Vec<str> {
+    let color = o.look.color
+    let load: f64 = if x.all_ms > 0.0 { x.total_ms / x.all_ms } else { 0.0 }
+    let out = facts([
+        ("User", visible(x.user, false)), ("Runs", if r.gone { "not in the list for the last ${window_text(r.window)} any more; below is what it was" } else { "${x.runs} in the last ${window_text(r.window)}, ${rate_text(r.rate(x.runs))} a second" }),
+        ("Errors", "${x.errors}${if x.errors > 0 { ", the last one ${visible(x.error, false)}${if o.text && !o.values { ". v shows what it said" } else { "" }}" } else { "" }}"), ("Takes", "${ms_text(x.p50)} for half of them, up to ${ms_text(x.p95)} for 95%"),
+        ("Memory", "${size_text(x.memory)} on average"), ("Read", "${count_text(x.rows_read)} rows on average"), ("Written", "${count_text(x.rows_written)} rows on average"),
+        ("Last", if r.gone { "a while ago" } else { "${span_text(std.num.max<f64>(x.age, 0.0))} ago" }),
+    ], width, color)
+    if width > 20 {
+        let l = Strip.new(width, color, "")
+        l.put("  ${fit("Load", 9, false)}", LABEL)
+        l.bar(load, std.num.min<u64>(40, width - 18))
+        l.put(" ${percent_text(load)}", "")
+        out.push(l.end())
+    }
+    if x.message != "" {
+        out.push("")
+        for m in wrap_plain(visible(x.message, true), width) { out.push(paint(m, RUST, color)) }
+    }
+    out.push("")
+    if !o.text { out.push(paint(cut_to(NO_TEXT, width), DIM, color)) }
+    for l in wrap_sql(visible(x.query, true).replace("\t", "    "), width, color) { out.push(l.clone()) }
+    out
+}
+
+/// Text in lines of `width` at most, two in from the left.
+priv fn wrap_plain(s: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if width < 5 { return out }
+    for line in s.split("\n") {
+        let rest: str = line.replace("\t", "    ")
+        while std.text.str_width(rest) > width - 2 {
+            let n = fitting(rest, width - 2)
+            out.push("  ${rest[0..n]}")
+            let tail: str = rest[n..rest.len()].clone()
+            rest = tail
+        }
+        out.push("  ${rest}")
+    }
+    out
+}

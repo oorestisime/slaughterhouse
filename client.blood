@@ -7,7 +7,7 @@ priv const REVISION: u64 = 54_460u64
 /// How long a server that may have hung up gets to answer.
 priv const PING_NS: u64 = 2_000_000_000u64
 priv const VERSION_MAJOR: u64 = 0u64
-priv const VERSION_MINOR: u64 = 1u64
+priv const VERSION_MINOR: u64 = 2u64
 
 @derive(Show)
 pub struct ServerInfo { pub name: str, pub major: u64, pub minor: u64, pub patch: u64, pub timezone: str }
@@ -42,6 +42,24 @@ pub struct Pair { pub name: str, pub value: str }
 /// Per-query extras. `params` fill `{name:Type}` placeholders on the server, never in the text.
 /// Values are taken literally, so write a null as `NULL` in the SQL.
 pub struct Options { pub id: str = "", pub settings: Vec<Pair> = [], pub params: Vec<Pair> = [] }
+
+/// What the server has read and written for the running query so far. `total_rows` is its guess of
+/// how many rows it has to read, or 0.
+@derive(Copy, Eq, Show)
+pub struct Progress { pub rows: u64 = 0u64, pub bytes: u64 = 0u64, pub total_rows: u64 = 0u64, pub written_rows: u64 = 0u64, pub written_bytes: u64 = 0u64 }
+
+/// What `Conn.step` came back with.
+@derive(Copy, Eq, Show)
+pub enum Step {
+    /// The next rows are in the block.
+    Rows,
+    /// Something else arrived, such as progress.
+    News,
+    /// Nothing arrived in time.
+    Waiting,
+    /// The result is complete.
+    End,
+}
 
 pub struct Block { pub rows: u64, pub columns: Vec<Column> }
 
@@ -82,7 +100,7 @@ priv fn open_conn(cfg: Config, stubborn: bool) -> Conn needs { Dial } fails { Er
         timeout_ns: if cfg.timeout_ms == 0u64 { .None } else { .Some(cfg.timeout_ms * 1_000_000u64) },
         buf: std.bytes.Bytes.new(), at: 0u64, end: 0u64, other: std.bytes.Bytes.new(),
         other_at: 0u64, packed: false, tx: std.bytes.Bytes.new(), body: std.bytes.Bytes.new(),
-        scratch: lz4.CompressScratch.new(), unzstd: std.compress.zstd.DecompressScratch.new(), unzstd_out: [], compress: cfg.compress, state: .Ready, json: cfg.json, stubborn, give_up, doubt: .None, into: [],
+        scratch: lz4.CompressScratch.new(), unzstd: std.compress.zstd.DecompressScratch.new(), unzstd_out: [], compress: cfg.compress, state: .Ready, json: cfg.json, stubborn, give_up, idle_ns: 0u64, doubt: .None, into: [], progress: Progress {},
         server: ServerInfo { name: "", major: 0u64, minor: 0u64, patch: 0u64, timezone: "" },
     }
     let failed: Option<Error> = try {
@@ -314,6 +332,8 @@ pub fn Conn.query_with(mut c: Conn, sql: str, opts: Options) needs { Sockets } f
     let params: Vec<(str, str)> = []
     for p in opts.params { params.push((p.name.clone(), quote_param(p.value, param_is_text(sql, p)?))) }
     c.state = .Broken
+    c.progress = Progress {}
+    c.idle_ns = 0u64
     put_uvarint(mut c.tx, 1u64)
     put_str(mut c.tx, opts.id)
     // Client info: an initial query over TCP, with everything optional left empty.
@@ -370,6 +390,32 @@ pub fn Conn.next(mut c: Conn, mut b: Block) -> bool needs { Sockets } fails { Er
     false
 }
 
+/// Like `next`, but comes back after each packet, and after `wait_ms` without the start of one, so
+/// that the caller can show `progress` or `stop` a long query. `timeout_ms` still holds over many steps.
+pub fn Conn.step(mut c: Conn, mut b: Block, wait_ms: u64) -> Step needs { Sockets } fails { Error } {
+    must_be(c, .Reading)?
+    c.state = .Broken
+    let since: u64 = std.sys.Clock.now()
+    // No longer than what is left of the timeout.
+    let wait_ns: u64 = std.num.min<u64>(wait_ms * 1_000_000u64, (c.timeout_ns ?? std.u64.MAX) - c.idle_ns)
+    let arrived: bool = has_arrived(mut c, wait_ns)?
+    c.idle_ns = if arrived { 0u64 } else { c.idle_ns + (std.sys.Clock.now() - since) }
+    if c.timeout_ns is .Some(ns) { if c.idle_ns >= ns { fail Error.Io("timed out waiting for the server") } }
+    let packet: u64 = if arrived { read_packet(mut c, mut b)? } else { 0u64 }
+    c.state = if packet == 5u64 { .Ready } else { .Reading }
+    match packet { 0u64 => .Waiting, 1u64 => if b.rows > 0u64 { .Rows } else { .News }, 5u64 => .End, _ => .News }
+}
+
+/// Asks the server to stop the running query. Go on with `step` or `next` until the end: rows that
+/// were on their way still arrive.
+pub fn Conn.stop(mut c: Conn) needs { Sockets } fails { Error } {
+    must_be(c, .Reading)?
+    c.state = .Broken
+    put_uvarint(mut c.tx, 3u64)
+    flush(mut c)?
+    c.state = .Reading
+}
+
 /// Runs a statement and discards any rows.
 pub fn Conn.exec(mut c: Conn, sql: str) needs { Sockets } fails { Error } {
     c.query(sql)?
@@ -379,11 +425,7 @@ pub fn Conn.exec(mut c: Conn, sql: str) needs { Sockets } fails { Error } {
 
 /// Asks the server to stop the running query, then skips what it had already sent.
 pub fn Conn.cancel(mut c: Conn) needs { Sockets } fails { Error } {
-    must_be(c, .Reading)?
-    c.state = .Broken
-    put_uvarint(mut c.tx, 3u64)
-    flush(mut c)?
-    c.state = .Reading
+    c.stop()?
     let b: Block = Block.new()
     while c.next(mut b)? {}
 }
@@ -447,7 +489,15 @@ priv fn read_packet(mut c: Conn, mut b: Block) -> u64 needs { Sockets } fails { 
     match packet {
         1u64 => read_block(mut c, mut b, true)?,
         2u64 => read_exception(mut c)?,
-        3u64 => for _ in 0u64..6u64 { let _ = read_uvarint(mut c)? },
+        // Each says what is new since the one before. The last number is time.
+        3u64 => {
+            c.progress.rows = c.progress.rows + read_uvarint(mut c)?
+            c.progress.bytes = c.progress.bytes + read_uvarint(mut c)?
+            c.progress.total_rows = c.progress.total_rows + read_uvarint(mut c)?
+            c.progress.written_rows = c.progress.written_rows + read_uvarint(mut c)?
+            c.progress.written_bytes = c.progress.written_bytes + read_uvarint(mut c)?
+            let _ = read_uvarint(mut c)?
+        }
         5u64 => {}
         6u64 => {
             for _ in 0u64..3u64 { let _ = read_uvarint(mut c)? }

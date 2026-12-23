@@ -1,0 +1,113 @@
+# slaughter
+
+A small ClickHouse client for the terminal: queries, inserts from files and pipes, a prompt with completion, and a live view of what the server is doing. One file of under 3 MB, ready in a millisecond.
+
+<div align="center"><img src="../docs/prompt.png" alt="The slaughter prompt: a dripping red logo, a coloured query with its result, an error that names the right column, and a list of columns to complete." width="820"></div>
+
+```console
+$ slaughter "SELECT city, count() AS visits, avg(seconds) AS avg FROM visits GROUP BY city ORDER BY city"
+ city   │ visits │   avg
+────────┼────────┼───────
+ Athens │   1204 │ 31.25
+ Berlin │    873 │  28.5
+2 rows in 3 ms
+```
+
+Built with [Slaughterhouse](..), the ClickHouse library in this repository.
+
+## Install
+
+With [Blood 0.0.19](https://github.com/anomalyco/blood) on Linux or macOS:
+
+```sh
+git clone https://github.com/oorestisime/slaughterhouse && cd slaughterhouse
+blood build terminal_client.main -o ~/.local/bin/slaughter
+```
+
+## Connect
+
+```sh
+slaughter --url "clickhouse://me@abc.clickhouse.cloud/shop"
+slaughter --host db.local:9000 -u me -d shop
+```
+
+The environment works too: `CLICKHOUSE_URL`, or `CLICKHOUSE_HOST`, `CLICKHOUSE_PORT`, `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD` and `CLICKHOUSE_DATABASE`. Keep the password there, as other users of the computer can read command lines. TLS is on for port 9440 and ClickHouse Cloud, or with `--tls`.
+
+## Query
+
+```sh
+slaughter "SELECT * FROM visits LIMIT 10"            # a table on a terminal, tab-separated in a pipe
+slaughter -f json "SELECT * FROM visits" > out.json
+slaughter "SELECT * FROM visits WHERE id = 7\G"      # one value per line
+slaughter --param city=Athens "SELECT count() FROM visits WHERE city = {city:String}"
+slaughter < schema.sql                               # several statements
+```
+
+Formats: `table`, `vertical`, `csv`, `csvwithnames`, `tsv`, `tsvwithnames`, `json`, `jsonl`, `markdown`, `null`. `FORMAT CSV` in the query works as well.
+
+## Insert
+
+```sh
+slaughter "INSERT INTO visits" < visits.csv
+cat events.jsonl | slaughter "INSERT INTO events"
+slaughter "INSERT INTO visits (id, city) VALUES (1, 'Athens')"
+```
+
+It tells CSV, TSV and JSON apart by itself, and notices a first line with column names. What is missing takes the column's default: an empty CSV field, or a name that a JSON row leaves out. Dates can be ISO 8601 or Unix times; bare numbers in JSON and `VALUES` mean what they mean to ClickHouse. A number that does not fit its column is an error, not a different number.
+
+## Prompt
+
+`slaughter` without SQL opens a prompt. Tab completes tables, columns, functions and keywords, Ctrl-R searches history, brackets and quotes left open start a new line, and Ctrl-C stops the running query. History is in `~/.local/state/slaughter/history`; a line that starts with a space, or looks like it has a password or key in it, is not kept.
+
+## Watch the server
+
+<div align="center"><img src="../docs/recent.png" alt="slaughter top, recent queries: runs per second, errors, times, memory and load for each kind of query." width="860"></div>
+
+`slaughter top` has two views, and Tab switches between them:
+
+- **Running now** has every query at this moment, with its memory, speed and progress, and the merges. `k` stops a query. One that you have chosen stays on the screen when it ends.
+- **Recent queries** has what finished in the last minute, by the shape of the query: runs a second, errors, median and 95th percentile time, and its share of all the time spent. Queries of a few milliseconds only show up here. `w` looks further back, up to an hour, and then looks less often. `--recent` starts with this view.
+
+<div align="center"><img src="../docs/running.png" alt="slaughter top, running now: six queries with their memory, speed and progress, and a merge." width="860"></div>
+
+`/` narrows either view, and `--filter` does the same from the start:
+
+| Filter | Shows |
+| --- | --- |
+| `events` | queries with that word, also in a hidden value, or from a user with it in the name |
+| `-insert` | queries without it |
+| `user:grafana` | one user's queries |
+| `>500ms`, `>2s`, `>1m` | runs that took at least that long |
+| `errors` | recent runs that failed, with the name of the last error |
+
+They combine: `user:grafana -now64 >1s`. All numbers then count only the runs that fit. Among recent queries, `f` goes from everything to errors to slow ones and back.
+
+Enter shows a query in full and `s` changes the order. Values in queries are replaced by `?` on the server, so nobody's email ends up on your screen; `v` or `--values` shows them. Where a query has a syntax error, its whole text is held back, as nobody can tell which part is a value. `--no-text` leaves out queries altogether, along with the key that stops them. `--once` prints one look and ends.
+
+It reads four tables, and this user can do nothing else:
+
+```sql
+CREATE USER watcher IDENTIFIED BY '...' SETTINGS readonly = 1;
+GRANT SELECT ON system.processes TO watcher;
+GRANT SELECT ON system.merges TO watcher;
+GRANT SELECT ON system.query_log TO watcher;   -- recent queries
+GRANT SELECT ON system.events TO watcher;      -- queries a second
+```
+
+<details>
+<summary>Good to know</summary>
+
+- A ClickHouse Cloud service has several replicas. What is running is from the one you are connected to. Recent queries are from all of them if the user may read those, which takes `GRANT READ ON REMOTE`, and the top of the view says which it is.
+- ClickHouse writes its query log every few seconds, so recent queries are a little behind.
+- `Variant`, `Dynamic` and `AggregateFunction` columns need a cast in the query, as in `x::String`.
+- `WITH TOTALS` and `extremes` give the rows without the totals or extremes; `WITH ROLLUP` has them as rows.
+- `INTO OUTFILE` and `FROM INFILE` are `> file` and `< file` here.
+- When you stop a query, ClickHouse sends its full text back. `top` drops it.
+- ClickHouse's own `input_format_csv_detect_header=0` and `input_format_tsv_detect_header=0`, with `--set`, keep a first line that looks like column names. A second line that looks like their types has to match the table; if it is a row, name the format, as in `FORMAT CSVWithNames`.
+- Rows are read on this side, so ClickHouse's `input_format_*` settings do not apply. The few that do are the header ones above, `format_csv_delimiter` and `input_format_null_as_default`; the rest are refused.
+- A large insert is not all or nothing: if a value is refused far into a file, rows before it may be in the table.
+- ClickHouse reads floats inside arrays and maps quickly rather than exactly, so their last digit can change.
+- `NO_COLOR=1` turns the colours off.
+- Tables on a terminal stop after 10,000 rows. Everything else prints all of them.
+
+</details>

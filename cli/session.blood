@@ -1,0 +1,227 @@
+/// The connection, and running one statement on it.
+namespace terminal_client
+
+pub bundle Shell = { slaughter.Dial, std.sys.Stdio, std.sys.Fs, std.sys.Env }
+
+pub linear struct Session {
+    conn: slaughter.Conn,
+    cfg: slaughter.Config,
+    settings: Vec<(str, str)>,
+    params: Vec<(str, str)>,
+    /// What `SET` changed on this connection.
+    changed: Vec<(str, str)> = [],
+}
+
+/// Every setting this client knows to hold for `sql`; later ones win.
+pub fn Session.effective(s: Session, sql: str) -> Vec<(str, str)> {
+    let out = s.settings.clone()
+    for x in s.changed { out.push(x.clone()) }
+    for x in settings_in(sql) { out.push(x.clone()) }
+    out
+}
+
+/// The time zone of dates in the result of `sql`.
+priv fn Session.zone(s: Session, sql: str) -> str {
+    let z = ""
+    for (name, value) in s.effective(sql) { if name == "session_timezone" { z = value.clone() } }
+    if z == "" { s.conn.server.timezone.clone() } else { z }
+}
+
+priv fn copy_config(c: slaughter.Config) -> slaughter.Config {
+    slaughter.Config {
+        host: c.host.clone(), port: c.port, tls: c.tls, ca_pem: c.ca_pem.clone(), database: c.database.clone(), user: c.user.clone(),
+        password: c.password.clone(), compress: c.compress, json: c.json, timeout_ms: c.timeout_ms, connect_timeout_ms: c.connect_timeout_ms,
+    }
+}
+
+pub fn Session.open(move cfg: slaughter.Config, move settings: Vec<(str, str)>, move params: Vec<(str, str)>) -> Session needs { slaughter.Dial } fails { slaughter.Error } {
+    let conn = slaughter.Conn.open(cfg)?
+    Session { conn: move conn, cfg: move cfg, settings: move settings, params: move params }
+}
+
+pub fn Session.close(move s: Session) needs { slaughter.Sockets } {
+    let Session { conn, .. } = move s
+    conn.close()
+}
+
+/// Replaces a connection that broke. Settings from `SET` and temporary tables are gone with it.
+pub fn Session.reopen(mut s: Session) needs { slaughter.Dial } fails { slaughter.Error } {
+    let fresh = slaughter.Conn.open(s.cfg)?
+    let old = std.mem.replace(mut s.conn, move fresh)
+    old.close()
+    s.changed = []
+}
+
+pub fn Session.options(s: Session, id: str) -> slaughter.Options {
+    let o = slaughter.Options { id: id.clone() }
+    for (name, value) in s.settings {
+        // What SET changed since is not to be changed back.
+        if s.changed.any({ x => x.0 == name }) { continue }
+        o.settings.push(slaughter.Pair { name: name.clone(), value: value.clone() })
+    }
+    for (name, value) in s.params { o.params.push(slaughter.Pair { name: name.clone(), value: value.clone() }) }
+    o
+}
+
+/// Checks a connection that has been idle, as servers and networks drop those.
+pub fn Session.wake(mut s: Session) needs { slaughter.Dial, std.sys.Stdio } fails { slaughter.Error } {
+    let alive = s.conn.ready() && (try { s.conn.exec("SELECT 1")?; true } catch { _ => false })
+    if alive { return }
+    s.reopen()?
+    std.sys.Stdio.eprintln("Connected again. Temporary tables and what SET changed are gone.")
+}
+
+/// Whether the server refused the setting for reading JSON columns.
+pub fn json_refused(e: slaughter.Error) -> bool {
+    match e { .Server { code, message, .. } => code == 164 && message.contains("output_format_native_write_json_as_string"), _ => false }
+}
+
+/// Starts a query. A `readonly` user may not change settings, not even the one for reading JSON
+/// columns, so then it goes again without.
+pub fn Session.query(mut s: Session, sql: str, mut b: slaughter.Block, mut w: Watch) -> bool needs { slaughter.Dial, std.sys.Stdio, std.sys.Signals, std.os.Libc } fails { slaughter.Error } {
+    if !s.conn.ready() { s.reopen()? }
+    let refused: Option<slaughter.Error> = try {
+        s.conn.query_with(sql, s.options(""))?
+        return s.next(mut b, mut w)?
+    } catch { e => .Some(e) }
+    let .Some(e) = move refused else { return false }
+    if !s.cfg.json || !json_refused(e) { fail e }
+    s.cfg.json = false
+    s.reopen()?
+    s.conn.query_with(sql, s.options(""))?
+    s.next(mut b, mut w)?
+}
+
+/// Reads the next rows into `b`. False at the end, or once someone wants to stop and the server has.
+priv fn Session.next(mut s: Session, mut b: slaughter.Block, mut w: Watch) -> bool needs { slaughter.Sockets, std.sys.Stdio, std.sys.Signals, std.os.Libc } fails { slaughter.Error } {
+    while true {
+        if w.signals is .Some(watcher) {
+            if (std.sys.Signals.try_recv(watcher) ?? .None) is .Some(_) {
+                if w.stopping { w.clear(); std.os.exit(130) }
+                w.stopping = true
+                s.conn.stop()?
+            }
+        }
+        let step = try { s.conn.step(mut b, 100)? } catch { e => { w.clear(); fail e } }
+        match step {
+            .Rows => if !w.stopping { w.clear(); return true },
+            .End => { w.clear(); return false }
+            _ => w.draw(s.conn.progress),
+        }
+    }
+    false
+}
+
+/// Looks out for Ctrl-C and shows how far a query is.
+pub struct Watch { signals: Option<view std.sys.SignalWatcher>, stopping: bool = false, line: bool, color: bool, width: u64, since: u64, drawn: u64 = 0 }
+
+priv fn Watch.clear(mut w: Watch) needs { std.sys.Stdio } {
+    if w.drawn == 0 { return }
+    w.drawn = 0
+    std.sys.Stdio.write_err_bytes("\r\x1b[K") ?? ()
+}
+
+priv fn Watch.draw(mut w: Watch, p: slaughter.Progress) needs { std.sys.Clock, std.sys.Stdio } {
+    let now = std.sys.Clock.now()
+    // Quick queries need none, and ten times a second is plenty.
+    if !w.line || now - w.since < 500_000_000 || w.drawn != 0 && now - w.drawn < 100_000_000 { return }
+    w.drawn = now
+    let secs = (now - w.since).to_f64() / 1.0e9
+    let rows = std.num.max<u64>(p.rows, p.written_rows).to_f64()
+    let l = Strip.new(if w.width > 1 { w.width - 1 } else { 79 }, w.color, "")
+    if w.stopping { l.put("Stopping; Ctrl-C again to leave   ", FRESH) }
+    if p.total_rows > 0 {
+        let done = p.rows.to_f64() / p.total_rows.to_f64()
+        l.bar(done, 20)
+        l.put(" ${percent_text(done)}   ", "1")
+    }
+    l.put("${span_text(secs)}   ${count_text(rows)} rows   ${size_text(std.num.max<u64>(p.bytes, p.written_bytes).to_f64())}   ${count_text(rows / secs)} rows/s", DIM)
+    std.sys.Stdio.write_err_bytes("\r${l.end()}\x1b[K") ?? ()
+}
+
+/// How a statement went, for the line below it.
+pub struct Outcome { rows: u64, columns: u64, cut: bool, full: bool, stopped: bool, piped_away: bool }
+
+/// `3 rows in 12 ms`, and what is missing from the picture.
+pub fn Outcome.summary(o: Outcome, ms: u64, color: bool) -> str {
+    let s: str = if o.columns == 0 { "Done in ${took(ms)}" } else { "${o.rows} ${if o.rows == 1 { "row" } else { "rows" }} in ${took(ms)}" }
+    if o.stopped { s = "Stopped after ${took(ms)}${if o.rows > 0 { ", with ${o.rows} rows" } else { "" }}" }
+    if o.full { s = "The first ${s}. Add LIMIT, or > file for everything" }
+    if o.cut { s = "${s}. Long values are cut; end the query with \\G to see them whole" }
+    paint(s, "2", color)
+}
+
+pub fn Session.run(mut s: Session, st: Statement, format: Option<Format>, look: Look, signals: Option<view std.sys.SignalWatcher>) -> Outcome needs { Shell, std.sys.Signals, std.os.Libc } fails { slaughter.Error } {
+    if has_outfile(st.sql) { fail .Usage("INTO OUTFILE is for clickhouse client; here, leave it out and add > file to the command") }
+    if has_infile(st.sql) { fail .Usage("FROM INFILE is for clickhouse client; here, leave it out and add < file to the command") }
+    let (sql, named) = take_format(st.sql)
+    let f: Format = format ?? if look.tty { .Table } else { .Tsv }
+    if named is .Some(n) { f = Format.named(n) ?? fail .Usage("cannot write ${n}; there is ${FORMATS}") }
+    if st.vertical { f = .Vertical }
+    let p = Printer { format: f, tty: look.tty, color: look.color, width: look.width }
+    let w = Watch { signals, line: look.tty && std.sys.Stdio.is_tty(2), color: look.color, width: look.width, since: std.sys.Clock.now() }
+    let b = slaughter.Block.new()
+    let out = std.bytes.Bytes.new()
+    let more = s.query(sql, mut b, mut w)?
+    let zone = s.zone(sql)
+    // Tables are clean already; other formats write values as they are, which is for files, not terminals.
+    let wash = look.tty && !(f is .Table | .Vertical)
+    if !more && b.columns.len() > 0 { p.block(b, zone, mut out)? }
+    let alone = false
+    while more {
+        p.block(b, zone, mut out)?
+        if out.len() > 0 {
+            if !(if wash { write_out(visible(out.view_of(), true))? } else { write_out(out.view_of())? }) { alone = true }
+            out.clear()
+        }
+        if alone || p.full() { s.conn.cancel()?; break }
+        more = s.next(mut b, mut w)?
+    }
+    p.end(mut out)
+    if !alone && out.len() > 0 { alone = !(if wash { write_out(visible(out.view_of(), true))? } else { write_out(out.view_of())? }) }
+    let ps = solid(sql)
+    if ps.len() > 0 && word_is(sql, ps[0], "SET") { for x in settings_in(sql) { s.changed.push(x.clone()) } }
+    Outcome { rows: p.rows, columns: p.names.len(), stopped: w.stopping, cut: p.cut, full: p.full(), piped_away: alone }
+}
+
+/// Whether anyone is still reading, as `head` stops early.
+priv fn write_out(b: [u8]) -> bool needs { std.sys.Stdio } fails { slaughter.Error } {
+    try { std.sys.Stdio.write_out_or_broken_pipe(b)? } catch { e => fail .Io("cannot write: ${std.text.show(e)}") }
+}
+
+@derive(Copy)
+pub struct Look { tty: bool, color: bool, width: u64 }
+
+/// An error as a person wants to read it. For a syntax error, also the line it is in.
+pub fn explain(e: slaughter.Error, sql: str) -> str {
+    match e {
+        .Unsupported(why) if why.contains("`json: true`") => "This user may not change settings, and reading JSON columns takes one. Cast them in the query, as in x::String",
+        .Io(why) | .Protocol(why) | .Unsupported(why) | .Usage(why) => visible(why, true),
+        .Server { code, message, .. } => {
+            let m = message.replace("DB::Exception: ", "")
+            // The list of everything that could have come next can run to pages.
+            if code == 62 { if find(m, ". Expected one of: ", 0) is .Some(at) { if m.len() - at > 160 { m = m[0..at].clone() } } }
+            let where_: str = if code == 62 { point_at(m, sql) } else { "" }
+            "${visible(m, true)} (code ${code})${where_}"
+        }
+    }
+}
+
+/// The line of `sql` that `failed at position 12` is about, with a mark below the spot.
+priv fn point_at(message: str, sql: str) -> str {
+    let mark = "failed at position "
+    let .Some(at) = find(message, mark, 0) else { return "" }
+    let n: u64 = 0
+    let i = at + mark.len()
+    while i < message.len() && message.byte(i) >= '0' && message.byte(i) <= '9' && n < 1_000_000_000 { n = n * 10 + (message.byte(i) - '0').to_u64(); i += 1 }
+    if n == 0 || n > sql.len() + 1 { return "" }
+    let spot = n - 1
+    let from = spot
+    while from > 0 && sql.byte(from - 1) != '\n' { from -= 1 }
+    let to = spot
+    while to < sql.len() && sql.byte(to) != '\n' { to += 1 }
+    if !sql.is_char_boundary(spot) { return "" }
+    let line = visible(sql[from..to], false)
+    let pad = " ".repeat(std.text.str_width(visible(sql[from..spot], false)))
+    "\n\n  ${line}\n  ${pad}^"
+}
