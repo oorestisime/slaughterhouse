@@ -80,6 +80,18 @@ test "live: a long query can be watched and stopped before it has any rows" {
     }
 }
 
+test "live: steps that bring nothing add up to the timeout" {
+    provide { std.sys.Host } {
+        let c: Conn = Conn.open(Config { port: 19_000u16, timeout_ms: 50u64 })?
+        defer c.close()
+        let b: Block = Block.new()
+        c.query("SELECT sleep(1) SETTINGS interactive_delay = 10000000")?
+        let steps: u64 = 0u64
+        let why: str = try { while !(c.step(mut b, 10u64)? is .End) { steps = steps + 1u64 }; "" } catch { e => std.text.show(e) }
+        assert why.contains("timed out") && steps < 20u64
+    }
+}
+
 test "live: building rows for an insert" {
     provide { std.sys.Host } {
         for compress in [false, true] {

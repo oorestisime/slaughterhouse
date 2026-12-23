@@ -100,7 +100,7 @@ priv fn open_conn(cfg: Config, stubborn: bool) -> Conn needs { Dial } fails { Er
         timeout_ns: if cfg.timeout_ms == 0u64 { .None } else { .Some(cfg.timeout_ms * 1_000_000u64) },
         buf: std.bytes.Bytes.new(), at: 0u64, end: 0u64, other: std.bytes.Bytes.new(),
         other_at: 0u64, packed: false, tx: std.bytes.Bytes.new(), body: std.bytes.Bytes.new(),
-        scratch: lz4.CompressScratch.new(), unzstd: std.compress.zstd.DecompressScratch.new(), unzstd_out: [], compress: cfg.compress, state: .Ready, json: cfg.json, stubborn, give_up, doubt: .None, into: [], progress: Progress {},
+        scratch: lz4.CompressScratch.new(), unzstd: std.compress.zstd.DecompressScratch.new(), unzstd_out: [], compress: cfg.compress, state: .Ready, json: cfg.json, stubborn, give_up, idle_ns: 0u64, doubt: .None, into: [], progress: Progress {},
         server: ServerInfo { name: "", major: 0u64, minor: 0u64, patch: 0u64, timezone: "" },
     }
     let failed: Option<Error> = try {
@@ -333,6 +333,7 @@ pub fn Conn.query_with(mut c: Conn, sql: str, opts: Options) needs { Sockets } f
     for p in opts.params { params.push((p.name.clone(), quote_param(p.value, param_is_text(sql, p)?))) }
     c.state = .Broken
     c.progress = Progress {}
+    c.idle_ns = 0u64
     put_uvarint(mut c.tx, 1u64)
     put_str(mut c.tx, opts.id)
     // Client info: an initial query over TCP, with everything optional left empty.
@@ -389,12 +390,15 @@ pub fn Conn.next(mut c: Conn, mut b: Block) -> bool needs { Sockets } fails { Er
     false
 }
 
-/// Like `next`, but comes back after each packet, and after `wait_ms` without one, so that the
-/// caller can show `progress` or `stop` a long query.
+/// Like `next`, but comes back after each packet, and after `wait_ms` without the start of one, so
+/// that the caller can show `progress` or `stop` a long query. `timeout_ms` still holds over many steps.
 pub fn Conn.step(mut c: Conn, mut b: Block, wait_ms: u64) -> Step needs { Sockets } fails { Error } {
     must_be(c, .Reading)?
     c.state = .Broken
+    let since: u64 = std.sys.Clock.now()
     let arrived: bool = has_arrived(mut c, wait_ms)?
+    c.idle_ns = if arrived { 0u64 } else { c.idle_ns + (std.sys.Clock.now() - since) }
+    if c.timeout_ns is .Some(ns) { if c.idle_ns >= ns { fail Error.Io("timed out waiting for the server") } }
     let packet: u64 = if arrived { read_packet(mut c, mut b)? } else { 0u64 }
     c.state = if packet == 5u64 { .Ready } else { .Reading }
     match packet { 0u64 => .Waiting, 1u64 => if b.rows > 0u64 { .Rows } else { .News }, 5u64 => .End, _ => .News }

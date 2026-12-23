@@ -65,6 +65,8 @@ pub linear struct Conn {
     priv stubborn: bool,
     /// When to stop waiting, on top of `timeout_ns`. The highest value means never.
     priv give_up: u64,
+    /// How long `step` has waited since something last arrived.
+    priv idle_ns: u64,
     /// Why an error now might mean the server has hung up: it refused settings, which it does in its
     /// first answer, or data being inserted.
     priv doubt: Doubt,
