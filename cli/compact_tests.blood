@@ -107,3 +107,23 @@ test "the last line says what there is and what is missing" {
     assert p.foot(12, false, true, slaughter.Progress { written_rows: 5 }) == "# 5 rows inserted in 12 ms\n"
     assert p.foot(12, false, false, slaughter.Progress {}) == "# Done in 12 ms\n"
 }
+
+test "totals and extremes do not pass for rows" {
+    provide { std.sys.Host } {
+        for (format, want) in [
+            (Format.Compact, "s String\n\\x23 totals: a\n# totals: \n# min: a\n# max: b\\tc\n"), (Format.JsonLines, "{\"s\":\"# totals: a\"}\n"),
+            (Format.Table, " s\n─────────────\n # totals: a\n\nTotals:\n s\n───\n \n\nExtremes:\n s\n──────\n a\n b\\tc\n"),
+            (Format.Tsv, "# totals: a\n\n\n\na\nb\\tc\n"),
+        ] {
+            let p = Printer { format, tty: false, color: false, width: 0 }
+            let out = std.bytes.Bytes.new()
+            p.block(strings("s", ["# totals: a"])?, "UTC", mut out)?
+            p.extra(strings("s", [""])?, true, "UTC", mut out)?
+            p.extra(strings("s", ["a", "b\tc"])?, false, "UTC", mut out)?
+            p.extra(slaughter.Block.new(), false, "UTC", mut out)?
+            p.end(mut out)
+            let got = out.into_str_lossy()
+            assert got == want
+        }
+    }
+}

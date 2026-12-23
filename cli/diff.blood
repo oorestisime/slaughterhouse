@@ -106,13 +106,16 @@ priv fn alike(a: str, b: str) -> bool { a == b || unversioned(a) == b || a == un
 /// Functions that take an address or a login somewhere in their arguments.
 priv const CALLS: str = "URL URLCLUSTER HEADERS REMOTE REMOTESECURE MYSQL POSTGRESQL MONGODB REDIS ODBC JDBC SQLITE S3 S3CLUSTER GCS COSN OSS HDFS HDFSCLUSTER AZUREBLOBSTORAGE AZUREBLOBSTORAGECLUSTER ICEBERG ICEBERGS3 ICEBERGAZURE ICEBERGHDFS ICEBERGCLUSTER ICEBERGS3CLUSTER ICEBERGAZURECLUSTER DELTALAKE DELTALAKES3 DELTALAKEAZURE DELTALAKECLUSTER HUDI HUDICLUSTER YTSAURUS ARROWFLIGHT ENCRYPT DECRYPT AES_ENCRYPT_MYSQL AES_DECRYPT_MYSQL HMAC"
 
-/// Whether something in `text` is called password, api_key or the like. Functions such as hasToken, and
-/// counts of tokens, are not.
+/// Whether something in `text` is called password, api_key or the like, also in quotes if a value follows, as
+/// in `map('password', 'x')`. Functions such as hasToken, and counts of tokens, are not.
 priv fn names_login(text: str) -> bool {
     let ps = solid(text)
     for i in 0..ps.len() {
-        if !(ps[i].kind is .Word | .Quoted) || i + 1 < ps.len() && text.byte(ps[i + 1].from) == '(' { continue }
+        let next: u8 = if i + 1 < ps.len() { text.byte(ps[i + 1].from) } else { 0 }
+        if !(ps[i].kind is .Word | .Quoted | .Text) || next == '(' || ps[i].kind is .Text && next != ',' && next != '=' { continue }
         let word: str = text[ps[i].from..ps[i].to].clone()
+        // An address in parts, as in `concat('http://me:', 'x', '@host')`.
+        if i > 1 && word_is(text, ps[i - 2], "concat") && find(word, "://", 0) is .Some(_) { return true }
         let low = std.text.ascii_lower_str(word)
         for w in ["passw", "pwd", "secret", "apikey", "api_key", "api-key", "authorization", "credential"] { if low.contains(w) { return true } }
         if low.contains("token") && !low.contains("tokens") { return true }
@@ -141,11 +144,11 @@ priv fn shown_in(text: str, all: bool) -> str {
                 while end < word.len() && (is_word_byte(word.byte(end)) || is_digit(word.byte(end)) || word.byte(end) == '.' || word.byte(end) == '-' || word.byte(end) == ':') { end += 1 }
                 hide = .Some(if word.contains("@") { k + 3 } else { end })
             }
-            for w in ["passw", "pwd", "secret", "token", "apikey", "api_key", "api-key", "bearer ", "authorization"] { if ps[i].kind is .Text && low.contains(w) || low.contains("${w}=") { hide = .Some(1) } }
+            for w in ["passw", "pwd", "secret", "token", "apikey", "api_key", "api-key", "bearer ", "authorization", "credential"] { if ps[i].kind is .Text && low.contains(w) || low.contains("${w}=") { hide = .Some(1) } }
             if hide is .Some(k) {
                 if k + 1 < word.len() {
                     out.push_str(text[done..ps[i].from])
-                    out.push_str("${word[0..k]}…${word[word.len() - 1..word.len()]}")
+                    out.push_str("${word[0..word.floor_char_boundary(k)]}…${word[word.floor_char_boundary(word.len() - 1)..word.len()]}")
                     done = ps[i].to
                 }
             }
@@ -196,10 +199,14 @@ priv fn is_part(s: str, ps: Vec<Piece>) -> bool {
 /// The engine with all that it was given, except for where the replicas of a table find each other.
 priv fn engine_fact(engine: str, text: str, db: str) -> str {
     let made: str = if text.starts_with("= ") { text[2..text.len()].clone() } else { text.clone() }
-    let at = find(made, "(", 0) ?? made.len()
-    let name: str = made[0..at].clone()
-    if one_of(FAR, name) { return name }
-    let args = parts(made[at..made.len()])
+    let ps = solid(made)
+    if ps.len() == 0 { return made }
+    let end = ps[after_group(made, ps, 1) - 1].to
+    let name: str = made[0..ps[0].to].clone()
+    // A clause that is not known here still counts.
+    let more: str = made[end..made.len()].clone()
+    if one_of(FAR, name) { return "${name}${more}" }
+    let args = parts(made[ps[0].to..end])
     if name.ends_with("MergeTree") {
         for w in ["Shared", "Replicated"] { if name.starts_with(w) {
             name = name[w.len()..name.len()].clone()
@@ -209,7 +216,7 @@ priv fn engine_fact(engine: str, text: str, db: str) -> str {
         if args.len() == 1 { args[0] = key_text(args[0]) }
     }
     if (name == "Buffer" || name == "Merge") && args.len() > 0 && db != "" && unquote(args[0]) == db { args[0] = "{db}" }
-    let whole: str = if args.len() == 0 { name } else { "${name}(${std.text.join(args, ", ")})" }
+    let whole: str = if args.len() == 0 { "${name}${more}" } else { "${name}(${std.text.join(args, ", ")})${more}" }
     if engine == "MaterializedView" { "MaterializedView of ${whole}" } else { whole }
 }
 

@@ -24,7 +24,7 @@ curl -fL https://github.com/oorestisime/slaughterhouse/releases/latest/download/
 chmod +x ~/.local/bin/slaughter
 ```
 
-Or build it, on Linux or macOS, with [Blood 0.0.19](https://github.com/anomalyco/blood):
+Or build it, on Linux or macOS, with [Blood 0.0.20](https://github.com/anomalyco/blood):
 
 ```sh
 git clone https://github.com/oorestisime/slaughterhouse && cd slaughterhouse
@@ -140,7 +140,7 @@ slaughter diff dev prod 'logs.*'   # another database than the ones the connecti
 
 It compares columns with their types, defaults, codecs and TTLs, and their order; engines, sort keys, partitions, indexes, projections, constraints and settings; the queries of views; and dictionaries. The same table counts as the same if it is a `MergeTree` here and a `SharedMergeTree` on ClickHouse Cloud, if the two databases have different names, or if two versions of ClickHouse write it down differently.
 
-It leaves out only this: comments, who a view runs as, which disks a table is on, and where dictionaries and tables such as `Kafka`, `URL` or `Distributed` get their rows. Anything else in the statement that creates a table counts, also what this version does not know yet. If in doubt, it reports a difference. What may hold a login is compared but not shown, such as the arguments of `url()` and `remote()`. Where ClickHouse itself hides a part, nobody can compare it, and the last lines name the table.
+It leaves out only this: comments, who a view runs as, which disks a table is on, and where dictionaries and tables such as `Kafka`, `URL` or `Distributed` get their rows. Anything else in the statement that creates a table counts, also what this version does not know yet. If in doubt, it reports a difference: between databases with different names, that can be a view that has the name of its own in `merge('shop', ...)` or `IN (shop.ids)`. What may hold a login is compared but not shown, such as the arguments of `url()` and `remote()`. Where ClickHouse itself hides a part, nobody can compare it, and the last lines name the table.
 
 The exit code is 0 if all is the same, 1 if something differs and 2 if it could not compare, so it can stop a deployment. Both users need `SELECT` on the tables. A table that one of them cannot see at all looks like one that is not there.
 
@@ -169,7 +169,7 @@ id UInt64	city LowCardinality(String)	note Nullable(String)
 
 With `--agent NAME` or `SLAUGHTER_AGENT`, results are `compact` unless you name another format; `-f compact` gives the same to anyone. No result is much over 30 KB, whatever the query: it stops after 100 rows, or `--rows N` with 0 for no limit, cuts values at about 200 characters, and leaves out columns when there are hundreds. Up to 5 rows are left whole as long as they take less than 15 KB, so `SHOW CREATE TABLE` and a JSON document are not cut, and `EXPLAIN` stops only at 30 KB. The last line begins with `# ` and says what is missing. If it is not there, the result is not complete.
 
-Values are escaped as in TSV. Control characters are written like `\x1b`, bytes that are not UTF-8 become `�`, and a row that begins with `# ` starts with `\x23` instead, so only the last line looks like the last line. A single value of several lines is printed as it is, and the first line says how many there are: `statement String, as 14 lines of plain text:`.
+Values are escaped as in TSV. Control characters are written like `\x1b`, bytes that are not UTF-8 become `�`, and a row that begins with `# ` starts with `\x23` instead, so no row looks like the last line. `WITH TOTALS` adds a line `# totals: ...` ahead of that one, and the setting `extremes` adds `# min: ...` and `# max: ...`. A single value of several lines is printed as it is, and the first line says how many there are: `statement String, as 14 lines of plain text:`.
 
 ### Parquet, Arrow, ORC and Avro
 
@@ -217,14 +217,35 @@ mkdir -p ~/.claude/skills && cp -r cli/skill/slaughter ~/.claude/skills/
 
 <div align="center"><img src="../docs/recent.png" alt="slaughter top, recent queries: runs per second, errors, times, memory and load for each kind of query." width="860"></div>
 
-`slaughter top` has two views, and Tab switches between them:
+`slaughter top` has three views, and Tab goes from one to the next:
 
 - **Running now** has every query at this moment, with its memory, speed and progress, and the merges. `k` stops a query. One that you have chosen stays on the screen when it ends.
 - **Recent queries** has what finished in the last minute, by the shape of the query: runs a second, errors, median and 95th percentile time, and its share of all the time spent. Queries of a few milliseconds only show up here. `w` looks further back, up to an hour, and then looks less often. `--recent` starts with this view.
+- **Trouble** has only what is wrong, worst first. If nothing is, it says so. `--trouble` starts with this view.
 
 <div align="center"><img src="../docs/running.png" alt="slaughter top, running now: six queries with their memory, speed and progress, and a merge." width="860"></div>
 
-`/` narrows either view, and `--filter` does the same from the start:
+### Trouble
+
+<div align="center"><img src="../docs/trouble.png" alt="slaughter top, trouble: a mutation and a refresh that keep failing, a dictionary with old data, and a partition with many parts." width="860"></div>
+
+| It shows | |
+| --- | --- |
+| mutations | that keep failing, or are not done after 10 minutes |
+| replicas | that are read-only, or a minute or more behind; steps that failed 5 times |
+| parts | partitions at half of the number where inserts slow down, or more |
+| disks | with less than 10% free, or broken |
+| broken parts | that ClickHouse has set aside |
+| dictionaries and refreshable views | whose last update failed |
+| `Distributed` tables | that cannot send their rows |
+
+Enter shows one in full, with what usually helps. `slaughter` never runs that itself. What an error said can hold values, so you see only its name until you press `v`.
+
+It looks every 10 seconds, at the server you are connected to. Tables that the user may not read are named at the end; about tables that ClickHouse hides from this user it cannot know.
+
+### Filters
+
+`/` narrows a view, and `--filter` does the same from the start. Trouble takes only words, and `-word`:
 
 | Filter | Shows |
 | --- | --- |
@@ -240,13 +261,13 @@ mkdir -p ~/.claude/skills && cp -r cli/skill/slaughter ~/.claude/skills/
 
 They combine: `user:grafana -now64 >1s`. All numbers then count only the runs that fit. Among recent queries, `f` goes from everything to errors to slow ones and back.
 
-Queries from AI agents carry the agent's name, as they run `slaughter --agent claude` or set `SLAUGHTER_AGENT`. Once there is one, both views have a column for it, and a query that an agent and a person both run is two rows among the recent ones. `slaughter top --filter agents` shows what agents are doing to your server. The name is what the client says it is, so it is a label, not proof.
+Queries from AI agents carry the agent's name, as they run `slaughter --agent claude` or set `SLAUGHTER_AGENT`. Those of the AI assistant in `clickhouse-client` show as `clickhouse-ai`. Once there is one, both views have a column for it, and a query that an agent and a person both run is two rows among the recent ones. `slaughter top --filter agents` shows what agents are doing to your server. The name is what the client says it is, so it is a label, not proof.
 
 `agent`, `agents`, `error` and `errors` are filters, not words to look for. To find them in a query, leave out the first letter: `gent`, `rror`.
 
 Enter shows a query in full and `s` changes the order. Values in queries are replaced by `?` on the server, so nobody's email ends up on your screen; `v` or `--values` shows them. Where a query has a syntax error, its whole text is held back, as nobody can tell which part is a value. `--no-text` leaves out queries altogether, along with the key that stops them. `--once` prints one look and ends.
 
-It reads four tables, and this user can do nothing else:
+For the first two views it reads four tables, and this user can do nothing else:
 
 ```sql
 CREATE USER watcher IDENTIFIED BY '...' SETTINGS readonly = 1;
@@ -256,13 +277,16 @@ GRANT SELECT ON system.query_log TO watcher;   -- recent queries
 GRANT SELECT ON system.events TO watcher;      -- queries a second
 ```
 
+Trouble needs more: `GRANT SELECT ON system.* TO watcher`, and `GRANT SHOW TABLES, SHOW DICTIONARIES ON *.* TO watcher` for ClickHouse to list the tables of others.
+
 <details>
 <summary>Good to know</summary>
 
 - A ClickHouse Cloud service has several replicas. What is running is from the one you are connected to. Recent queries are from all of them if the user may read those, which takes `GRANT READ ON REMOTE`, and the top of the view says which it is.
 - ClickHouse writes its query log every few seconds, so recent queries are a little behind.
-- `Variant`, `Dynamic` and `AggregateFunction` columns need a cast in the query, as in `x::String`.
-- `WITH TOTALS` and `extremes` give the rows without the totals or extremes; `WITH ROLLUP` has them as rows.
+- `AggregateFunction` columns hold unfinished results. Read them with `finalizeAggregation(x)`, or over many rows with the function's name and `Merge`, as in `sumMerge(x)`.
+- Rows from here cannot go into `Variant` and `Dynamic` columns. `INSERT INTO ... SELECT` can. A user with `readonly = 1` cannot read a `Dynamic` column with values of more types than it has room for, usually 32, without a cast.
+- Totals and extremes come where ClickHouse puts them: below an empty line in CSV and TSV, under a title in tables and `vertical`, and with a key of their own in `json`. `jsonl` and `markdown` leave them out, as in ClickHouse; `WITH ROLLUP` has them as rows. A result that was stopped or cut short has none.
 - `INTO OUTFILE` and `FROM INFILE` are `> file` and `< file` here.
 - Parquet, Arrow, ORC and Avro use a connection of their own, so they do not see temporary tables. If an export fails halfway, `slaughter` says so and ends with an error, and the file is not complete. If the pipe pauses for 30 seconds, the server gives up, and the export or insert fails. A query stopped with Ctrl-C before its first rows may go on for a while on the server. The count after an insert includes rows that materialized views wrote.
 - In `compact`, the count after `INSERT ... SELECT` includes rows that materialized views wrote.

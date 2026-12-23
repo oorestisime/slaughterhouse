@@ -7,12 +7,15 @@ pub struct Column {
     pub name: str,
     pub ty: Type,
     pub rows: u64,
-    /// Fixed values, length-prefixed strings, null flags, end offsets or dictionary keys.
+    /// Fixed values, length-prefixed strings, null flags, end offsets, dictionary keys or which variant.
     priv data: std.bytes.Bytes,
-    /// For strings: `start << 32 | length` of each value in `data`.
+    /// For strings: `start << 32 | length` of each value in `data`. For variants: `child << 32 | row`, or
+    /// the highest number for a null.
     priv spans: Vec<u64>,
-    /// Bytes per key of a `LowCardinality` column.
+    /// Bytes per key of a `LowCardinality` or `Variant` column.
     priv key_width: u64,
+    /// The key of a `Variant` column that means null.
+    priv null_key: u64,
     /// A value of the wrong kind or width was appended.
     priv misfit: bool,
     priv kids: Vec<Column>,
@@ -25,7 +28,7 @@ priv fn column_of(name: str, ty: Type) -> Column {
     for k in ty.kids { kids.push(column_of("", k)) }
     Column {
         name: name.clone(), ty: ty.clone(), rows: 0u64, data: std.bytes.Bytes.new(), spans: [],
-        key_width: 4u64, misfit: false, kids: move kids, lookup: Map.new<str, u64>(),
+        key_width: 4u64, null_key: 255u64, misfit: false, kids: move kids, lookup: Map.new<str, u64>(),
     }
 }
 
@@ -86,7 +89,7 @@ pub fn Column.bytes_at(c: Column, i: u64) -> [u8] from { c } {
 @inline(always)
 pub fn Column.is_null(c: Column, i: u64) -> bool { c.data.view_of()[i] != 0u8 }
 
-/// The values of a `Nullable`, the items of an `Array`, a `Tuple` element or a dictionary.
+/// The values of a `Nullable`, the items of an `Array`, a `Tuple` element, a dictionary or one type of a `Variant`.
 pub fn Column.child(c: Column, i: u64) -> view Column from { c } { c.kids[i] }
 
 /// The `[from, to)` range of row `i` of an `Array` within its items.
@@ -104,6 +107,14 @@ pub fn Column.key_at(c: Column, i: u64) -> u64 {
         4u64 => c.u32_at(i).to_u64(),
         _ => c.u64_at(i),
     }
+}
+
+/// Which child of a `Variant` or `Dynamic` column has the value of row `i`, and in which of its rows. `None` is a
+/// null. The type is that child's `ty`.
+@inline(always)
+pub fn Column.variant_at(c: Column, i: u64) -> Option<(u64, u64)> {
+    let s: u64 = c.spans[i]
+    if s == std.u64.MAX { .None } else { .Some((s >> 32u64, s & 0xffff_ffffu64)) }
 }
 
 // Appends. One that does not fit the column's type is noted, and `send` then refuses the block.
@@ -246,7 +257,7 @@ priv fn check_values(c: Column, rows: u64, nulls: [u8]) fails { Error } {
                 if !ok { fail Error.Usage("column ${c.name} ${c.ty.text} cannot hold the value in row ${i}") }
             }
         }
-        .String | .LowCardinality => {}
+        .String | .LowCardinality | .Variant => {}
     }
 }
 
@@ -274,6 +285,7 @@ priv fn in_digits(c: Column, i: u64, most: [u64]) -> bool {
 
 /// Checks that every part of the column agrees on how many rows it holds.
 priv fn check_shape(c: Column, rows: u64) fails { Error } {
+    if c.ty.kind is .Variant { fail Error.Unsupported("inserting into ${c.ty.text}") }
     let bad: str = ""
     if c.rows != rows { bad = "has ${c.rows} rows, expected ${rows}" }
     let want: u64 = match c.ty.kind {
@@ -281,7 +293,7 @@ priv fn check_shape(c: Column, rows: u64) fails { Error } {
         .Nullable => rows,
         .Array => rows * 8u64,
         .LowCardinality => rows * c.key_width,
-        .String | .Tuple => c.data.len(),
+        .String | .Tuple | .Variant => c.data.len(),
     }
     if c.misfit || c.data.len() != want { bad = "holds values of the wrong width" }
     if c.ty.kind is .String && c.spans.len() != rows { bad = "holds values of the wrong type" }
@@ -307,11 +319,12 @@ priv fn check_shape(c: Column, rows: u64) fails { Error } {
             }
             check_shape(c.kids[0u64], size)?
         }
-        .Fixed | .String => {}
+        .Fixed | .String | .Variant => {}
     }
 }
 
-/// Appends row `i` in ClickHouse's RowBinary format.
+/// Appends row `i` in ClickHouse's RowBinary format. Only a `Dynamic` value differs: ahead of it is the name of its
+/// type, as a string, or an empty one for a null.
 pub fn Column.row_binary(c: Column, i: u64, mut out: std.bytes.Bytes) {
     match c.ty.kind {
         .Fixed => out.push_bytes(c.data.view_of()[i * c.ty.width..(i + 1u64) * c.ty.width]),
@@ -338,6 +351,13 @@ pub fn Column.row_binary(c: Column, i: u64, mut out: std.bytes.Bytes) {
                 if k == 0u64 { return }
             }
             c.kids[0u64].row_binary(k, mut out)
+        }
+        .Variant => {
+            let named: bool = c.ty.name == "Dynamic"
+            if c.variant_at(i) is .Some((k, row)) {
+                if named { put_str(mut out, c.kids[k].ty.text) } else { out.push_byte(k.to_u8()) }
+                c.kids[k].row_binary(row, mut out)
+            } else { out.push_byte(if named { 0u8 } else { 255u8 }) }
         }
     }
 }

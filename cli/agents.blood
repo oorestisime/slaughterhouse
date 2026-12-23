@@ -1,11 +1,12 @@
 /// Which queries come from AI agents, for `slaughter top`.
 namespace terminal_client
 
-/// The agent's name in a row of `system.processes AS q` or `system.query_log AS q`, or nothing for a
-/// person. Over HTTP it is in the user agent, also on the servers that run a part of the query, where
+/// The agent's name in a row of `system.processes AS q`, or of `system.query_log AS q` if not `running`, or
+/// nothing for a person. The assistant in clickhouse-client says who it is in a comment. Over HTTP it is in the user agent, also on the servers that run a part of the query, where
 /// the client is another server. Anybody can send any name, so it is cut, and shown with `visible`.
-pub fn agent_sql() -> str {
-    "substringUTF8(toValidUTF8(multiIf(startsWith(q.client_name, '${AGENT}'), q.client_name, startsWith(q.http_user_agent, '${AGENT}'), q.http_user_agent, '')), ${AGENT.len() + 1}, 100)"
+pub fn agent_sql(running: bool) -> str {
+    let comment = if running { "q.Settings['log_comment']" } else { "q.log_comment" }
+    "if(${comment} = 'clickhouse-ai-agent', 'clickhouse-ai', substringUTF8(toValidUTF8(multiIf(startsWith(q.client_name, '${AGENT}'), q.client_name, startsWith(q.http_user_agent, '${AGENT}'), q.http_user_agent, '')), ${AGENT.len() + 1}, 100))"
 }
 
 /// The widest of `seen` and this name.

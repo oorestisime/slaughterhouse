@@ -1,7 +1,7 @@
 /// `slaughter`, the ClickHouse client for the terminal. Not part of the library.
 Package {
     name: "terminal_client"
-    version: "0.5.0"
+    version: "0.6.0"
     entry: "terminal_client.main"
     caps: [.Net, .Clock, .Random, .Fs, .Env, .Stdio, .Tty, .Process]
     deps: [
@@ -11,4 +11,5 @@ Package {
     ]
     // None of its own: this lets it hand the C library to the terminal package.
     ffi: Ffi { symbols: [] }
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

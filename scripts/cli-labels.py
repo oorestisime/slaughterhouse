@@ -92,6 +92,11 @@ check("agent:codex, recent", set(top("agent:codex", "--recent")) == {"codex"}, t
 check("-agent, recent", top("-agent", "--recent") is None, top("-agent", "--recent"))
 check("agent:nobody", top("agent:nobody", "--recent") == [], top("agent:nobody", "--recent"))
 
+# The assistant of clickhouse-client says so in a comment, and may ask about the server as `top` itself does.
+subprocess.run(["clickhouse", "client", "--port", PORT, "--log_comment", "clickhouse-ai-agent", "-q", f"SELECT count() AS {MARK} FROM system.disks, system.processes"], stdout=subprocess.DEVNULL)
+run("SYSTEM FLUSH LOGS query_log")
+check("clickhouse-ai, recent", top("agent:clickhouse-ai", "--recent") == ["clickhouse-ai"], top("agent:clickhouse-ai", "--recent"))
+
 # The row that is open is the agent's, also after another look at the log, which comes after 5 seconds.
 for who in ("claude", ""):
     rows = [l for l in run("top", "--once", "--recent", "--filter", MARK).split("\n")[2:] if "SELECT" in l or "AGENT" in l]

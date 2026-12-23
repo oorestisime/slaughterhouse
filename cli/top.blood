@@ -1,8 +1,11 @@
 /// `slaughter top`: what the server is doing right now. Reads `system.processes` and `system.merges`.
-/// `recent.blood` has its other view.
+/// `recent.blood` and `trouble.blood` have its other views.
 namespace terminal_client
 
-pub struct TopOptions { every_ns: u64, values: bool, text: bool, once: bool, look: Look, recent: bool = false, filter: str = "", kill: bool = true }
+@derive(Copy, Eq, Show)
+pub enum View { Running, Recent, Trouble }
+
+pub struct TopOptions { every_ns: u64, values: bool, text: bool, once: bool, look: Look, view: View = .Running, filter: str = "", kill: bool = true }
 
 @derive(slaughter.Row)
 pub struct Process {
@@ -58,6 +61,8 @@ pub struct Top {
     memories: Vec<f64> = [],
     looks: u64 = 0,
     recent: Recent = Recent {},
+    trouble: Troubles = Troubles {},
+    user: str = "",
     /// Columns of the widest name of an agent so far.
     agents: u64 = 0,
     filter: Filter = Filter {},
@@ -123,7 +128,7 @@ pub fn text_sql(what: str, o: TopOptions) -> str {
 
 priv fn processes_sql(o: TopOptions, cond: str) -> str {
     let text = text_sql("query", o)
-    "SELECT query_id AS id, user, ${agent_sql()} AS agent, toString(query_kind) AS kind, ${text} AS query, elapsed, read_rows, read_bytes, total_rows_approx AS total_rows, written_rows, written_bytes, memory_usage AS memory, peak_memory_usage AS peak, toUInt64(length(thread_ids)) AS threads, toUInt8(is_cancelled) AS stopping, toFloat64(now64(6)) - elapsed AS started, if(elapsed > 0, greatest(read_rows, written_rows) / elapsed, 0) AS rate FROM system.processes AS q WHERE query_id != queryID() AND ${cond}"
+    "SELECT query_id AS id, user, ${agent_sql(true)} AS agent, toString(query_kind) AS kind, ${text} AS query, elapsed, read_rows, read_bytes, total_rows_approx AS total_rows, written_rows, written_bytes, memory_usage AS memory, peak_memory_usage AS peak, toUInt64(length(thread_ids)) AS threads, toUInt8(is_cancelled) AS stopping, toFloat64(now64(6)) - elapsed AS started, if(elapsed > 0, greatest(read_rows, written_rows) / elapsed, 0) AS rate FROM system.processes AS q WHERE query_id != queryID() AND ${cond}"
 }
 
 priv const MERGES_SQL: str = "SELECT concat(database, '.', table) AS name, elapsed, progress, num_parts AS parts, total_size_bytes_compressed AS bytes, memory_usage AS memory, toUInt8(is_mutation) AS mutation FROM system.merges ORDER BY elapsed DESC"
@@ -132,12 +137,17 @@ priv const MERGES_SQL: str = "SELECT concat(database, '.', table) AS name, elaps
 priv fn Top.look(mut t: Top, mut s: Session) needs { slaughter.Dial } {
     let bad: Option<slaughter.Error> = try {
         if !s.conn.ready() { s.reopen()? }
-        if t.options.recent {
+        if t.options.view == .Recent {
             t.recent.look(mut s, t.options, t.filter)?
             t.looks += 1
             return
         }
-        let opts = s.options("")
+        if t.options.view == .Trouble {
+            t.trouble.look(mut s, t.options, t.filter)?
+            t.looks += 1
+            return
+        }
+        let opts = s.own()
         let cond = t.filter.sql(true, mut opts.params)
         let list = s.conn.rows_with<Process>(processes_sql(t.options, cond), opts)?
         let now = std.sys.Clock.now()
@@ -164,9 +174,9 @@ priv fn Top.look(mut t: Top, mut s: Session) needs { slaughter.Dial } {
     } catch { e => .Some(e) }
     if move bad is .Some(e) {
         t.note = match e {
-            .Server { code, .. } if t.options.recent && code == 497 => "This user may not see finished queries. An admin can allow it with: GRANT SELECT ON system.query_log TO ${s.cfg.user}",
-            .Server { code, .. } if t.options.recent && code == 60 => "This server keeps no log of finished queries, or has not begun it yet.",
-            .Server { code, .. } if code == 497 => "This user may not see running queries. An admin can allow it with: GRANT SELECT ON system.processes TO ${s.cfg.user}",
+            .Server { code, .. } if t.options.view == .Recent && code == 497 => "This user may not see finished queries. An admin can allow it with: GRANT SELECT ON system.query_log TO ${name_text(s.cfg.user, false)}",
+            .Server { code, .. } if t.options.view == .Recent && code == 60 => "This server keeps no log of finished queries, or has not begun it yet.",
+            .Server { code, .. } if code == 497 => "This user may not see running queries. An admin can allow it with: GRANT SELECT ON system.processes TO ${name_text(s.cfg.user, false)}",
             _ if s.own_limit(e, "") != "" => "${s.own_limit(e, "")}, and this view takes more",
             _ => explain(e, ""),
         }
@@ -175,7 +185,7 @@ priv fn Top.look(mut t: Top, mut s: Session) needs { slaughter.Dial } {
     if !t.no_events && !t.options.once {
         // Not everyone may read this, and the rest works without it.
         try {
-            let found = s.conn.rows_with<Count>("SELECT toUInt64(value) AS n FROM system.events WHERE event = 'Query'", s.options(""))?
+            let found = s.conn.rows_with<Count>("SELECT toUInt64(value) AS n FROM system.events WHERE event = 'Query'", s.own())?
             let now = std.sys.Clock.now()
             let n: u64 = if found.len() > 0 { found[0].n } else { 0 }
             if t.started_ns == 0 || n < t.started { t.started = n; t.started_ns = now } else if now - t.started_ns >= 500_000_000 {
@@ -193,7 +203,7 @@ priv fn Top.look(mut t: Top, mut s: Session) needs { slaughter.Dial } {
         } }
     }
     if t.no_merges { return }
-    try { t.merges = s.conn.rows_with<Merge>(MERGES_SQL, s.options(""))? } catch {
+    try { t.merges = s.conn.rows_with<Merge>(MERGES_SQL, s.own())? } catch {
         slaughter.Error.Server { code, .. } => if code == 497 { t.no_merges = true }
         _ => {}
     }
@@ -283,7 +293,7 @@ priv fn Top.head(t: Top, width: u64, height: u64, mut out: Vec<str>) {
     let (n, memory, rate) = t.sums()
     let title = Strip.new(width, color, BADGE)
     let when: str = if t.paused { "PAUSED  " } else { "every ${t.pace() / 1_000_000_000}s  " }
-    title.put(fit("  SLAUGHTER   ${t.title}   ${if t.options.recent { "recent queries" } else { "running now" }}", if width > 40 { width - when.len() } else { width }, false), "")
+    title.put(fit("  SLAUGHTER   ${t.title}   ${match t.options.view { .Running => "running now", .Recent => "recent queries", .Trouble => "trouble" }}", if width > 40 { width - when.len() } else { width }, false), "")
     title.put(when, "")
     out.push(title.end())
     let note: str = if t.note != "" { t.note.clone() } else { t.said.clone() }
@@ -291,8 +301,8 @@ priv fn Top.head(t: Top, width: u64, height: u64, mut out: Vec<str>) {
     let under = drips(width, rows, t.looks, color)
     if note != "" { under[rows - 1] = paint(cut_to("  ${visible(note, false)}", width), "1;${RUST}", color) }
     for l in under { out.push(l.clone()) }
-    if t.options.recent {
-        out.push(t.recent.summary(t.filter, width, color))
+    if t.options.view != .Running {
+        out.push(if t.options.view == .Recent { t.recent.summary(t.filter, width, color) } else { t.trouble.summary(t.filter, width, color) })
         if height >= 20 { out.push("") }
         return
     }
@@ -316,8 +326,8 @@ priv fn Top.head(t: Top, width: u64, height: u64, mut out: Vec<str>) {
 }
 
 /// How long to wait between looks. The log is written every few seconds, so more often shows nothing new,
-/// and an hour of it is a lot to read on a busy server.
-priv fn Top.pace(t: Top) -> u64 { if t.options.recent { std.num.max<u64>(t.options.every_ns, std.num.max<u64>(5, t.recent.window / 60) * 1_000_000_000) } else { t.options.every_ns } }
+/// and an hour of it is a lot to read on a busy server. Trouble comes slowly, and looking for it is more work.
+priv fn Top.pace(t: Top) -> u64 { if t.options.view == .Trouble { std.num.max<u64>(t.options.every_ns, 10_000_000_000) } else if t.options.view == .Recent { std.num.max<u64>(t.options.every_ns, std.num.max<u64>(5, t.recent.window / 60) * 1_000_000_000) } else { t.options.every_ns } }
 
 /// The whole picture, a line per row of the screen.
 pub fn Top.lines(t: Top, width: u64, height: u64) -> Vec<str> {
@@ -325,17 +335,23 @@ pub fn Top.lines(t: Top, width: u64, height: u64) -> Vec<str> {
     let once = t.options.once
     let out: Vec<str> = []
     let (n, memory, rate) = t.sums()
-    if once && t.options.recent {
+    if once && t.options.view == .Recent {
         out.push(paint(cut_to("${t.title}   ${t.recent.summary(t.filter, 200, false).trim()}", width), "1", color))
         out.push("")
         t.recent.table(t.options, t.filter, width, 50, mut out)
+        return out
+    }
+    if once && t.options.view == .Trouble {
+        out.push(paint(cut_to("${t.title}   ${t.trouble.summary(t.filter, 200, false).trim()}", width), "1", color))
+        out.push("")
+        t.trouble.table(t.options, t.filter, t.user, width, 1000, mut out)
         return out
     }
     if once {
         out.push(paint(cut_to("${t.title}   ${n} ${if n == 1 { "query" } else { "queries" }}   ${size_text(memory)} memory   ${count_text(rate)} rows/s   ${if t.no_merges { "merges not visible" } else { "${t.merges.len()} ${if t.merges.len() == 1 { "merge" } else { "merges" }}" }}", width), "1", color))
         out.push("")
     } else { t.head(width, height, mut out) }
-    let merge_rows: u64 = if t.merges.len() == 0 || t.open || t.options.recent { 0 } else { std.num.min<u64>(t.merges.len(), std.num.max<u64>(3, height / 4)) + 2 }
+    let merge_rows: u64 = if t.merges.len() == 0 || t.open || t.options.view != .Running { 0 } else { std.num.min<u64>(t.merges.len(), std.num.max<u64>(3, height / 4)) + 2 }
     // The heading and the keys.
     let taken = out.len() + merge_rows + 2
     let room: u64 = if height > taken { height - taken } else { 1 }
@@ -346,8 +362,10 @@ pub fn Top.lines(t: Top, width: u64, height: u64) -> Vec<str> {
     let used: u64 = if agents > 0 { agents + 90 } else { 88 }
     let bar: u64 = if !text { std.num.min<u64>(24, if width > used + 8 { width - used } else { 0 }) } else if width >= 100 { 8 } else { 0 }
     let margin: str = if once { "" } else { "  " }
-    if t.options.recent {
+    if t.options.view == .Recent {
         if t.open && t.recent.held is .Some(x) { t.scrolled(t.recent.details(x, t.options, width), room + 1, mut out) } else if t.note == "" { t.recent.table(t.options, t.filter, width, room, mut out) }
+    } else if t.options.view == .Trouble {
+        if t.open && t.trouble.held is .Some(x) { t.scrolled(t.trouble.details(x, t.options, width), room + 1, mut out) } else if t.note == "" { t.trouble.table(t.options, t.filter, t.user, width, room, mut out) }
     } else if t.open {
         t.details(width, room + 1, mut out)
     } else {
@@ -415,13 +433,14 @@ pub fn Top.lines(t: Top, width: u64, height: u64) -> Vec<str> {
         out.push(l.end())
         return out
     }
-    let past = t.options.recent
-    let keys: Vec<(str, str)> = [("q", "quit"), ("tab", if past { "running now" } else { "recent queries" }), ("↑↓", "choose"), ("enter", if t.open { "back" } else { "details" })]
-    if text && t.options.kill && !past && !(t.ended != "" && t.ended == t.chosen) { keys.push(("k", "kill")) }
+    let past = t.options.view == .Recent
+    let wrong = t.options.view == .Trouble
+    let keys: Vec<(str, str)> = [("q", "quit"), ("tab", match t.options.view { .Running => "recent queries", .Recent => "trouble", .Trouble => "running now" }), ("↑↓", "choose"), ("enter", if t.open { "back" } else { "details" })]
+    if text && t.options.kill && !past && !wrong && !(t.ended != "" && t.ended == t.chosen) { keys.push(("k", "kill")) }
     keys.push(("/", "filter"))
     if past { keys.push(("f", if t.filter.errors { "slow" } else if t.filter.slower is .Some(_) { "all" } else { "errors" })) }
     if past { keys.push(("w", "last ${window_text(t.recent.window)}")) }
-    keys.push(("s", "by ${if past { match t.recent.by { .Load => "load", .Runs => "runs", .Slow => "p95", .Errors => "errors" } } else { match t.sort { .Time => "time", .Memory => "memory", .Rows => "rows/s" } }}"))
+    if !wrong { keys.push(("s", "by ${if past { match t.recent.by { .Load => "load", .Runs => "runs", .Slow => "p95", .Errors => "errors" } } else { match t.sort { .Time => "time", .Memory => "memory", .Rows => "rows/s" } }}")) }
     if text { keys.push(("v", if t.options.values { "hide values" } else { "values" })) }
     keys.push(("space", if t.paused { "go on" } else { "pause" }))
     let l = Strip.new(width, color, "")
@@ -522,6 +541,7 @@ priv fn Top.scrolled(t: Top, lines: Vec<str>, room: u64, mut out: Vec<str>) {
 pub bundle Screen = { terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
 
 pub fn run_top(mut s: Session, move o: TopOptions) needs { Shell, Screen } fails { slaughter.Error } {
+    s.run = "${TOP_ID}${std.sys.Clock.now()}"
     // `top` reads no JSON, so it needs no setting that a `readonly` user may not change. No key works
     // while it waits for the server, so it does not wait for long; a busy server still sends progress.
     s.cfg.json = false
@@ -532,6 +552,8 @@ pub fn run_top(mut s: Session, move o: TopOptions) needs { Shell, Screen } fails
     let t = Top { title: "${visible(s.cfg.host, false)}  ClickHouse ${s.conn.server.major}.${s.conn.server.minor}", options: move o }
     t.recent.cloud = s.cfg.host.ends_with(".clickhouse.cloud")
     t.recent.wide = t.recent.cloud
+    t.trouble.cloud = t.recent.cloud
+    t.user = s.cfg.user.clone()
     t.filter = Filter.of(t.options.filter)
     if t.options.once {
         t.look(mut s)
@@ -603,6 +625,7 @@ priv fn Top.narrow(mut t: Top, text: str, mut s: Session) needs { slaughter.Dial
     t.open = false
     t.chosen = ""
     t.recent.chosen = ""
+    t.trouble.chosen = ""
     t.note = ""
     t.look(mut s)
 }
@@ -622,6 +645,23 @@ priv fn Top.recent_key(mut t: Top, code: u32, mut s: Session) -> bool needs { sl
         'w' => { t.recent.window = match t.recent.window { 60 => 300, 300 => 900, 900 => 3600, _ => 60 }; t.look(mut s) }
         's' => { t.recent.by = match t.recent.by { .Load => .Runs, .Runs => .Slow, .Slow => .Errors, .Errors => .Load }; t.look(mut s) }
         'k' => {}
+        _ => return false
+    }
+    true
+}
+
+/// The same for trouble.
+priv fn Top.trouble_key(mut t: Top, code: u32) -> bool {
+    let at = t.trouble.position()
+    let n = t.trouble.list.len()
+    match code {
+        x if x == terminal.KEY_UP && !t.open => if at > 0 { t.trouble.chosen = t.trouble.list[at - 1].key() },
+        x if x == terminal.KEY_DOWN && !t.open => if at + 1 < n { t.trouble.chosen = t.trouble.list[at + 1].key() },
+        x if x == terminal.KEY_ENTER => {
+            t.scroll = 0
+            if t.open { t.open = false } else if at < n { t.trouble.held = .Some(t.trouble.list[at].clone()); t.trouble.gone = false; t.trouble.chosen = t.trouble.list[at].key(); t.open = true }
+        }
+        'k' | 's' => {}
         _ => return false
     }
     true
@@ -664,13 +704,14 @@ priv fn Top.key(mut t: Top, code: u32, mods: u8, mut s: Session) -> bool needs {
     if code == '/' { t.typing = .Some(if t.filter.text == "" { "" } else { "${t.filter.text} " }); return false }
     if code == terminal.KEY_ESCAPE && !t.open && t.filter.text != "" { t.narrow("", mut s); return false }
     if code == terminal.KEY_TAB {
-        t.options.recent = !t.options.recent
+        t.options.view = match t.options.view { .Running => .Recent, .Recent => .Trouble, .Trouble => .Running }
         t.open = false
         t.note = ""
         t.look(mut s)
         return false
     }
-    if t.options.recent && t.recent_key(code, mut s) { return false }
+    if t.options.view == .Recent && t.recent_key(code, mut s) { return false }
+    if t.options.view == .Trouble && t.trouble_key(code) { return false }
     let at = t.position()
     match code {
         'q' => return true,
@@ -699,6 +740,8 @@ priv fn Top.key(mut t: Top, code: u32, mods: u8, mut s: Session) -> bool needs {
             if !t.options.values {
                 for i in 0..t.list.len() { t.list[i].query = "" }
                 for i in 0..t.recent.list.len() { t.recent.list[i].query = "" }
+                for i in 0..t.trouble.list.len() { t.trouble.list[i].query = ""; t.trouble.list[i].message = "" }
+                if t.trouble.held is .Some(h) { let bare = h.clone(); bare.query = ""; bare.message = ""; t.trouble.held = .Some(bare) }
                 if t.recent.held is .Some(h) { let bare = h.clone(); bare.query = ""; bare.message = ""; t.recent.held = .Some(bare) }
             }
             t.look(mut s)

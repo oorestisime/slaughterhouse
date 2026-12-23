@@ -4,10 +4,10 @@ namespace terminal_client
 @derive(Copy, Eq, Show)
 pub enum Leaf {
     Unsigned, Signed, Bool, F32, F64, BF16, Decimal, Date, Date32, DateTime, DateTime64, Time, Time64, Enum,
-    Uuid, V4, V6, Bytes, Json, Nothing, Nullable, Array, Map, Tuple, Dict,
+    Uuid, V4, V6, Bytes, Json, Nothing, Nullable, Array, Map, Tuple, Dict, Variant,
 }
 
-/// What a column's type means for printing, worked out once per query.
+/// What a column's type means for printing, worked out once per query, or per block if it `varies`.
 pub struct Plan {
     leaf: Leaf,
     width: u64,
@@ -18,6 +18,8 @@ pub struct Plan {
     /// Names of a tuple's elements, if it has them.
     fields: Vec<str>,
     kids: Vec<Plan>,
+    /// Whether there is a `Dynamic` in it, whose types are those of the block.
+    varies: bool,
 }
 
 @derive(Copy, Eq, Show)
@@ -105,13 +107,18 @@ priv fn zone_of(name: str) -> Option<time.TimeZone> needs { std.sys.Fs } fails {
     } catch { _ => fail .Unsupported("this computer has no time zone data for ${name}; add ::String to the column or install tzdata") }
 }
 
-pub fn Plan.of(ty: slaughter.Type, server_zone: str) -> Plan needs { std.sys.Fs } fails { slaughter.Error } {
-    let p = Plan { leaf: .Nothing, width: ty.width, scale: 0, zone: .None, names: Map.new(), fields: [], kids: [] }
-    for k in ty.kids { p.kids.push(Plan.of(k, server_zone)?) }
+pub fn Plan.of(c: slaughter.Column, server_zone: str) -> Plan needs { std.sys.Fs } fails { slaughter.Error } {
+    let ty = c.ty
+    let p = Plan { leaf: .Nothing, width: ty.width, scale: 0, zone: .None, names: Map.new(), fields: [], kids: [], varies: ty.name == "Dynamic" }
+    for k in 0..ty.kids.len() {
+        p.kids.push(Plan.of(c.child(k), server_zone)?)
+        if p.kids[k].varies { p.varies = true }
+    }
     let args: Vec<str> = if ty.text.contains("(") { type_args(ty.text) } else { [] }
     p.leaf = match ty.kind {
         .Nullable => .Nullable,
         .LowCardinality => .Dict,
+        .Variant => .Variant,
         .Tuple => .Tuple,
         .Array => if ty.name == "Map" { .Map } else { .Array },
         .String => if ty.name == "JSON" { .Json } else { .Bytes },
@@ -176,16 +183,20 @@ priv fn holds_quotes(p: Plan) -> bool {
 }
 
 priv fn row_is_null(p: Plan, c: slaughter.Column, i: u64) -> bool {
-    match p.leaf { .Nothing => true, .Nullable => c.is_null(i), .Dict => c.ty.nullable && c.key_at(i) == 0, _ => false }
+    match p.leaf { .Nothing => true, .Nullable => c.is_null(i), .Dict => c.ty.nullable && c.key_at(i) == 0, .Variant => c.variant_at(i) is .None, _ => false }
 }
 
 /// Appends row `i` as one cell.
 pub fn put_cell(p: Plan, c: slaughter.Column, i: u64, style: Style, mut out: std.bytes.Bytes) {
     if style is .Json { put_json(p, c, i, mut out); return }
-    if row_is_null(p, c, i) { out.push_str(if style is .Plain { "NULL" } else { "\\N" }); return }
     match p.leaf {
-        .Nullable => put_cell(p.kids[0], c.child(0), i, style, mut out),
-        .Dict => put_cell(p.kids[0], c.child(0), c.key_at(i), style, mut out),
+        .Nullable => if c.is_null(i) { put_null(style, mut out) } else { put_cell(p.kids[0], c.child(0), i, style, mut out) },
+        .Dict => {
+            let k = c.key_at(i)
+            if k == 0 && c.ty.nullable { put_null(style, mut out) } else { put_cell(p.kids[0], c.child(0), k, style, mut out) }
+        }
+        .Nothing => put_null(style, mut out),
+        .Variant => put_variant(p, c, i, style, mut out),
         _ => if style is .Csv && holds_quotes(p) {
             out.push_byte('"')
             let from = out.len()
@@ -194,6 +205,14 @@ pub fn put_cell(p: Plan, c: slaughter.Column, i: u64, style: Style, mut out: std
             out.push_byte('"')
         } else { put_plain(p, c, i, style, mut out) },
     }
+}
+
+priv fn put_null(style: Style, mut out: std.bytes.Bytes) { out.push_str(if style is .Plain { "NULL" } else { "\\N" }) }
+
+/// On its own, as it would slow down all other cells.
+@inline(never)
+priv fn put_variant(p: Plan, c: slaughter.Column, i: u64, style: Style, mut out: std.bytes.Bytes) {
+    if c.variant_at(i) is .Some((k, row)) { put_cell(p.kids[k], c.child(k), row, style, mut out) } else { put_null(style, mut out) }
 }
 
 /// Doubles every `"` from `from` on.
@@ -251,6 +270,7 @@ priv fn put_nested(p: Plan, c: slaughter.Column, i: u64, mut out: std.bytes.Byte
     match p.leaf {
         .Nullable => put_nested(p.kids[0], c.child(0), i, mut out),
         .Dict => put_nested(p.kids[0], c.child(0), c.key_at(i), mut out),
+        .Variant => if c.variant_at(i) is .Some((k, row)) { put_nested(p.kids[k], c.child(k), row, mut out) },
         .Array => {
             let (from, to) = c.range_at(i)
             out.push_byte('[')
@@ -299,6 +319,7 @@ priv fn put_json(p: Plan, c: slaughter.Column, i: u64, mut out: std.bytes.Bytes)
     match p.leaf {
         .Nullable => put_json(p.kids[0], c.child(0), i, mut out),
         .Dict => put_json(p.kids[0], c.child(0), c.key_at(i), mut out),
+        .Variant => if c.variant_at(i) is .Some((k, row)) { put_json(p.kids[k], c.child(k), row, mut out) },
         .Array => {
             let (from, to) = c.range_at(i)
             out.push_byte('[')
@@ -401,22 +422,28 @@ priv fn put_scalar(p: Plan, c: slaughter.Column, i: u64, mut out: std.bytes.Byte
         .F32 => put_float(std.f32.from_bits(c.u32_at(i)).to_f64(), true, mut out),
         .BF16 => put_float(std.f32.from_bits(c.u16_at(i).to_u32() << 16).to_f64(), true, mut out),
         .Date => put_date(c.u16_at(i).to_i64(), mut out),
-        .Date32 => put_date(c.i32_at(i).to_i64(), mut out),
+        .Date32 => put_date(std.num.clamp<i64>(c.i32_at(i).to_i64(), FIRST_DAY, LAST_DAY), mut out),
         .DateTime => put_stamp(p, c.u32_at(i).to_i64(), 0, mut out),
         .DateTime64 => {
             let unit = pow10(p.scale)
             let v = c.i64_at(i)
-            let secs = floor_div(v, unit)
-            put_stamp(p, secs, (v - secs * unit).to_u64(), mut out)
+            let secs = v / unit
+            let ticks = v - secs * unit
+            if ticks < 0 { ticks += unit; secs -= 1 }
+            put_stamp(p, secs, ticks.to_u64(), mut out)
         }
         .Time | .Time64 => {
             let v: i64 = if p.leaf is .Time { c.i32_at(i).to_i64() } else { c.i64_at(i) }
-            if v < 0 { out.push_byte('-'); v = -v }
             let unit = pow10(p.scale)
-            let secs = (v / unit).to_u64()
+            let whole = v / unit
+            let ticks = v - whole * unit
+            // What is outside of 999:59:59 keeps its fraction.
+            if whole > 3_599_999 { whole = 3_599_999 } else if whole < -3_599_999 { whole = -3_599_999 }
+            if v < 0 { out.push_byte('-'); whole = -whole; ticks = -ticks }
+            let secs = whole.to_u64()
             put_padded(secs / 3600, 2, mut out)
             put_minutes(secs, mut out)
-            put_ticks((v % unit).to_u64(), p.scale, mut out)
+            put_ticks(ticks.to_u64(), p.scale, mut out)
         }
         .Uuid => {
             let b = fixed_at(p, c, i)
@@ -587,6 +614,11 @@ priv fn put_float(v: f64, single: bool, mut out: std.bytes.Bytes) {
     }
 }
 
+/// 0000-01-01 and 9999-12-31. A server can send days outside of these, and writes them as the nearest. Before
+/// 26.8 it does that from 1900 to 2299, and what is outside of that is shown here as what it is.
+priv const FIRST_DAY: i64 = -719_528
+priv const LAST_DAY: i64 = 2_932_896
+
 /// `YYYY-MM-DD` for a number of days since 1970.
 priv fn put_date(days: i64, mut out: std.bytes.Bytes) {
     // Counts from 1 March of year 0, in eras of 400 years, so leap days come last.
@@ -606,10 +638,14 @@ priv fn put_date(days: i64, mut out: std.bytes.Bytes) {
 }
 
 priv fn put_stamp(p: Plan, secs: i64, ticks: u64, mut out: std.bytes.Bytes) {
+    // A day more on both sides, for the zone.
+    let secs = secs
+    if secs < (FIRST_DAY - 1) * 86_400 { secs = (FIRST_DAY - 1) * 86_400 } else if secs > (LAST_DAY + 2) * 86_400 { secs = (LAST_DAY + 2) * 86_400 }
     let local = secs + match p.zone { .Some(z) => z.offset_at(secs).offset_secs.to_i64(), .None => 0 }
     let days = floor_div(local, 86_400)
-    put_date(days, mut out)
     let s = (local - days * 86_400).to_u64()
+    if days < FIRST_DAY { days = FIRST_DAY; s = 0 } else if days > LAST_DAY { days = LAST_DAY; s = 86_399 }
+    put_date(days, mut out)
     out.push_byte(' ')
     put_padded(s / 3600, 2, mut out)
     put_minutes(s, mut out)

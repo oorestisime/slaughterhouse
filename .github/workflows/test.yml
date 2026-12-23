@@ -13,9 +13,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { blood: "0.0.19", clickhouse: 26.3.83.10-lts }
-          - { blood: "0.0.19", clickhouse: 26.8.73.10-lts }
-          - { blood: "0.0.19", clickhouse: 26.12.4.14-stable }
+          - { blood: "0.0.20", clickhouse: 26.3.83.10-lts }
+          - { blood: "0.0.20", clickhouse: 26.8.73.10-lts }
+          - { blood: "0.0.20", clickhouse: 26.12.4.14-stable }
           - { blood: latest, clickhouse: 26.12.4.14-stable }
     name: Blood ${{ matrix.blood }}, ClickHouse ${{ matrix.clickhouse }}
     # A new Blood may break us before we are ready for it. That should show, not block.
@@ -34,7 +34,8 @@ jobs:
             tar xz -C "$HOME/ch" --strip-components=3 --wildcards '*/usr/bin/clickhouse'
           echo "$HOME/ch" >> "$GITHUB_PATH"
       - if: matrix.blood == 'latest'
-        run: blood pkg update
+        run: |
+          sed -i 's/, toolchain: "[^"]*"//' workspace.blood && blood pkg update
       - run: blood --version && blood pkg fetch && blood check
       - run: sed -i "s/<log_queries>0/<log_queries>1/" scripts/server.xml && scripts/server.sh start
       - run: blood test
@@ -49,6 +50,7 @@ jobs:
       - run: python3 scripts/cli-connections.py 19000 18123
       - run: python3 scripts/cli-schema.py 19000
       - run: python3 scripts/cli-diff.py 19000
+      - run: python3 scripts/cli-trouble.py 19000
       - run: python3 scripts/cli-compact.py 19000
       - run: python3 scripts/cli-labels.py 19000 18123
       - run: bin/slaughter --port 19000 top --once

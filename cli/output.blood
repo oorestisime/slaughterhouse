@@ -49,6 +49,10 @@ pub struct Printer {
     shown: u64 = 0,
     /// Whether some values were too wide to show whole.
     cut: bool = false,
+    /// Whether totals or extremes have begun.
+    past: bool = false,
+    /// Those in JSON, which go between the rows and their number.
+    tail: std.bytes.Bytes = std.bytes.Bytes.new(),
     short: Short = Short {},
 }
 
@@ -58,13 +62,13 @@ pub fn Printer.full(p: Printer) -> bool { p.short.more || p.tty && p.format is .
 pub fn Printer.block(mut p: Printer, b: slaughter.Block, zone: str, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { slaughter.Error } {
     if p.plans.len() == 0 {
         for c in b.columns {
-            p.plans.push(Plan.of(c.ty, zone)?)
+            p.plans.push(Plan.of(c, zone)?)
             p.names.push(c.name.clone())
             p.types.push(c.ty.text.clone())
             p.widths.push(0)
         }
         put_head(mut p, mut out)
-    }
+    } else { p.renew(b, zone)? }
     let cols = b.columns.len()
     for r in 0..b.rows {
         if p.full() { break }
@@ -75,25 +79,14 @@ pub fn Printer.block(mut p: Printer, b: slaughter.Block, zone: str, mut out: std
                 for i in 0..cols { p.held.push(show_cell(p, b, i, r)) }
                 if p.held.len() >= TABLE_ROWS * cols { put_table(mut p, mut out) }
             }
-            .Vertical => put_record(p, r, b, mut out),
-            .Csv | .CsvNames | .Tsv | .TsvNames => {
-                let csv = p.format is .Csv | .CsvNames
-                for i in 0..cols {
-                    if i > 0 { out.push_byte(if csv { ',' } else { '\t' }) }
-                    put_cell(p.plans[i], b.columns[i], r, if csv { .Csv } else { .Tsv }, mut out)
-                }
-                out.push_byte('\n')
+            .Vertical => {
+                if p.rows > 0 { out.push_byte('\n') }
+                put_record(p, "Row ${p.rows + 1}:", r, b, mut out)
             }
+            .Csv | .CsvNames | .Tsv | .TsvNames => put_line(p, r, b, mut out),
             .Json => {
-                out.push_str(if p.rows > 0 { ",\n\t\t{\n" } else { "\t\t{\n" })
-                for i in 0..cols {
-                    out.push_str("\t\t\t")
-                    put_json_text(p.names[i], mut out)
-                    out.push_str(": ")
-                    put_cell(p.plans[i], b.columns[i], r, .Json, mut out)
-                    out.push_str(if i + 1 < cols { ",\n" } else { "\n" })
-                }
-                out.push_str("\t\t}")
+                if p.rows > 0 { out.push_str(",\n") }
+                put_object(p, "\t\t", r, b, mut out)
             }
             .JsonLines => {
                 out.push_byte('{')
@@ -124,6 +117,90 @@ pub fn Printer.block(mut p: Printer, b: slaughter.Block, zone: str, mut out: std
     }
 }
 
+/// `Dynamic` columns may have other types in each block.
+priv fn Printer.renew(mut p: Printer, b: slaughter.Block, zone: str) needs { std.sys.Fs } fails { slaughter.Error } {
+    for i in 0..b.columns.len() { if p.plans[i].varies { p.plans[i] = Plan.of(b.columns[i], zone)? } }
+}
+
+/// The row of `WITH TOTALS`, or the lowest and the highest values that the setting `extremes` asks for. Goes after
+/// all rows and before `end`, and never looks like a row. In jsonl and markdown ClickHouse leaves them out.
+pub fn Printer.extra(mut p: Printer, b: slaughter.Block, totals: bool, zone: str, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { slaughter.Error } {
+    if b.rows == 0 || b.columns.len() != p.plans.len() { return }
+    p.renew(b, zone)?
+    match p.format {
+        .Null | .JsonLines | .Markdown => {}
+        .Compact => {
+            put_short_rest(mut p, mut out)
+            for r in 0..b.rows { put_short_extra(mut p, if totals { "totals" } else if r == 0 { "min" } else { "max" }, b, r, mut out) }
+        }
+        .Table => {
+            // A table of its own, with names again.
+            put_table(mut p, mut out)
+            out.push_byte('\n')
+            put_painted(if totals { "Totals:" } else { "Extremes:" }, "1;${BLOOD}", p.color, mut out)
+            out.push_byte('\n')
+            p.shown = 0
+            for i in 0..p.widths.len() { p.widths[i] = 0 }
+            for r in 0..b.rows { for i in 0..b.columns.len() { p.held.push(show_cell(p, b, i, r)) } }
+            put_table(mut p, mut out)
+        }
+        .Vertical => {
+            if !p.past { out.push_byte('\n') }
+            for r in 0..b.rows {
+                out.push_byte('\n')
+                put_record(p, if totals { "Totals:" } else if r == 0 { "Min:" } else { "Max:" }, r, b, mut out)
+            }
+        }
+        .Csv | .CsvNames | .Tsv | .TsvNames => {
+            out.push_byte('\n')
+            for r in 0..b.rows { put_line(p, r, b, mut out) }
+        }
+        .Json => {
+            let t = std.bytes.Bytes.new()
+            if totals {
+                t.push_str(",\n\n\t\"totals\":\n")
+                put_object(p, "\t", 0, b, mut t)
+            } else {
+                t.push_str(",\n\n\t\"extremes\":\n\t{\n")
+                for r in 0..b.rows {
+                    t.push_str(if r == 0 { "\t\t\"min\":\n" } else { ",\n\t\t\"max\":\n" })
+                    put_object(p, "\t\t", r, b, mut t)
+                }
+                t.push_str("\n\t}")
+            }
+            p.tail.push_bytes(t.view_of())
+        }
+    }
+    p.past = true
+}
+
+/// Row `r` as a line of CSV or TSV.
+priv fn put_line(p: Printer, r: u64, b: slaughter.Block, mut out: std.bytes.Bytes) {
+    let csv = p.format is .Csv | .CsvNames
+    for i in 0..b.columns.len() {
+        if i > 0 { out.push_byte(if csv { ',' } else { '\t' }) }
+        put_cell(p.plans[i], b.columns[i], r, if csv { .Csv } else { .Tsv }, mut out)
+    }
+    out.push_byte('\n')
+}
+
+/// Row `r` as an object of JSON, with a line for each column.
+priv fn put_object(p: Printer, indent: str, r: u64, b: slaughter.Block, mut out: std.bytes.Bytes) {
+    let cols = b.columns.len()
+    out.push_str(indent)
+    out.push_str("{\n")
+    for i in 0..cols {
+        out.push_str(indent)
+        out.push_byte('\t')
+        put_json_text(p.names[i], mut out)
+        out.push_str(": ")
+        put_cell(p.plans[i], b.columns[i], r, .Json, mut out)
+        out.push_str(if i + 1 < cols { ",\n" } else { "\n" })
+    }
+    out.push_str(indent)
+    out.push_byte('}')
+}
+
 /// What comes after the last row.
 pub fn Printer.end(mut p: Printer, mut out: std.bytes.Bytes) {
     match p.format {
@@ -131,7 +208,9 @@ pub fn Printer.end(mut p: Printer, mut out: std.bytes.Bytes) {
         .Compact => put_short_rest(mut p, mut out),
         .Json => if p.plans.len() > 0 {
             if p.rows > 0 { out.push_byte('\n') }
-            out.push_str("\t],\n\n\t\"rows\": ")
+            out.push_str("\t]")
+            out.push_bytes(p.tail.view_of())
+            out.push_str(",\n\n\t\"rows\": ")
             out.push_u64(p.rows)
             out.push_str("\n}\n")
         },
@@ -212,12 +291,10 @@ priv fn show_cell(p: Printer, b: slaughter.Block, i: u64, r: u64) -> str {
     visible(cell.view_of(), false)
 }
 
-/// One value per line, below a line with the row's number.
-priv fn put_record(p: Printer, r: u64, b: slaughter.Block, mut out: std.bytes.Bytes) {
-    let title = "Row ${p.rows + 1}:"
+/// One value per line, below a title such as the row's number.
+priv fn put_record(p: Printer, title: str, r: u64, b: slaughter.Block, mut out: std.bytes.Bytes) {
     let widest: u64 = 0
     for n in p.names { widest = std.num.max<u64>(widest, std.text.str_width(n)) }
-    if p.rows > 0 { out.push_byte('\n') }
     put_painted(title, "1;${BLOOD}", p.color, mut out)
     out.push_byte('\n')
     put_painted("─".repeat(title.len()), DRIED, p.color, mut out)

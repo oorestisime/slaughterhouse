@@ -37,7 +37,7 @@ test "what a CREATE statement says" {
     assert extras(t) == ["INDEX i (a, b) TYPE set(9) GRANULARITY 4", "PROJECTION p (SELECT a, count() GROUP BY a)"]
     assert clause(t, "TTL") == "d + toIntervalDay(1)"
     assert view_params("SELECT {id:UInt64}, {'a': 1}, {id:UInt64} + {d:Array(String)}") == "id = UInt64, d = Array(String)"
-    assert key_text("(a, b)") == "a, b" && key_text("tuple()") == "" && key_text("(a, b), c") == "(a, b), c"
+    assert key_text("(a, b)") == "a, b" && key_text("tuple()") == "" && key_text("(a) -- é") == "(a) -- é" && key_text("(a, b), c") == "(a, b), c"
 }
 
 test "one table in full" {

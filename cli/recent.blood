@@ -43,8 +43,8 @@ priv const SLOTS: u64 = 30
 
 priv fn Recent.source(r: Recent) -> str {
     let from: str = if r.wide { "clusterAllReplicas('default', system.query_log) AS q" } else { "system.query_log AS q" }
-    // Not its own queries, nor the parts of one that runs on several servers.
-    "${from} WHERE event_date >= toDate(now() - ${r.window}) AND event_time >= now() - ${r.window} AND type != 'QueryStart' AND is_initial_query AND NOT hasAny(tables, ['system.query_log', 'system.processes', 'system.merges', 'system.events'])"
+    // Not those of `top`, nor the parts of one that runs on several servers.
+    "${from} WHERE event_date >= toDate(now() - ${r.window}) AND event_time >= now() - ${r.window} AND type != 'QueryStart' AND is_initial_query AND NOT startsWith(query_id, '${TOP_ID}')"
 }
 
 pub fn Recent.sql(r: Recent, o: TopOptions, cond: str) -> str {
@@ -52,24 +52,27 @@ pub fn Recent.sql(r: Recent, o: TopOptions, cond: str) -> str {
     let said: str = if o.values && o.text { "toValidUTF8(substring(argMaxIf(q.exception, q.event_time, q.type != 'QueryFinish'), 1, 2000))" } else { "''" }
     // In a query that does not parse, nobody can tell where the values are.
     let text: str = if o.text && !o.values { "if(countIf(q.exception_code = 62) > 0, '(syntax error, v shows the query)', ${text_sql("any(query)", o)})" } else { text_sql("any(query)", o) }
-    "SELECT toString((normalized_query_hash, user, agent)) AS id, toValidUTF8(user) AS user, ${agent_sql()} AS agent, toString(any(query_kind)) AS kind, ${text} AS query, count() AS runs, countIf(type != 'QueryFinish') AS errors, toFloat64(quantile(0.5)(query_duration_ms)) AS p50, toFloat64(quantile(0.95)(query_duration_ms)) AS p95, avg(read_rows) AS rows_read, avg(written_rows) AS rows_written, avg(memory_usage) AS memory, toFloat64(sum(query_duration_ms)) AS total_ms, toFloat64(now()) - toFloat64(max(event_time)) AS age, sum(count()) OVER () AS all_runs, sum(countIf(type != 'QueryFinish')) OVER () AS all_errors, toFloat64(sum(sum(query_duration_ms)) OVER ()) AS all_ms, if(errors > 0, toString(errorCodeToName(argMaxIf(q.exception_code, q.event_time, q.type != 'QueryFinish'))), '') AS error, ${said} AS message FROM ${r.source()} AND ${cond} GROUP BY normalized_query_hash, user, agent ORDER BY ${match r.by { .Load => "total_ms", .Runs => "runs", .Slow => "p95", .Errors => "errors" }} DESC, runs DESC, id LIMIT 200"
+    "SELECT toString((normalized_query_hash, user, agent)) AS id, toValidUTF8(user) AS user, ${agent_sql(false)} AS agent, toString(any(query_kind)) AS kind, ${text} AS query, count() AS runs, countIf(type != 'QueryFinish') AS errors, toFloat64(quantile(0.5)(query_duration_ms)) AS p50, toFloat64(quantile(0.95)(query_duration_ms)) AS p95, avg(read_rows) AS rows_read, avg(written_rows) AS rows_written, avg(memory_usage) AS memory, toFloat64(sum(query_duration_ms)) AS total_ms, toFloat64(now()) - toFloat64(max(event_time)) AS age, sum(count()) OVER () AS all_runs, sum(countIf(type != 'QueryFinish')) OVER () AS all_errors, toFloat64(sum(sum(query_duration_ms)) OVER ()) AS all_ms, if(errors > 0, toString(errorCodeToName(argMaxIf(q.exception_code, q.event_time, q.type != 'QueryFinish'))), '') AS error, ${said} AS message FROM ${r.source()} AND ${cond} GROUP BY normalized_query_hash, user, agent ORDER BY ${match r.by { .Load => "total_ms", .Runs => "runs", .Slow => "p95", .Errors => "errors" }} DESC, runs DESC, id LIMIT 200"
 }
 
 /// Asks the server once.
 pub fn Recent.look(mut r: Recent, mut s: Session, o: TopOptions, f: Filter) needs { slaughter.Dial } fails { slaughter.Error } {
-    let opts = s.options("")
+    let opts = s.own()
     let cond = f.sql(false, mut opts.params)
     let list: Vec<Shape> = try { s.conn.rows_with<Shape>(r.sql(o, cond), opts.clone())? } catch {
         // Without the permission or the cluster for it, the server at hand will do.
         slaughter.Error.Server { code, .. } if r.wide && (code == 497 || code == 701 || code == 170) => {
             r.wide = false
             if !s.conn.ready() { s.reopen()? }
+            opts.id = s.own().id
             s.conn.rows_with<Shape>(r.sql(o, cond), opts.clone())?
         }
         e => fail e
     }
     let each = r.window / SLOTS
-    let found = s.conn.rows_with<Tick>("SELECT toUInt64(intDiv(greatest(0, toInt64(now()) - toInt64(toUnixTimestamp(event_time))), ${each})) AS slot, countIf(${cond}) AS runs, toFloat64(now()) - toFloat64(max(event_time)) AS age FROM ${r.source()} GROUP BY slot", opts)?
+    let again = s.own()
+    again.params = opts.params.clone()
+    let found = s.conn.rows_with<Tick>("SELECT toUInt64(intDiv(greatest(0, toInt64(now()) - toInt64(toUnixTimestamp(event_time))), ${each})) AS slot, countIf(${cond}) AS runs, toFloat64(now()) - toFloat64(max(event_time)) AS age FROM ${r.source()} GROUP BY slot", again)?
     r.take(move list, found)
 }
 
@@ -202,7 +205,11 @@ priv fn wrap_plain(s: str, width: u64) -> Vec<str> {
         let rest: str = line.replace("\t", "    ")
         while std.text.str_width(rest) > width - 2 {
             let n = fitting(rest, width - 2)
-            out.push("  ${rest[0..n]}")
+            // Between two words, if there is a gap in the second half of the line.
+            let k = n
+            while k > n / 2 && rest.byte(k) != ' ' { k -= 1 }
+            if k > n / 2 { n = k + 1 }
+            out.push("  ${rest[0..n].trim_end()}")
             let tail: str = rest[n..rest.len()].clone()
             rest = tail
         }
