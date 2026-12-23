@@ -21,6 +21,10 @@ test "the name of its own database goes, and nothing else" {
     assert plain("DEFAULT shop.t.x", "shop", false) == "DEFAULT shop.t.x"
     assert unversioned("Map(String, AggregateFunction(2, sum, Int8))") == "Map(String, AggregateFunction(sum, Int8))" && unversioned("AggregateFunction(quantiles(0.5, 0.9), Int8)") == "AggregateFunction(quantiles(0.5, 0.9), Int8)"
     assert alike("AggregateFunction(uniq, Int8)", "AggregateFunction(1, uniq, Int8)") && !alike("AggregateFunction(2, uniq, Int8)", "AggregateFunction(1, uniq, Int8)")
+    // How the server writes `IN shop.n`, and other ways to name a table.
+    assert plain("SELECT a IN (shop.n), a IN (shop.n, 1), a IN (shop.f(b)) FROM loop(shop.t)", "shop", false) == "SELECT a IN ({db}.n), a IN (shop.n, 1), a IN (shop.f(b)) FROM loop({db}.t)"
+    assert plain("SELECT 'shop', f('shop', a) FROM merge('shop', '^v') UNION ALL SELECT 1, 2 FROM cluster('c', shop.t) UNION ALL SELECT 1, 2 FROM cluster('c', 'shop', 't')", "shop", false) == "SELECT 'shop', f('shop', a) FROM merge('{db}', '^v') UNION ALL SELECT 1, 2 FROM cluster('c', {db}.t) UNION ALL SELECT 1, 2 FROM cluster('c', '{db}', 't')"
+    assert plain("SELECT a IN (shop.n) FROM t AS shop", "shop", false) == "SELECT a IN (shop.n) FROM t AS shop"
     // These are columns.
     assert plain("SELECT x FROM shop.t ARRAY JOIN shop.item AS x, shop.b AS y", "shop", false) == "SELECT x FROM {db}.t ARRAY JOIN shop.item AS x, shop.b AS y"
 }
@@ -34,7 +38,7 @@ test "parentheses that change nothing" {
 test "logins stay off the screen" {
     for s in ["url('http://h/?user=a&password=dummy&n=1', 'CSV')", "`'http://me:dummy@host/1'`", "'http://me:dummy@h/x?k=dummy' b", "url('http://h/1', headers('Authorization' = 'dummy', 'x' = f('dummy')), 'CSV')", "\"http://a:dummy@b\" String",
         "url(concat('http://h/', '?password=dummy&n=1'), 'CSV')", "'http://h/?a=it\\'s&password=dummy'", "remoteSecure('h', 'a', 'b', 'me', 'dummy')", "concat('x', '&password=dummy')", "'http://h/it''s dummy'",
-        "WITH 'dummy' AS api_key SELECT 1", "WITH 'dummy' AS `my password` SELECT 1", "SELECT 1 WHERE token = 'dummy'"] {
+        "map('Authorization', 'dummy')", "concat('http://me:', 'dummy', '@h/')", "concat(a, '&password=', 'dummy')", "'?credentials=dummy'", "WITH 'dummy' AS api_key SELECT 1", "WITH 'dummy' AS `my password` SELECT 1", "SELECT 1 WHERE token = 'dummy'"] {
         assert !shown(s).contains("dummy") && shown(s).len() > 4
     }
     assert shown("url('http://h/a/b?n=1', 'CSV') + 1") == "url(…) + 1" && shown("a ? b : c 'x'") == "a ? b : c 'x'" && shown("'https://bold.example:80/x' + `url`") == "'https://bold.example:80…' + `url`"
@@ -56,6 +60,8 @@ test "whatever is in a statement counts" {
         ("CREATE TABLE shop.t (`a` UInt8) ENGINE = Memory SETTINGS max_rows_to_keep = 100", "100", "200"),
         ("CREATE TABLE shop.t (`a` UInt8) ENGINE = ReplicatedGraphiteMergeTree('/a/b', '{r}', 'one') ORDER BY a", "'one'", "'two'"),
         ("CREATE TABLE shop.t (`a` UInt8) ENGINE = MergeTree ORDER BY a SOMETHING NEW 5", "NEW 5", "NEW 6"),
+        ("CREATE TABLE shop.t (`a` UInt8) ENGINE = ReplicatedMergeTree('/a/b', '{r}') SOMETHING NEW (5) ORDER BY a", "NEW (5)", "NEW (6)"),
+        ("CREATE TABLE shop.t (`a` UInt8) ENGINE = S3('x') SOMETHING NEW (5)", "NEW (5)", "NEW (6)"),
         ("CREATE TABLE shop.t (`a` UInt8) ENGINE = MergeTree ORDER BY a COMMENT 'x' SOMETHING", " SOMETHING", ""),
         ("CREATE DICTIONARY shop.t (`id` UInt64) PRIMARY KEY source SOURCE(HTTP(URL 'x')) LIFETIME(5) LAYOUT(FLAT()) SETTINGS(max_threads = 1)", "KEY source", "KEY layout"),
         ("CREATE DICTIONARY shop.t (`id` UInt64) PRIMARY KEY id SOURCE(HTTP(URL 'x')) LIFETIME(5) LAYOUT(FLAT()) SETTINGS(max_threads = 1)", "threads = 1", "threads = 2"),
