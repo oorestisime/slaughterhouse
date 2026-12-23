@@ -1,0 +1,289 @@
+/// Just enough SQL to split statements, colour them and see what an insert needs. ClickHouse does
+/// the real parsing.
+namespace terminal_client
+
+@derive(Copy, Eq, Show)
+pub enum Tok { Space, Comment, Word, Number, Text, Quoted, Other }
+
+/// A stretch of SQL. `closed` is false for a string or comment that runs off the end.
+@derive(Copy, Eq, Show)
+pub struct Piece { kind: Tok, from: u64, to: u64, closed: bool = true }
+
+priv fn is_word_byte(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_' || b >= 0x80 }
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' }
+
+/// Where `what` starts at or after `at`.
+priv fn find(s: str, what: str, at: u64) -> Option<u64> {
+    let i = at
+    while i + what.len() <= s.len() {
+        let same = true
+        for k in 0..what.len() { if s.byte(i + k) != what.byte(k) { same = false; break } }
+        if same { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn piece_at(s: str, from: u64) -> Piece {
+    let b = s.byte(from)
+    let next: u8 = if from + 1 < s.len() { s.byte(from + 1) } else { 0 }
+    let i = from + 1
+    if is_space(b) {
+        while i < s.len() && is_space(s.byte(i)) { i += 1 }
+        return Piece { kind: .Space, from, to: i }
+    }
+    if b == '-' && next == '-' || b == '/' && next == '/' || b == '#' && (next == ' ' || next == '!') {
+        while i < s.len() && s.byte(i) != '\n' { i += 1 }
+        return Piece { kind: .Comment, from, to: i }
+    }
+    if b == '/' && next == '*' {
+        // Comments nest.
+        let depth: u64 = 1
+        i += 1
+        while i + 1 < s.len() {
+            if s.byte(i) == '*' && s.byte(i + 1) == '/' {
+                depth -= 1
+                i += 2
+                if depth == 0 { return Piece { kind: .Comment, from, to: i } }
+            } else if s.byte(i) == '/' && s.byte(i + 1) == '*' { depth += 1; i += 2 } else { i += 1 }
+        }
+        return Piece { kind: .Comment, from, to: s.len(), closed: false }
+    }
+    if b == '\'' || b == '"' || b == '`' {
+        let kind: Tok = if b == '\'' { .Text } else { .Quoted }
+        while i < s.len() {
+            let c = s.byte(i)
+            if c == '\\' { i += 2; continue }
+            if c == b {
+                if i + 1 < s.len() && s.byte(i + 1) == b { i += 2; continue }
+                return Piece { kind, from, to: i + 1 }
+            }
+            i += 1
+        }
+        return Piece { kind, from, to: s.len(), closed: false }
+    }
+    if b == 0xe2 && next == 0x80 && from + 2 < s.len() && (s.byte(from + 2) == 0x98 || s.byte(from + 2) == 0x9c) {
+        // Curly quotes, which ClickHouse takes for straight ones.
+        let single = s.byte(from + 2) == 0x98
+        let kind: Tok = if single { .Text } else { .Quoted }
+        return match find(s, if single { "\u{2019}" } else { "\u{201d}" }, from + 3) {
+            .Some(end) => Piece { kind, from, to: end + 3 },
+            .None => Piece { kind, from, to: s.len(), closed: false },
+        }
+    }
+    if b == '$' {
+        // `$tag$ anything $tag$`
+        while i < s.len() && (is_word_byte(s.byte(i)) || is_digit(s.byte(i))) { i += 1 }
+        if i < s.len() && s.byte(i) == '$' {
+            let tag = s[from..i + 1]
+            return match find(s, tag, i + 1) {
+                .Some(end) => Piece { kind: .Text, from, to: end + tag.len() },
+                .None => Piece { kind: .Text, from, to: s.len(), closed: false },
+            }
+        }
+        return Piece { kind: .Other, from, to: from + 1 }
+    }
+    if is_word_byte(b) {
+        while i < s.len() && (is_word_byte(s.byte(i)) || is_digit(s.byte(i)) || s.byte(i) == '$') { i += 1 }
+        return Piece { kind: .Word, from, to: i }
+    }
+    if is_digit(b) {
+        while i < s.len() && (is_word_byte(s.byte(i)) || is_digit(s.byte(i)) || s.byte(i) == '.') { i += 1 }
+        return Piece { kind: .Number, from, to: i }
+    }
+    Piece { kind: .Other, from, to: i }
+}
+
+pub fn pieces(s: str) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let at: u64 = 0
+    while at < s.len() {
+        let p = piece_at(s, at)
+        out.push(p)
+        at = p.to
+    }
+    out
+}
+
+/// The pieces that mean something.
+priv fn solid(s: str) -> Vec<Piece> { pieces(s).filter({ p => !(p.kind is .Space | .Comment) }) }
+
+priv fn word_is(s: str, p: Piece, word: str) -> bool { p.kind is .Word && s[p.from..p.to].eq_ignore_ascii_case(word) }
+
+@derive(Eq, Show)
+pub struct Statement {
+    sql: str,
+    /// Ended with `\G`: one line per column.
+    vertical: bool = false,
+}
+
+/// Splits on `;`. Data that follows an insert's `FORMAT` may hold anything, so it runs to the end.
+pub fn statements(s: str) -> Vec<Statement> {
+    let out: Vec<Statement> = []
+    let from: u64 = 0
+    let seen: u64 = 0
+    let insert = false
+    let raw = false
+    let ps = pieces(s)
+    for i in 0..ps.len() {
+        let p = ps[i]
+        // A comment that never ends is for the server to complain about.
+        if p.kind is .Space || p.kind is .Comment && p.closed || raw { continue }
+        let semi = p.kind is .Other && s.byte(p.from) == ';'
+        let tall = p.kind is .Other && s.byte(p.from) == '\\' && i + 1 < ps.len() && s[ps[i + 1].from..ps[i + 1].to] == "G"
+        if semi || tall {
+            if seen > 0 { out.push(Statement { sql: s[from..p.from].trim().clone(), vertical: tall }) }
+            from = if tall { ps[i + 1].to } else { p.to }
+            seen = 0
+            insert = false
+            continue
+        }
+        if tall_letter(s, ps, i) { continue }
+        if seen == 0 { insert = word_is(s, p, "INSERT") }
+        if insert && word_is(s, p, "FORMAT") { raw = true }
+        seen += 1
+    }
+    if seen > 0 { out.push(Statement { sql: s[from..s.len()].trim().clone() }) }
+    out
+}
+
+/// Whether this piece is the `G` of a `\G` that was already handled.
+priv fn tall_letter(s: str, ps: Vec<Piece>, i: u64) -> bool {
+    i > 0 && ps[i - 1].kind is .Other && s.byte(ps[i - 1].from) == '\\' && s[ps[i].from..ps[i].to] == "G"
+}
+
+/// Whether Enter should run this, or start another line: nothing is left open.
+pub fn complete(s: str) -> bool {
+    let depth: i64 = 0
+    for p in pieces(s) {
+        if !p.closed { return false }
+        if p.kind is .Other {
+            let b = s.byte(p.from)
+            if b == '(' || b == '[' || b == '{' { depth += 1 } else if b == ')' || b == ']' || b == '}' { depth -= 1 }
+        }
+    }
+    depth <= 0
+}
+
+/// Takes `FORMAT name` off the end of a query, as the server ignores it here. What follows it,
+/// such as `SETTINGS`, stays.
+pub fn take_format(sql: str) -> (str, Option<str>) {
+    let ps = solid(sql)
+    let depth: i64 = 0
+    let i: u64 = 0
+    while i < ps.len() {
+        if ps[i].kind is .Other {
+            let b = sql.byte(ps[i].from)
+            if b == '(' { depth += 1 } else if b == ')' { depth -= 1 }
+        }
+        let last = i + 2 == ps.len() || i + 2 < ps.len() && word_is(sql, ps[i + 2], "SETTINGS")
+        if depth == 0 && i > 0 && last && word_is(sql, ps[i], "FORMAT") && ps[i + 1].kind is .Word {
+            let rest = "${sql[0..ps[i].from]}${sql[ps[i + 1].to..sql.len()]}"
+            return (rest.trim().clone(), .Some(sql[ps[i + 1].from..ps[i + 1].to].clone()))
+        }
+        i += 1
+    }
+    (sql.clone(), .None)
+}
+
+/// Whether the query asks for a file on this side, which the server would quietly skip.
+pub fn has_outfile(sql: str) -> bool {
+    let ps = solid(sql)
+    for i in 0..ps.len() { if i + 2 < ps.len() && word_is(sql, ps[i], "INTO") && word_is(sql, ps[i + 1], "OUTFILE") && ps[i + 2].kind is .Text { return true } }
+    false
+}
+
+/// An insert whose rows come from this side.
+@derive(Eq, Show)
+pub struct Insert {
+    /// `INSERT INTO db.t`
+    into: str,
+    /// `(a, b)`, or nothing.
+    columns: str,
+    /// `SETTINGS ...`, or nothing.
+    settings: str,
+    /// The format named after `FORMAT`.
+    format: Option<str>,
+    /// Whether the rows are written out after `VALUES`.
+    values: bool,
+    /// What follows `VALUES` or `FORMAT x`.
+    data: str,
+}
+
+/// `None` for anything the server can do by itself, such as `INSERT ... SELECT`.
+pub fn insert_of(sql: str) -> Option<Insert> {
+    let ps = solid(sql)
+    if ps.len() < 2 || !word_is(sql, ps[0], "INSERT") { return .None }
+    let i: u64 = 1
+    if i < ps.len() && word_is(sql, ps[i], "INTO") { i += 1 }
+    if i < ps.len() && word_is(sql, ps[i], "TABLE") { i += 1 }
+    let function = i < ps.len() && word_is(sql, ps[i], "FUNCTION")
+    if function { i += 1 }
+    if i >= ps.len() { return .None }
+    // `a.b`, quoted or not.
+    while i + 2 < ps.len() && ps[i + 1].kind is .Other && sql.byte(ps[i + 1].from) == '.' { i += 2 }
+    i += 1
+    if function { i = after_group(sql, ps, i) }
+    let end = ps[i - 1].to
+    let into = sql[0..end].clone()
+    let to = after_group(sql, ps, i)
+    let columns: str = if to > i { sql[ps[i].from..ps[to - 1].to].clone() } else { "" }
+    i = to
+    let from: u64 = if i < ps.len() { ps[i].from } else { sql.len() }
+    while i < ps.len() {
+        let p = ps[i]
+        if word_is(sql, p, "SELECT") || word_is(sql, p, "WITH") || word_is(sql, p, "FROM") { return .None }
+        if p.kind is .Other && sql.byte(p.from) == '(' { return .None }
+        let settings = sql[from..p.from].trim().clone()
+        if word_is(sql, p, "VALUES") { return .Some(Insert { into, columns, settings, format: .None, values: true, data: sql[p.to..ps[ps.len() - 1].to].trim().clone() }) }
+        if word_is(sql, p, "FORMAT") && i + 1 < ps.len() {
+            let name = sql[ps[i + 1].from..ps[i + 1].to].clone()
+            return .Some(Insert { into, columns, settings, format: .Some(name), values: false, data: sql[ps[i + 1].to..sql.len()].trim().clone() })
+        }
+        i += 1
+    }
+    .Some(Insert { into, columns, settings: sql[from..sql.len()].trim().clone(), format: .None, values: false, data: "" })
+}
+
+/// The index after the parentheses that open at `i`, or `i` if none do.
+priv fn after_group(sql: str, ps: Vec<Piece>, i: u64) -> u64 {
+    if i >= ps.len() || !(ps[i].kind is .Other) || sql.byte(ps[i].from) != '(' { return i }
+    let depth: u64 = 0
+    let k = i
+    while k < ps.len() {
+        if ps[k].kind is .Other {
+            let b = sql.byte(ps[k].from)
+            if b == '(' { depth += 1 } else if b == ')' {
+                depth -= 1
+                if depth == 0 { return k + 1 }
+            }
+        }
+        k += 1
+    }
+    i
+}
+
+/// The settings a statement sets by itself, with `SETTINGS a = 1, b = 'x'` or as a `SET`.
+pub fn settings_in(sql: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let ps = solid(sql)
+    let depth: i64 = 0
+    for at in 0..ps.len() {
+        if ps[at].kind is .Other { if sql.byte(ps[at].from) == '(' { depth += 1 } else if sql.byte(ps[at].from) == ')' { depth -= 1 } }
+        if depth != 0 || !(word_is(sql, ps[at], "SETTINGS") || at == 0 && word_is(sql, ps[at], "SET")) { continue }
+        let i = at + 1
+        while i + 2 < ps.len() && ps[i].kind is .Word && sql.byte(ps[i + 1].from) == '=' && ps[i + 1].kind is .Other {
+            let from = i + 2
+            let to = from
+            while to < ps.len() && (ps[to].kind is .Number | .Word | .Text || to == from && sql.byte(ps[to].from) == '-') { to += 1; if !(ps[to - 1].kind is .Other) { break } }
+            if to == from { break }
+            let name: str = sql[ps[i].from..ps[i].to].clone()
+            let value: str = sql[ps[from].from..ps[to - 1].to].clone()
+            out.push((name, unquote(value)))
+            if to >= ps.len() || sql.byte(ps[to].from) != ',' { break }
+            i = to + 1
+        }
+    }
+    out
+}

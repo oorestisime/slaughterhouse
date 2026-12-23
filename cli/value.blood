@@ -1,0 +1,617 @@
+/// ClickHouse values as text, the way ClickHouse writes them.
+namespace terminal_client
+
+@derive(Copy, Eq, Show)
+pub enum Leaf {
+    Unsigned, Signed, Bool, F32, F64, BF16, Decimal, Date, Date32, DateTime, DateTime64, Time, Time64, Enum,
+    Uuid, V4, V6, Bytes, Json, Nothing, Nullable, Array, Map, Tuple, Dict,
+}
+
+/// What a column's type means for printing, worked out once per query.
+pub struct Plan {
+    leaf: Leaf,
+    width: u64,
+    /// Digits after the point, or of a second.
+    scale: u64,
+    zone: Option<time.TimeZone>,
+    names: Map<u64, str>,
+    /// Names of a tuple's elements, if it has them.
+    fields: Vec<str>,
+    kids: Vec<Plan>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Style { Plain, Tsv, Csv, Json }
+
+/// The arguments of `Name(a, b)`, looking through `SimpleAggregateFunction(f, Name(a, b))`.
+priv fn type_args(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: u64 = 0
+    let from: u64 = 0
+    for p in pieces(text) {
+        if !(p.kind is .Other) { continue }
+        let b = text.byte(p.from)
+        if b == '(' {
+            depth += 1
+            if depth == 1 { from = p.to }
+        } else if b == ')' || b == ',' && depth == 1 {
+            if depth == 1 && p.from > from { out.push(text[from..p.from].trim().clone()) }
+            if b == ')' { depth -= 1 } else { from = p.to }
+        }
+    }
+    if text.starts_with("SimpleAggregateFunction(") && out.len() == 2 { return type_args(out[1]) }
+    out
+}
+
+/// The text inside quotes, with its escapes undone.
+priv fn unquote(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    unquote_to(s, mut out)
+    out.into_str_lossy()
+}
+
+priv fn unquote_to(s: [u8], mut out: std.bytes.Bytes) {
+    if s.len() < 2 || s[0] != '\'' && s[0] != '`' && s[0] != '"' { out.push_bytes(s); return }
+    let end = s.len() - 1
+    let i: u64 = 1
+    while i < end {
+        if s[i] == '\\' && i + 1 < end { i = put_unescaped(s[0..end], i, mut out); continue }
+        out.push_byte(s[i])
+        // A doubled quote is one.
+        i += if s[i] == s[0] { 2 } else { 1 }
+    }
+}
+
+/// Appends what the escape at `i` stands for, and returns the index after it. Like ClickHouse,
+/// leaves the backslash in front of letters that mean nothing.
+priv fn put_unescaped(s: [u8], i: u64, mut out: std.bytes.Bytes) -> u64 {
+    let c = s[i + 1]
+    if c == 'x' && i + 3 < s.len() && is_hex(s[i + 2]) && is_hex(s[i + 3]) {
+        out.push_byte((hex_value(s[i + 2]) * 16 + hex_value(s[i + 3])).to_u8())
+        return i + 4
+    }
+    match c {
+        'N' => {}
+        'a' => out.push_byte(7), 'b' => out.push_byte(8), 'e' => out.push_byte(27), 'f' => out.push_byte(12), 'n' => out.push_byte(10),
+        'r' => out.push_byte(13), 't' => out.push_byte(9), 'v' => out.push_byte(11), '0' => out.push_byte(0),
+        '\\' | '`' | '"' | '\'' | '/' => out.push_byte(c),
+        _ => { if c >= 32 { out.push_byte('\\') }; out.push_byte(c) }
+    }
+    i + 2
+}
+
+priv fn is_hex(b: u8) -> bool { b >= '0' && b <= '9' || b >= 'a' && b <= 'f' || b >= 'A' && b <= 'F' }
+priv fn hex_value(b: u8) -> u64 { if b <= '9' { (b - '0').to_u64() } else if b >= 'a' { (b - 'a').to_u64() + 10 } else { (b - 'A').to_u64() + 10 } }
+
+pub fn quote_name(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('`')
+    for i in 0..s.len() {
+        if s.byte(i) == '`' || s.byte(i) == '\\' { out.push_byte('\\') }
+        out.push_byte(s.byte(i))
+    }
+    out.push_byte('`')
+    out.into_str_lossy()
+}
+
+/// `None` for UTC.
+priv fn zone_of(name: str) -> Option<time.TimeZone> needs { std.sys.Fs } fails { slaughter.Error } {
+    if name == "UTC" || name == "Etc/UTC" || name == "" { return .None }
+    if !time.is_valid_zone_name(name) { fail .Usage("odd time zone name ${name}") }
+    let raw = std.bytes.Bytes.new()
+    try {
+        std.sys.Fs.read_into(std.sys.Fs.resolve("${time.DEFAULT_ZONEINFO_DIR}/${name}")?, mut raw)?
+        .Some(time.TimeZone.parse(raw.view_of())?)
+    } catch { _ => fail .Unsupported("this computer has no time zone data for ${name}; add ::String to the column or install tzdata") }
+}
+
+pub fn Plan.of(ty: slaughter.Type, server_zone: str) -> Plan needs { std.sys.Fs } fails { slaughter.Error } {
+    let p = Plan { leaf: .Nothing, width: ty.width, scale: 0, zone: .None, names: Map.new(), fields: [], kids: [] }
+    for k in ty.kids { p.kids.push(Plan.of(k, server_zone)?) }
+    let args: Vec<str> = if ty.text.contains("(") { type_args(ty.text) } else { [] }
+    p.leaf = match ty.kind {
+        .Nullable => .Nullable,
+        .LowCardinality => .Dict,
+        .Tuple => .Tuple,
+        .Array => if ty.name == "Map" { .Map } else { .Array },
+        .String => if ty.name == "JSON" { .Json } else { .Bytes },
+        .Fixed => match ty.name {
+            "UInt8" | "UInt16" | "UInt32" | "UInt64" | "UInt128" | "UInt256" => .Unsigned,
+            "Bool" => .Bool, "Float32" => .F32, "Float64" => .F64, "BFloat16" => .BF16,
+            "Decimal" | "Decimal32" | "Decimal64" | "Decimal128" | "Decimal256" => .Decimal,
+            "Date" => .Date, "Date32" => .Date32, "DateTime" => .DateTime, "DateTime64" => .DateTime64,
+            "Time" => .Time, "Time64" => .Time64, "Enum8" | "Enum16" => .Enum,
+            "UUID" => .Uuid, "IPv4" => .V4, "IPv6" => .V6, "FixedString" => .Bytes, "Nothing" => .Nothing,
+            _ => .Signed,
+        },
+    }
+    match p.leaf {
+        .Decimal => p.scale = if args.len() > 0 { number(args[args.len() - 1]) } else { 0 },
+        .DateTime => p.zone = zone_of(if args.len() > 0 { unquote(args[0]) } else { server_zone.clone() })?,
+        .DateTime64 => {
+            p.scale = if args.len() > 0 { number(args[0]) } else { 3 }
+            p.zone = zone_of(if args.len() > 1 { unquote(args[1]) } else { server_zone.clone() })?
+        }
+        .Time64 => p.scale = if args.len() > 0 { number(args[0]) } else { 3 },
+        .Enum => for a in args {
+            let at = a.len()
+            while at > 0 && a.byte(at - 1) != '=' { at -= 1 }
+            if at == 0 { continue }
+            let n = a[at..a.len()].trim()
+            let v = number(n.replace("-", ""))
+            let bits: u64 = if ty.width == 1 { 256 } else { 65_536 }
+            let name = unquote(a[0..at - 1].trim())
+            let _ = p.names.insert(if n.starts_with("-") && v > 0 { bits - v } else { v }, name)
+        },
+        .Tuple => {
+            for a in args {
+                // `name Type`: two words, or a quoted name.
+                let ps = pieces(a)
+                if ps.len() > 2 && ps[1].kind is .Space { let word: str = a[ps[0].from..ps[0].to].clone(); p.fields.push(unquote(word)) }
+            }
+            if p.fields.len() != p.kids.len() { p.fields = [] }
+        }
+        _ => {}
+    }
+    p
+}
+
+priv fn number(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+
+/// Whether values read best lined up on the right.
+pub fn Plan.is_number(p: Plan) -> bool {
+    match p.leaf {
+        .Unsigned | .Signed | .F32 | .F64 | .BF16 | .Decimal => true,
+        .Nullable | .Dict => p.kids[0].is_number(),
+        _ => false,
+    }
+}
+
+priv fn holds_quotes(p: Plan) -> bool {
+    match p.leaf {
+        .Unsigned | .Signed | .Bool | .F32 | .F64 | .BF16 | .Decimal | .Nothing => false,
+        .Nullable | .Dict => holds_quotes(p.kids[0]),
+        _ => true,
+    }
+}
+
+priv fn row_is_null(p: Plan, c: slaughter.Column, i: u64) -> bool {
+    match p.leaf { .Nothing => true, .Nullable => c.is_null(i), .Dict => c.ty.nullable && c.key_at(i) == 0, _ => false }
+}
+
+/// Appends row `i` as one cell.
+pub fn put_cell(p: Plan, c: slaughter.Column, i: u64, style: Style, mut out: std.bytes.Bytes) {
+    if style is .Json { put_json(p, c, i, mut out); return }
+    if row_is_null(p, c, i) { out.push_str(if style is .Plain { "NULL" } else { "\\N" }); return }
+    match p.leaf {
+        .Nullable => put_cell(p.kids[0], c.child(0), i, style, mut out),
+        .Dict => put_cell(p.kids[0], c.child(0), c.key_at(i), style, mut out),
+        _ => if style is .Csv && holds_quotes(p) {
+            out.push_byte('"')
+            let from = out.len()
+            put_plain(p, c, i, style, mut out)
+            double_quotes(mut out, from)
+            out.push_byte('"')
+        } else { put_plain(p, c, i, style, mut out) },
+    }
+}
+
+/// Doubles every `"` from `from` on.
+priv fn double_quotes(mut out: std.bytes.Bytes, from: u64) {
+    let n: u64 = 0
+    for i in from..out.len() { if out.byte(i) == '"' { n += 1 } }
+    if n == 0 { return }
+    let s = out.view_of()[from..out.len()].to_vec()
+    out.truncate(from)
+    for b in s {
+        if b == '"' { out.push_byte(b) }
+        out.push_byte(b)
+    }
+}
+
+priv fn put_plain(p: Plan, c: slaughter.Column, i: u64, style: Style, mut out: std.bytes.Bytes) {
+    match p.leaf {
+        .Bytes | .Enum | .Json => if style is .Tsv { put_escaped(text_of(p, c, i), mut out) } else { out.push_bytes(text_of(p, c, i)) },
+        .Array | .Map | .Tuple => put_nested(p, c, i, mut out),
+        _ => put_scalar(p, c, i, mut out),
+    }
+}
+
+/// The bytes of a value with a fixed width.
+priv fn fixed_at(p: Plan, c: slaughter.Column, i: u64) -> [u8] from { c } { c.raw()[i * p.width..(i + 1) * p.width] }
+
+/// The bytes of a string-like value.
+priv fn text_of(p: Plan, c: slaughter.Column, i: u64) -> [u8] from { p, c } {
+    if p.leaf is .Enum {
+        let v: u64 = if p.width == 1 { c.u8_at(i).to_u64() } else { c.u16_at(i).to_u64() }
+        if p.names.get_view(v) is .Some(s) { return s }
+        return b"?"
+    }
+    if p.width > 0 { return fixed_at(p, c, i) }
+    c.bytes_at(i)
+}
+
+/// Escapes as in tab-separated output and inside `'...'`.
+priv fn put_escaped(s: [u8], mut out: std.bytes.Bytes) {
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let e: u8 = match s[i] { '\\' => '\\', '\'' => '\'', 10 => 'n', 9 => 't', 13 => 'r', 0 => '0', 8 => 'b', 12 => 'f', _ => 0 }
+        if e == 0 { continue }
+        out.push_bytes(s[from..i])
+        out.push_byte('\\')
+        out.push_byte(e)
+        from = i + 1
+    }
+    out.push_bytes(s[from..s.len()])
+}
+
+/// A value inside an array, map or tuple, where text has quotes.
+priv fn put_nested(p: Plan, c: slaughter.Column, i: u64, mut out: std.bytes.Bytes) {
+    if row_is_null(p, c, i) { out.push_str("NULL"); return }
+    match p.leaf {
+        .Nullable => put_nested(p.kids[0], c.child(0), i, mut out),
+        .Dict => put_nested(p.kids[0], c.child(0), c.key_at(i), mut out),
+        .Array => {
+            let (from, to) = c.range_at(i)
+            out.push_byte('[')
+            for k in from..to {
+                if k > from { out.push_byte(',') }
+                put_nested(p.kids[0], c.child(0), k, mut out)
+            }
+            out.push_byte(']')
+        }
+        .Map => {
+            let (from, to) = c.range_at(i)
+            let pairs = p.kids[0]
+            out.push_byte('{')
+            for k in from..to {
+                if k > from { out.push_byte(',') }
+                put_nested(pairs.kids[0], c.child(0).child(0), k, mut out)
+                out.push_byte(':')
+                put_nested(pairs.kids[1], c.child(0).child(1), k, mut out)
+            }
+            out.push_byte('}')
+        }
+        .Tuple => {
+            out.push_byte('(')
+            for k in 0..p.kids.len() {
+                if k > 0 { out.push_byte(',') }
+                put_nested(p.kids[k], c.child(k), i, mut out)
+            }
+            out.push_byte(')')
+        }
+        .Bytes | .Enum | .Json => {
+            out.push_byte('\'')
+            put_escaped(text_of(p, c, i), mut out)
+            out.push_byte('\'')
+        }
+        _ => {
+            let quoted = holds_quotes(p)
+            if quoted { out.push_byte('\'') }
+            put_scalar(p, c, i, mut out)
+            if quoted { out.push_byte('\'') }
+        }
+    }
+}
+
+priv fn put_json(p: Plan, c: slaughter.Column, i: u64, mut out: std.bytes.Bytes) {
+    if row_is_null(p, c, i) { out.push_str("null"); return }
+    match p.leaf {
+        .Nullable => put_json(p.kids[0], c.child(0), i, mut out),
+        .Dict => put_json(p.kids[0], c.child(0), c.key_at(i), mut out),
+        .Array => {
+            let (from, to) = c.range_at(i)
+            out.push_byte('[')
+            for k in from..to {
+                if k > from { out.push_byte(',') }
+                put_json(p.kids[0], c.child(0), k, mut out)
+            }
+            out.push_byte(']')
+        }
+        .Map => {
+            let (from, to) = c.range_at(i)
+            let pairs = p.kids[0]
+            out.push_byte('{')
+            for k in from..to {
+                if k > from { out.push_byte(',') }
+                // A key has to be text, whatever its type.
+                let key = std.bytes.Bytes.new()
+                put_cell(pairs.kids[0], c.child(0).child(0), k, .Plain, mut key)
+                put_json_text(key.view_of(), mut out)
+                out.push_byte(':')
+                put_json(pairs.kids[1], c.child(0).child(1), k, mut out)
+            }
+            out.push_byte('}')
+        }
+        .Tuple => {
+            let named = p.fields.len() > 0
+            out.push_byte(if named { '{' } else { '[' })
+            for k in 0..p.kids.len() {
+                if k > 0 { out.push_byte(',') }
+                if named {
+                    put_json_text(p.fields[k], mut out)
+                    out.push_byte(':')
+                }
+                put_json(p.kids[k], c.child(k), i, mut out)
+            }
+            out.push_byte(if named { '}' } else { ']' })
+        }
+        .Json => out.push_bytes(c.bytes_at(i)),
+        .Bytes | .Enum => put_json_text(text_of(p, c, i), mut out),
+        .F32 | .F64 | .BF16 => {
+            let from = out.len()
+            put_scalar(p, c, i, mut out)
+            // JSON has no `nan` or `inf`.
+            if out.byte(out.len() - 1) > '9' {
+                out.truncate(from)
+                out.push_str("null")
+            }
+        }
+        _ => {
+            let quoted = holds_quotes(p)
+            if quoted { out.push_byte('"') }
+            put_scalar(p, c, i, mut out)
+            if quoted { out.push_byte('"') }
+        }
+    }
+}
+
+/// `s` as a JSON string. Bytes that are not UTF-8 become `�`, as JSON cannot hold them.
+pub fn put_json_text(s: [u8], mut out: std.bytes.Bytes) {
+    let high = false
+    for b in s { if b >= 0x80 { high = true; break } }
+    if high && !std.bytes.is_valid_utf8(s) {
+        let fixed = std.bytes.Bytes.new()
+        fixed.push_bytes(s)
+        let t = fixed.into_str_lossy()
+        put_json_text(t, mut out)
+        return
+    }
+    out.push_byte('"')
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let b = s[i]
+        if b >= 32 && b != '"' && b != '\\' { continue }
+        out.push_bytes(s[from..i])
+        from = i + 1
+        let e: u8 = match b { '"' => '"', '\\' => '\\', 10 => 'n', 9 => 't', 13 => 'r', 8 => 'b', 12 => 'f', _ => 0 }
+        out.push_byte('\\')
+        if e != 0 { out.push_byte(e) } else {
+            out.push_str("u00")
+            out.push_hex(b.to_u64(), 2, .Upper)
+        }
+    }
+    out.push_bytes(s[from..s.len()])
+    out.push_byte('"')
+}
+
+priv fn put_scalar(p: Plan, c: slaughter.Column, i: u64, mut out: std.bytes.Bytes) {
+    match p.leaf {
+        .Bool => out.push_str(if c.u8_at(i) != 0 { "true" } else { "false" }),
+        .Unsigned => match p.width {
+            1 => out.push_u64(c.u8_at(i).to_u64()), 2 => out.push_u64(c.u16_at(i).to_u64()), 4 => out.push_u64(c.u32_at(i).to_u64()),
+            8 => out.push_u64(c.u64_at(i)), _ => put_big(fixed_at(p, c, i), false, 0, mut out),
+        },
+        .Signed => if p.width > 8 { put_big(fixed_at(p, c, i), true, 0, mut out) } else { out.push_i64(signed_at(p.width, c, i)) },
+        .Decimal => if p.width > 8 || p.scale > 18 { put_big(fixed_at(p, c, i), true, p.scale, mut out) } else {
+            let v = signed_at(p.width, c, i)
+            put_fraction(v, p.scale, true, mut out)
+        },
+        .F64 => put_float(c.f64_at(i), false, mut out),
+        .F32 => put_float(std.f32.from_bits(c.u32_at(i)).to_f64(), true, mut out),
+        .BF16 => put_float(std.f32.from_bits(c.u16_at(i).to_u32() << 16).to_f64(), true, mut out),
+        .Date => put_date(c.u16_at(i).to_i64(), mut out),
+        .Date32 => put_date(c.i32_at(i).to_i64(), mut out),
+        .DateTime => put_stamp(p, c.u32_at(i).to_i64(), 0, mut out),
+        .DateTime64 => {
+            let unit = pow10(p.scale)
+            let v = c.i64_at(i)
+            let secs = floor_div(v, unit)
+            put_stamp(p, secs, (v - secs * unit).to_u64(), mut out)
+        }
+        .Time | .Time64 => {
+            let v: i64 = if p.leaf is .Time { c.i32_at(i).to_i64() } else { c.i64_at(i) }
+            if v < 0 { out.push_byte('-'); v = -v }
+            let unit = pow10(p.scale)
+            let secs = (v / unit).to_u64()
+            put_padded(secs / 3600, 2, mut out)
+            put_minutes(secs, mut out)
+            put_ticks((v % unit).to_u64(), p.scale, mut out)
+        }
+        .Uuid => {
+            let b = fixed_at(p, c, i)
+            for k in 0..16u64 {
+                if k == 4 || k == 6 || k == 8 || k == 10 { out.push_byte('-') }
+                // Two 64-bit halves, each little-endian.
+                out.push_hex(b[if k < 8 { 7 - k } else { 23 - k }].to_u64(), 2, .Lower)
+            }
+        }
+        .V4 => out.push_str(std.sys.Ipv4Addr.from_bits(c.u32_at(i)).text()),
+        .V6 => {
+            let b = fixed_at(p, c, i)
+            let o: [u8; 16] = [0; 16]
+            for k in 0..16u64 { o[k] = b[k] }
+            out.push_str(std.sys.Ipv6Addr.from_octets(o).text())
+        }
+        .Nothing => out.push_str("NULL"),
+        _ => {}
+    }
+}
+
+priv fn signed_at(width: u64, c: slaughter.Column, i: u64) -> i64 {
+    match width {
+        1 => { let v = c.u8_at(i).to_i64(); if v > 127 { v - 256 } else { v } }
+        2 => { let v = c.u16_at(i).to_i64(); if v > 32_767 { v - 65_536 } else { v } }
+        4 => c.i32_at(i).to_i64(),
+        _ => c.i64_at(i),
+    }
+}
+
+priv fn pow10(n: u64) -> i64 {
+    let v: i64 = 1
+    for _ in 0..n { v = v * 10 }
+    v
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b < 0 { q - 1 } else { q } }
+
+priv fn put_padded(v: u64, width: u64, mut out: std.bytes.Bytes) {
+    let digits: u64 = 1
+    let rest = v / 10
+    while rest > 0 { digits += 1; rest = rest / 10 }
+    for _ in digits..std.num.max<u64>(width, digits) { out.push_byte('0') }
+    out.push_u64(v)
+}
+
+/// `.` and the ticks of a second, if the type has any.
+priv fn put_ticks(ticks: u64, scale: u64, mut out: std.bytes.Bytes) {
+    if scale == 0 { return }
+    out.push_byte('.')
+    put_padded(ticks, scale, mut out)
+}
+
+/// `:MM:SS`
+priv fn put_minutes(secs: u64, mut out: std.bytes.Bytes) {
+    out.push_byte(':')
+    put_padded(secs / 60 % 60, 2, mut out)
+    out.push_byte(':')
+    put_padded(secs % 60, 2, mut out)
+}
+
+/// `v` divided by `10^scale`, without zeros at the end.
+priv fn put_fraction(v: i64, scale: u64, trim: bool, mut out: std.bytes.Bytes) {
+    if v < 0 { out.push_byte('-') }
+    // The lowest i64 has no positive twin.
+    let m: u64 = if v < 0 { (-(v + 1)).to_u64() + 1 } else { v.to_u64() }
+    let unit = pow10(scale).to_u64()
+    out.push_u64(m / unit)
+    let rest = m % unit
+    if scale == 0 || trim && rest == 0 { return }
+    out.push_byte('.')
+    put_padded(rest, scale, mut out)
+    if trim { while out.byte(out.len() - 1) == '0' { out.truncate(out.len() - 1) } }
+}
+
+/// A little-endian integer of any width, with a decimal point `scale` digits from its end.
+priv fn put_big(b: [u8], signed: bool, scale: u64, mut out: std.bytes.Bytes) {
+    let n = b.len() / 4
+    let limbs: [u64; 8] = [0; 8]
+    let neg = signed && b[b.len() - 1] > 127
+    let carry: u64 = 1
+    for i in 0..n {
+        let v = std.bytes.load_u32_le(b, i * 4).to_u64()
+        if neg {
+            v = 0xffff_ffff - v + carry
+            carry = v >> 32
+            v = v & 0xffff_ffff
+        }
+        limbs[i] = v
+    }
+    // Digits, last first.
+    let digits: Vec<u8> = []
+    let top = n
+    while top > 0 {
+        if limbs[top - 1] == 0 { top -= 1; continue }
+        let rest: u64 = 0
+        for k in 0..top {
+            let i = top - 1 - k
+            let v = (rest << 32) + limbs[i]
+            limbs[i] = v / 1_000_000_000
+            rest = v % 1_000_000_000
+        }
+        for _ in 0..9u64 { digits.push((rest % 10).to_u8()); rest = rest / 10 }
+    }
+    while digits.len() > scale + 1 && digits[digits.len() - 1] == 0 { digits.truncate(digits.len() - 1) }
+    while digits.len() < scale + 1 { digits.push(0) }
+    let last: u64 = 0
+    while last < scale && digits[last] == 0 { last += 1 }
+    if neg { out.push_byte('-') }
+    let i = digits.len()
+    while i > last || i > scale {
+        if i == scale { out.push_byte('.') }
+        i -= 1
+        out.push_byte('0' + digits[i])
+    }
+}
+
+priv fn put_float(v: f64, single: bool, mut out: std.bytes.Bytes) {
+    if v != v { out.push_str("nan"); return }
+    // Whole numbers that a double holds exactly.
+    if v > -9.0e15 && v < 9.0e15 && v == v.trunc() && !(v == 0.0 && v.to_bits() != 0) && !single { out.push_i64(v.to_i64()); return }
+    let s = ""
+    if single { std.text.push_f32_shortest(mut s, v.to_f32()) } else { std.text.push_f64_shortest(mut s, v) }
+    if s.ends_with("inf") { out.push_str(s); return }
+    // Digits and exponent, then the point goes where ClickHouse puts it: plain from 1e-6 to 1e21.
+    let digits = std.bytes.Bytes.new()
+    let point: i64 = 0
+    let exp: i64 = 0
+    let seen_point = false
+    let i: u64 = 0
+    if s.byte(0) == '-' { out.push_byte('-'); i = 1 }
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 'e' {
+            let minus = s.byte(i + 1) == '-'
+            let from = if minus || s.byte(i + 1) == '+' { i + 2 } else { i + 1 }
+            let n = number(s[from..s.len()]).to_i64()
+            exp = if minus { -n } else { n }
+            break
+        }
+        if b == '.' { seen_point = true } else if digits.len() > 0 || b != '0' {
+            digits.push_byte(b)
+            if !seen_point { point += 1 }
+        } else if seen_point { point -= 1 }
+        i += 1
+    }
+    while digits.len() > 0 && digits.byte(digits.len() - 1) == '0' { digits.truncate(digits.len() - 1) }
+    if digits.len() == 0 { out.push_byte('0'); return }
+    let at = point + exp
+    let n = digits.len().to_i64()
+    let d = digits.view_of()
+    if at > 21 || at < -5 {
+        out.push_byte(d[0])
+        if n > 1 { out.push_byte('.'); out.push_bytes(d[1..d.len()]) }
+        out.push_byte('e')
+        out.push_i64(at - 1)
+    } else if at <= 0 {
+        out.push_str("0.")
+        for _ in 0..(-at).to_u64() { out.push_byte('0') }
+        out.push_bytes(d)
+    } else if at >= n {
+        out.push_bytes(d)
+        for _ in 0..(at - n).to_u64() { out.push_byte('0') }
+    } else {
+        out.push_bytes(d[0..at.to_u64()])
+        out.push_byte('.')
+        out.push_bytes(d[at.to_u64()..d.len()])
+    }
+}
+
+/// `YYYY-MM-DD` for a number of days since 1970.
+priv fn put_date(days: i64, mut out: std.bytes.Bytes) {
+    // Counts from 1 March of year 0, in eras of 400 years, so leap days come last.
+    let z = days + 719_468
+    let era = floor_div(z, 146_097)
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 }
+    put_padded(year.to_u64(), 4, mut out)
+    out.push_byte('-')
+    put_padded(month.to_u64(), 2, mut out)
+    out.push_byte('-')
+    put_padded((doy - (153 * mp + 2) / 5 + 1).to_u64(), 2, mut out)
+}
+
+priv fn put_stamp(p: Plan, secs: i64, ticks: u64, mut out: std.bytes.Bytes) {
+    let local = secs + match p.zone { .Some(z) => z.offset_at(secs).offset_secs.to_i64(), .None => 0 }
+    let days = floor_div(local, 86_400)
+    put_date(days, mut out)
+    let s = (local - days * 86_400).to_u64()
+    out.push_byte(' ')
+    put_padded(s / 3600, 2, mut out)
+    put_minutes(s, mut out)
+    put_ticks(ticks, p.scale, mut out)
+}

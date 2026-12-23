@@ -1,0 +1,400 @@
+/// `slaughter top`: what the server is doing right now. Reads `system.processes` and `system.merges`.
+namespace terminal_client
+
+pub struct TopOptions { every_ns: u64, values: bool, text: bool, once: bool, look: Look }
+
+@derive(slaughter.Row)
+pub struct Process {
+    id: str, user: str, kind: str, query: str, elapsed: f64, read_rows: u64, read_bytes: u64, total_rows: u64,
+    written_rows: u64, written_bytes: u64, memory: i64, peak: i64, threads: u64, stopping: u8,
+    /// When it began, in seconds since 1970 by the server's clock.
+    started: f64,
+    /// Per second since the last look, or since the start.
+    @slaughter.Row(column: "rate") rows_rate: f64,
+}
+
+@derive(slaughter.Row)
+pub struct Merge { name: str, elapsed: f64, progress: f64, parts: u64, bytes: u64, memory: u64, mutation: u8 }
+
+@derive(slaughter.Row)
+priv struct Load { memory: f64, limit: f64, uptime: u64 }
+
+/// A query as it was when someone asked to stop it. Another may use the same ID later.
+priv struct Doomed { id: str, user: str, started: f64, slack: f64 }
+
+/// How far apart two looks may put the start of a query that is still the same. Another with its ID
+/// has to start after it ended, so at least `elapsed` later.
+priv fn Process.slack(p: Process) -> f64 { std.num.max<f64>(0.02, std.num.min<f64>(0.5, p.elapsed / 2.0)) }
+
+@derive(Copy, Eq, Show)
+priv enum Sort { Time, Memory, Rows }
+
+pub struct Top {
+    options: TopOptions,
+    title: str,
+    list: Vec<Process> = [],
+    merges: Vec<Merge> = [],
+    /// Rows and bytes read or written in the last look, by query.
+    before: Map<str, u64> = Map.new(),
+    before_ns: u64 = 0,
+    sort: Sort = .Time,
+    chosen: str = "",
+    open: bool = false,
+    /// The query to stop once `y` confirms it.
+    asking: Option<Doomed> = .None,
+    paused: bool = false,
+    /// Why the last look failed.
+    note: str = "",
+    /// How stopping a query went, and until when to show it.
+    said: str = "",
+    said_until: u64 = 0,
+    no_merges: bool = false,
+    scroll: u64 = 0,
+}
+
+priv fn processes_sql(o: TopOptions) -> str {
+    // Values never leave the server unless asked for, nor do quoted names that are more than a word,
+    // as those can hold an address too.
+    let plain = "replaceRegexpAll(normalizeQuery(query), '(?s)(`[\\\\w.]*`|\"[\\\\w.]*\")|`(?:[^`\\\\\\\\]|\\\\\\\\.)*`|\"(?:[^\"\\\\\\\\]|\\\\\\\\.)*\"|“[^”]*”', '\\\\1')"
+    let text = if !o.text { "''" } else { "toValidUTF8(substring(${if o.values { "query" } else { plain }}, 1, 20000))" }
+    "SELECT query_id AS id, user, toString(query_kind) AS kind, ${text} AS query, elapsed, read_rows, read_bytes, total_rows_approx AS total_rows, written_rows, written_bytes, memory_usage AS memory, peak_memory_usage AS peak, toUInt64(length(thread_ids)) AS threads, toUInt8(is_cancelled) AS stopping, toFloat64(now64(6)) - elapsed AS started, if(elapsed > 0, greatest(read_rows, written_rows) / elapsed, 0) AS rate FROM system.processes WHERE query_id != queryID()"
+}
+
+priv const MERGES_SQL: str = "SELECT concat(database, '.', table) AS name, elapsed, progress, num_parts AS parts, total_size_bytes_compressed AS bytes, memory_usage AS memory, toUInt8(is_mutation) AS mutation FROM system.merges ORDER BY elapsed DESC"
+
+/// Looks at the server once.
+priv fn Top.look(mut t: Top, mut s: Session) needs { slaughter.Dial } {
+    let bad: Option<slaughter.Error> = try {
+        if !s.conn.ready() { s.reopen()? }
+        let list = s.conn.rows_with<Process>(processes_sql(t.options), s.options(""))?
+        let now = std.sys.Clock.now()
+        // Too soon after the last look, what was read in between says little about the speed.
+        let soon = t.before_ns != 0 && now - t.before_ns < 500_000_000
+        let fresh: Map<str, u64> = Map.new()
+        for i in 0..list.len() {
+            if soon {
+                for p in t.list { if p.id == list[i].id { list[i].rows_rate = p.rows_rate } }
+                continue
+            }
+            let n = std.num.max<u64>(list[i].read_rows, list[i].written_rows)
+            let old = t.before.get(list[i].id) ?? std.u64.MAX
+            if now > t.before_ns && n >= old { list[i].rows_rate = (n - old).to_f64() * 1.0e9 / (now - t.before_ns).to_f64() }
+            let _ = fresh.insert(list[i].id.clone(), n)
+        }
+        if !soon {
+            t.before = move fresh
+            t.before_ns = now
+        }
+        // A chosen query that has ended is not chosen any more, even if another took its ID.
+        let gone = match t.find(t.chosen) {
+            .Some(old) => !list.any({ p => p.id == t.chosen && p.user == t.list[old].user && (p.started - t.list[old].started).abs() < t.list[old].slack() }),
+            .None => true,
+        }
+        if gone { t.chosen = ""; t.asking = .None }
+        t.list = move list
+        t.order()
+        .None
+    } catch { e => .Some(e) }
+    if move bad is .Some(e) {
+        t.note = match e {
+            .Server { code, .. } if code == 497 => "This user may not see running queries. An admin can allow it with: GRANT SELECT ON system.processes TO ${s.cfg.user}",
+            _ => explain(e, ""),
+        }
+        return
+    }
+    if t.no_merges { return }
+    try { t.merges = s.conn.rows_with<Merge>(MERGES_SQL, s.options(""))? } catch {
+        slaughter.Error.Server { code, .. } => if code == 497 { t.no_merges = true }
+        _ => {}
+    }
+}
+
+pub fn Top.order(mut t: Top) {
+    let by = t.sort
+    t.list.sort_by({ (a: Process, b: Process) -> std.Ordering => {
+        let x: f64 = match by { .Time => a.elapsed, .Memory => a.memory.to_f64(), .Rows => a.rows_rate }
+        let y: f64 = match by { .Time => b.elapsed, .Memory => b.memory.to_f64(), .Rows => b.rows_rate }
+        if x > y { .Less } else if x < y { .Greater } else { a.id.cmp(b.id) }
+    } })
+}
+
+priv fn Top.find(t: Top, id: str) -> Option<u64> {
+    for i in 0..t.list.len() { if t.list[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The marked line.
+priv fn Top.position(t: Top) -> u64 { t.find(t.chosen) ?? 0 }
+
+/// `1.2 GiB`
+pub fn size_text(n: f64) -> str {
+    let units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"]
+    let v = n
+    let k: u64 = 0
+    while v >= 1000.0 && k < 5 { v = v / 1024.0; k += 1 }
+    let s = ""
+    std.text.push_f64(mut s, v, if k == 0 || v >= 100.0 { 0 } else { 1 })
+    "${s} ${units[k]}"
+}
+
+/// `34.2M`
+pub fn count_text(n: f64) -> str {
+    let units = ["", "K", "M", "B", "T"]
+    let v = n
+    let k: u64 = 0
+    while v >= 1000.0 && k < 4 { v = v / 1000.0; k += 1 }
+    let s = ""
+    std.text.push_f64(mut s, v, if k == 0 || v >= 100.0 { 0 } else { 1 })
+    "${s}${units[k]}"
+}
+
+priv fn two(v: u64) -> str { if v < 10 { "0${v}" } else { "${v}" } }
+
+/// `4.2s`, `3m12s`, `2h05m`, `3d04h`
+pub fn span_text(secs: f64) -> str {
+    if secs < 60.0 {
+        let s = ""
+        std.text.push_f64(mut s, secs, 1)
+        return "${s}s"
+    }
+    let n = secs.trunc().to_u64()
+    if n < 3600 { "${n / 60}m${two(n % 60)}s" } else if n < 86_400 { "${n / 3600}h${two(n / 60 % 60)}m" } else { "${n / 86_400}d${two(n / 3600 % 24)}h" }
+}
+
+priv fn percent_text(v: f64) -> str { if v > 1.0 { "100%" } else { "${(v * 100.0).trunc().to_u64()}%" } }
+
+/// `s` in exactly `w` columns.
+priv fn fit(s: str, w: u64, right: bool) -> str {
+    let t = cut_to(s, w)
+    let pad = " ".repeat(w - std.text.str_width(t))
+    if right { "${pad}${t}" } else { "${t}${pad}" }
+}
+
+/// SQL on one line.
+priv fn one_line(q: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let gap = false
+    for i in 0..q.len() {
+        let b = q.byte(i)
+        if b == ' ' || b == '\n' || b == '\t' || b == '\r' { gap = out.len() > 0; continue }
+        if gap { out.push_byte(' '); gap = false }
+        out.push_byte(b)
+    }
+    let t = out.into_str_lossy()
+    visible(t, false)
+}
+
+priv fn paint(s: str, sgr: str, color: bool) -> str { if color { "\x1b[${sgr}m${s}\x1b[0m" } else { s.clone() } }
+
+/// The whole picture, a line per row of the screen.
+pub fn Top.lines(t: Top, width: u64, height: u64) -> Vec<str> {
+    let color = t.options.look.color
+    let out: Vec<str> = []
+    let memory: f64 = 0.0
+    let rate: f64 = 0.0
+    for p in t.list { memory += p.memory.to_f64(); rate += p.rows_rate }
+    let sum = "${t.list.len()} ${if t.list.len() == 1 { "query" } else { "queries" }}   ${size_text(memory)} memory   ${count_text(rate)} rows/s   ${if t.no_merges { "merges not visible" } else { "${t.merges.len()} ${if t.merges.len() == 1 { "merge" } else { "merges" }}" }}"
+    out.push("${paint(fit("${t.title}   ${sum}", width, false), "1", color)}")
+    let note: str = if t.note != "" { t.note.clone() } else { t.said.clone() }
+    out.push(if note != "" { paint(cut_to(visible(note, false), width), "33", color) } else { "" })
+    let merge_rows: u64 = if t.merges.len() == 0 || t.open { 0 } else { std.num.min<u64>(t.merges.len(), std.num.max<u64>(3, height / 4)) + 2 }
+    // Two lines above, the heading and the keys.
+    let room: u64 = if height > merge_rows + 4 { height - merge_rows - 4 } else { 1 }
+    if t.open {
+        t.details(width, room + 1, mut out)
+    } else {
+        let head = "${fit("TIME", 7, true)}  ${fit("USER", 12, false)}  ${fit("KIND", 8, false)}  ${fit("MEMORY", 9, true)}  ${fit("ROWS", 7, true)}  ${fit("ROWS/S", 7, true)}  ${fit("DONE", 4, true)}  QUERY"
+        out.push(paint(fit(head, width, false), "2", color))
+        let at = t.position()
+        let first: u64 = if at >= room { at + 1 - room } else { 0 }
+        for i in first..std.num.min<u64>(t.list.len(), first + room) {
+            let p = t.list[i]
+            let done: str = if p.total_rows > 0 && p.read_rows > 0 { percent_text(p.read_rows.to_f64() / p.total_rows.to_f64()) } else { "" }
+            let what: str = if p.stopping != 0 { "(stopping) ${one_line(p.query)}" } else { one_line(p.query) }
+            let line = "${fit(span_text(p.elapsed), 7, true)}  ${fit(visible(p.user, false), 12, false)}  ${fit(p.kind, 8, false)}  ${fit(size_text(p.memory.to_f64()), 9, true)}  ${fit(count_text(std.num.max<u64>(p.read_rows, p.written_rows).to_f64()), 7, true)}  ${fit(count_text(p.rows_rate), 7, true)}  ${fit(done, 4, true)}  ${what}"
+            let whole = fit(line, width, false)
+            out.push(if i == at && !t.options.once { paint(whole, "7", color) } else if p.elapsed >= 60.0 { paint(whole, "33", color) } else { move whole })
+        }
+        if t.list.len() == 0 && t.note == "" { out.push("Nothing is running.") }
+    }
+    if merge_rows > 0 {
+        if !t.options.once { while out.len() + merge_rows + 1 < height { out.push("") } } else { out.push("") }
+        out.push(paint(fit("${fit("TIME", 7, true)}  ${fit("DONE", 4, true)}  ${fit("SIZE", 9, true)}  ${fit("MEMORY", 9, true)}  ${fit("PARTS", 5, true)}  MERGE", width, false), "2", color))
+        for i in 0..merge_rows - 2 {
+            let m = t.merges[i]
+            let rest: str = if i + 3 == merge_rows && t.merges.len() > i + 1 { "   and ${t.merges.len() - i - 1} more" } else { "" }
+            out.push(cut_to("${fit(span_text(m.elapsed), 7, true)}  ${fit(percent_text(m.progress), 4, true)}  ${fit(size_text(m.bytes.to_f64()), 9, true)}  ${fit(size_text(m.memory.to_f64()), 9, true)}  ${fit("${m.parts}", 5, true)}  ${visible(m.name, false)}${if m.mutation != 0 { " (mutation)" } else { "" }}${rest}", width))
+        }
+        if !t.options.once { out.push("") }
+    }
+    if t.options.once { return out }
+    while out.len() + 1 < height { out.push("") }
+    let keys: str = if t.asking is .Some(d) { "Stop query ${visible(d.id, false)} of ${visible(d.user, false)}?  y yes   any other key no" } else {
+        "q quit   ↑↓ choose   enter ${if t.open { "back" } else { "whole query" }}${if t.options.text { "   k stop query" } else { "" }}   s sort: ${match t.sort { .Time => "time", .Memory => "memory", .Rows => "rows/s" }}${if t.options.text { "   v ${if t.options.values { "hide" } else { "show" }} values" } else { "" }}   space ${if t.paused { "go on" } else { "pause" }}"
+    }
+    out.push(paint(fit(keys, width, false), if t.asking is .Some(_) { "1;31" } else { "2" }, color))
+    out
+}
+
+/// How many bytes of `s` fit in `width` columns. At least one letter.
+priv fn fitting(s: str, width: u64) -> u64 {
+    let i: u64 = 0
+    let used: u64 = 0
+    while i < s.len() {
+        let next = next_char(s, i)
+        used += std.text.str_width(s[i..next])
+        if used > width && i > 0 { break }
+        i = next
+    }
+    i
+}
+
+/// One query in full.
+priv fn Top.details(t: Top, width: u64, room: u64, mut out: Vec<str>) {
+    let .Some(at) = t.find(t.chosen) else { out.push("This query has ended."); return }
+    let p = t.list[at]
+    let color = t.options.look.color
+    let lines: Vec<str> = [
+        "${paint("Query", "2", color)}    ${visible(p.id, false)}", "${paint("User", "2", color)}     ${visible(p.user, false)}",
+        "${paint("Running", "2", color)}  ${span_text(p.elapsed)} on ${p.threads} threads",
+        "${paint("Memory", "2", color)}   ${size_text(p.memory.to_f64())}, at most ${size_text(p.peak.to_f64())}",
+        "${paint("Read", "2", color)}     ${count_text(p.read_rows.to_f64())} rows, ${size_text(p.read_bytes.to_f64())}${if p.total_rows > 0 { " of about ${count_text(p.total_rows.to_f64())} rows" } else { "" }}",
+        "${paint("Written", "2", color)}  ${count_text(p.written_rows.to_f64())} rows, ${size_text(p.written_bytes.to_f64())}", "",
+    ]
+    for part in p.query.split("\n") {
+        let rest = visible(part.replace("\t", "    "), false)
+        while std.text.str_width(rest) > width && width > 1 {
+            let n = fitting(rest, width)
+            lines.push(rest[0..n].clone())
+            let tail: str = rest[n..rest.len()].clone()
+            rest = tail
+        }
+        lines.push(move rest)
+    }
+    let from = std.num.min<u64>(t.scroll, if lines.len() > room { lines.len() - room } else { 0 })
+    for i in from..std.num.min<u64>(lines.len(), from + room) { out.push(lines[i].clone()) }
+}
+
+pub bundle Screen = { terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
+
+pub fn run_top(mut s: Session, move o: TopOptions) needs { Shell, Screen } fails { slaughter.Error } {
+    // `top` reads no JSON, so it needs no setting that a `readonly` user may not change.
+    if s.cfg.json {
+        s.cfg.json = false
+        s.reopen()?
+    }
+    let t = Top { title: "${visible(s.cfg.host, false)}  ClickHouse ${s.conn.server.major}.${s.conn.server.minor}", options: move o }
+    if t.options.once {
+        t.look(mut s)
+        if t.note != "" { fail .Usage(t.note.clone()) }
+        let out = std.bytes.Bytes.new()
+        let width: u64 = if t.options.look.width > 0 { t.options.look.width } else { 200 }
+        for l in t.lines(width, 1_000_000) { out.push_str(l.trim_end()); out.push_byte('\n') }
+        let _ = write_out(out.view_of())?
+        return
+    }
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    if !host.is_tty() {
+        let _ = host.close()
+        fail .Usage("the live view needs a terminal; --once prints a single look")
+    }
+    let keys = terminal.input_stream()
+    let pending = std.bytes.Bytes.new()
+    let next: u64 = 0
+    loop {
+        let now = host.now()
+        if std.sys.Clock.now() >= t.said_until { t.said = "" }
+        if now >= next && !t.paused {
+            t.note = ""
+            t.look(mut s)
+            next = host.now() + t.options.every_ns
+        }
+        let size = host.size()
+        let frame = std.bytes.Bytes.new()
+        frame.push_str("\x1b[?2026h\x1b[H")
+        let lines = t.lines(size.ws_col.to_u64(), size.ws_row.to_u64())
+        for i in 0..std.num.min<u64>(lines.len(), size.ws_row.to_u64()) {
+            if i > 0 { frame.push_str("\r\n") }
+            frame.push_str(lines[i])
+            frame.push_str("\x1b[K")
+        }
+        frame.push_str("\x1b[J\x1b[?2026l")
+        if !host.write(frame.view_of()) { break }
+        if !read_keys(mut host, mut keys, mut pending, if t.paused { 0 } else { next }) { break }
+        let quit = false
+        loop {
+            let ev = terminal.decode(mut keys, pending.view_of(), host.now())
+            match ev {
+                .None => break,
+                .Key { code, mods, .. } => if t.key(code, mods, mut s) { quit = true; break },
+                _ => {}
+            }
+        }
+        if quit { break }
+        terminal.compact_input(mut keys, mut pending)
+    }
+    let _ = host.close()
+}
+
+/// Waits for input until `deadline` (0 for as long as it takes). False once the terminal is gone.
+pub fn read_keys(mut host: terminal.Host, mut keys: terminal.InputStream, mut pending: std.bytes.Bytes, deadline: u64) -> bool needs { Screen } {
+    let buf: [u8; 1024] = [0; 1024]
+    let due = keys.wait_deadline(deadline)
+    host.sync_input_deadline(keys.wait_deadline(0))
+    let n = host.read(due, mut buf)
+    if n > 0 { pending.push_bytes(buf[0..n.to_u64()]) }
+    n >= 0
+}
+
+/// Handles a key. True to quit.
+priv fn Top.key(mut t: Top, code: u32, mods: u8, mut s: Session) -> bool needs { slaughter.Dial } {
+    if code == 'c' && mods & terminal.MOD_CTRL != 0 { return true }
+    if std.mem.replace(mut t.asking, .None) is .Some(d) {
+        if code == 'y' {
+            t.said = try {
+                if !s.conn.ready() { s.reopen()? }
+                let o = s.options("")
+                o.params.push(slaughter.Pair { name: "id", value: d.id.clone() })
+                o.params.push(slaughter.Pair { name: "user", value: d.user.clone() })
+                s.conn.query_with("KILL QUERY WHERE query_id = {id:String} AND user = {user:String} AND abs(toFloat64(now64(6)) - elapsed - ${d.started}) < ${d.slack} ASYNC", o)?
+                let b = slaughter.Block.new()
+                let hits: u64 = 0
+                while s.conn.next(mut b)? { hits += b.rows }
+                if hits > 0 { "Asked the server to stop ${d.id}." } else { "${d.id} had already ended." }
+            } catch { e => "Could not stop it: ${explain(e, "")}" }
+            t.said_until = std.sys.Clock.now() + 6_000_000_000
+        }
+        return false
+    }
+    let at = t.position()
+    match code {
+        'q' => return true,
+        x if x == terminal.KEY_ESCAPE => if t.open { t.open = false } else { return true },
+        x if x == terminal.KEY_UP => if t.open { if t.scroll > 0 { t.scroll -= 1 } } else if at > 0 { t.chosen = t.list[at - 1].id.clone() },
+        x if x == terminal.KEY_DOWN => if t.open { t.scroll += 1 } else if at + 1 < t.list.len() { t.chosen = t.list[at + 1].id.clone() },
+        x if x == terminal.KEY_ENTER => {
+            t.open = !t.open
+            t.scroll = 0
+            if t.open && t.list.len() > 0 { t.chosen = t.list[at].id.clone() }
+        }
+        // The server answers with the text of what it stops, so not with --no-text.
+        'k' if t.options.text => if at < t.list.len() && !(t.open && t.find(t.chosen) is .None) {
+            let p = t.list[at]
+            t.chosen = p.id.clone()
+            t.asking = .Some(Doomed { id: p.id.clone(), user: p.user.clone(), started: p.started, slack: p.slack() })
+        },
+        's' => {
+            t.sort = match t.sort { .Time => .Memory, .Memory => .Rows, .Rows => .Time }
+            t.order()
+        }
+        'v' if t.options.text => {
+            t.options.values = !t.options.values
+            // Gone from the screen even if the server does not answer now.
+            for i in 0..t.list.len() { t.list[i].query = "" }
+            t.look(mut s)
+        }
+        ' ' => t.paused = !t.paused,
+        _ => {}
+    }
+    false
+}

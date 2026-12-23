@@ -1,0 +1,36 @@
+namespace terminal_client
+
+priv fn process(id: str, elapsed: f64, memory: i64) -> Process {
+    Process { id: id.clone(), user: "u", kind: "Select", query: "SELECT\n  1", elapsed, read_rows: 1_500_000, read_bytes: 9, total_rows: 3_000_000, written_rows: 0, written_bytes: 0, memory, peak: memory, threads: 4, stopping: 0, started: 0.0, rows_rate: 1000.0 }
+}
+
+test "sizes, counts and times read well" {
+    assert size_text(0.0) == "0 B" && size_text(1536.0) == "1.5 KiB" && size_text(3.4 * 1073741824.0) == "3.4 GiB"
+    assert count_text(999.0) == "999" && count_text(34_200_000.0) == "34.2M"
+    assert span_text(4.2) == "4.2s" && span_text(192.0) == "3m12s" && span_text(7500.0) == "2h05m" && span_text(273_600.0) == "3d04h"
+}
+
+test "top fits its screen and leaves values on the server" {
+    let t = Top { title: "db", options: TopOptions { every_ns: 1, values: false, text: true, once: false, look: Look { tty: true, color: false, width: 0 } } }
+    for i in 0..50 { t.list.push(process("q${i}", i.to_f64(), 1000 - i.to_i64())) }
+    t.order()
+    assert t.list[0].id == "q49"
+    let sizes: Vec<(u64, u64)> = [(80, 24), (200, 60), (20, 5)]
+    for size in sizes {
+        let lines = t.lines(size.0, size.1)
+        assert lines.len() <= size.1 || size.1 < 6
+        for l in lines { assert std.text.str_width(l) <= size.0 }
+    }
+    assert t.lines(120, 24)[3].contains("SELECT 1") && t.lines(120, 24)[3].contains("50%")
+    assert processes_sql(t.options).contains("normalizeQuery")
+    // The query is gone, so its details do not turn into those of another.
+    t.open = true
+    t.chosen = "gone"
+    assert t.lines(120, 24).any({ l => l.contains("has ended") })
+    t.options.text = false
+    assert !processes_sql(t.options).contains("substring(")
+}
+
+test "long queries wrap between letters" {
+    assert fitting("AAAA😀B", 4) == 4 && fitting("AAAA😀B", 5) == 4 && fitting("AAAA😀B", 6) == 8 && fitting("😀", 1) == 4
+}

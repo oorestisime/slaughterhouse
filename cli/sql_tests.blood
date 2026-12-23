@@ -1,0 +1,54 @@
+namespace terminal_client
+
+test "statements split on semicolons that are not in strings or comments" {
+    let got = statements("SELECT ';' -- a;b\n; /* ; */ ; SELECT 2\\G SELECT $$x$$;$$x$$")
+    assert got.len() == 3
+    assert got[0].sql.starts_with("SELECT ';'") && !got[0].vertical
+    assert got[1] == Statement { sql: "/* ; */ ; SELECT 2", vertical: true } || got[1].sql == "SELECT 2" && got[1].vertical
+    assert got[2].sql == "SELECT $$x$$;$$x$$"
+    assert statements("INSERT INTO t FORMAT JSONEachRow {\"a\":\"x;y\"}; {\"a\":\"z\"}").len() == 1
+    assert statements(" ;; -- nothing").len() == 0
+}
+
+test "a trailing format comes off, and only there" {
+    assert take_format("SELECT 1 FORMAT CSV") == ("SELECT 1", .Some("CSV"))
+    let (a, f) = take_format("SELECT 1 format csv SETTINGS max_threads = 1")
+    assert a.contains("SETTINGS max_threads = 1") && !a.contains("csv") && f == .Some("csv")
+    assert take_format("SELECT format FROM t") == ("SELECT format FROM t", .None)
+    assert take_format("SELECT format('{}', a) FROM t") == ("SELECT format('{}', a) FROM t", .None)
+    assert has_outfile("SELECT 1 INTO OUTFILE 'x'") && !has_outfile("INSERT INTO outfile SELECT 1")
+}
+
+test "enter runs a query once nothing is open" {
+    assert complete("SELECT 1") && complete("SELECT (1)")
+    assert !complete("SELECT (1") && !complete("SELECT 'a") && !complete("SELECT /* a")
+}
+
+test "inserts that need rows from here" {
+    let a = insert_of("INSERT INTO db.`t x` (a, `b)`) SETTINGS async_insert = 1 VALUES (1, 2)")
+    assert a == .Some(Insert { into: "INSERT INTO db.`t x`", columns: "(a, `b)`)", settings: "SETTINGS async_insert = 1", format: .None, values: true, data: "(1, 2)" })
+    let b = insert_of("insert into t format CSV 1,2")
+    assert b == .Some(Insert { into: "insert into t", columns: "", settings: "", format: .Some("CSV"), values: false, data: "1,2" })
+    let c = insert_of("INSERT INTO FUNCTION remote('a', b.c) (x)")
+    assert c == .Some(Insert { into: "INSERT INTO FUNCTION remote('a', b.c)", columns: "(x)", settings: "", format: .None, values: false, data: "" })
+    assert insert_of("INSERT INTO t SELECT 1") is .None && insert_of("INSERT INTO t (a) WITH 1 AS x SELECT x") is .None && insert_of("SELECT 1") is .None
+}
+
+test "nothing in a comment runs, whatever kind it is" {
+    assert statements("SELECT 1 // a; SELECT 2") == [Statement { sql: "SELECT 1 // a; SELECT 2" }]
+    assert statements("SELECT 1 /* a /* b */ ; SELECT 2 */; SELECT 3").len() == 2
+    assert statements("SELECT ‘a;b’").len() == 1
+    // Left for the server to refuse, not dropped.
+    assert statements("/* a; SELECT 1").len() == 1
+}
+
+test "quotes and escapes read as ClickHouse reads them" {
+    assert unquote("'it''s \\x41\\n\\q\\\\'") == "it's A\n\\q\\"
+    assert unquote("`a``b`") == "a`b"
+}
+
+test "settings come from SETTINGS and SET only" {
+    assert settings_in("SELECT 1 SETTINGS a = 1, session_timezone='UTC', b=-2") == [("a", "1"), ("session_timezone", "UTC"), ("b", "-2")]
+    assert settings_in("SET x = 'y'") == [("x", "y")]
+    assert settings_in("SELECT 1 FROM t WHERE x = 'y'").len() == 0
+}

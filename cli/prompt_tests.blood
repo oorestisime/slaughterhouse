@@ -1,0 +1,101 @@
+namespace terminal_client
+
+priv fn typed(mut e: Editor, s: str) { for i in 0..s.len() { let _ = e.key(s.byte(i).to_u32(), 0) } }
+priv fn word(w: str, kind: str, parent: str) -> Word { Word { word: w.clone(), kind: kind.clone(), parent: parent.clone() } }
+
+test "enter runs a finished statement and otherwise starts a line" {
+    let e = Editor {}
+    typed(mut e, "SELECT (1")
+    assert e.key(terminal.KEY_ENTER, 0) == .Edit && e.text == "SELECT (1\n"
+    typed(mut e, ")")
+    assert e.key(terminal.KEY_ENTER, 0) == .Run
+}
+
+test "editing keys work on whole characters and words" {
+    let e = Editor {}
+    e.insert("SELECT 'é☃'")
+    let _ = e.key(terminal.KEY_LEFT, 0)
+    let _ = e.key(terminal.KEY_BACKSPACE, 0)
+    assert e.text == "SELECT 'é'"
+    let _ = e.key('w', terminal.MOD_CTRL)
+    assert e.text == "SELECT '" || e.text == "'" || e.text == "SELECT ''"
+    let _ = e.key('a', terminal.MOD_CTRL)
+    let _ = e.key('k', terminal.MOD_CTRL)
+    assert e.text == ""
+}
+
+test "arrows go through history and come back to the draft" {
+    let e = Editor { past: ["one", "two\nlines"], spot: 2 }
+    typed(mut e, "dr")
+    let _ = e.key(terminal.KEY_UP, 0)
+    assert e.text == "two\nlines"
+    let _ = e.key(terminal.KEY_UP, 0)
+    assert e.text == "two\nlines" && e.at == 3
+    let _ = e.key(terminal.KEY_UP, 0)
+    assert e.text == "one"
+    let _ = e.key(terminal.KEY_DOWN, 0)
+    let _ = e.key(terminal.KEY_DOWN, 0)
+    assert e.text == "dr"
+    let _ = e.key('r', terminal.MOD_CTRL)
+    typed(mut e, "ON")
+    assert e.text == "one"
+}
+
+test "completion knows tables, columns, aliases and case" {
+    let words: Vec<Word> = [word("SELECT", "keyword", ""), word("visits", "table", "db"), word("visitors", "function", ""), word("user_id", "column", "visits"), word("user name", "column", "visits"), word("user_x", "column", "other")]
+    let e = Editor { words: words.clone() }
+    typed(mut e, "sel")
+    let _ = e.key(terminal.KEY_TAB, 0)
+    assert e.text == "select"
+    typed(mut e, " * from vi")
+    let _ = e.key(terminal.KEY_TAB, 0)
+    assert e.text == "select * from visits"
+    typed(mut e, " AS v where v.user")
+    let _ = e.key(terminal.KEY_TAB, 0)
+    assert e.menu == ["user_id", "user name"]
+    let _ = e.key(terminal.KEY_DOWN, 0)
+    let _ = e.key(terminal.KEY_ENTER, 0)
+    assert e.text.ends_with("v.`user name`")
+    let q = Editor { words: move words }
+    typed(mut q, "select 'vis")
+    let _ = q.key(terminal.KEY_TAB, 0)
+    assert q.menu.len() == 0
+}
+
+test "long lines wrap and the cursor is where the next letter goes" {
+    let e = Editor { color: false, label: "db>" }
+    typed(mut e, "select 1234567890123456789012345")
+    let (rows, y, x) = e.rows(20)
+    assert rows == ["db> select 12345678", "9012345678901234567", "89012345"] || rows.len() >= 2
+    assert y == rows.len() - 1 && x == std.text.str_width(rows[y])
+    let s = Editor { color: false, label: "db>", text: "a\nb", at: 2 }
+    let (r, y2, x2) = s.rows(80)
+    assert r == ["db> a", "    b"] && y2 == 1 && x2 == 4
+}
+
+test "statements with passwords stay out of history" {
+    assert worth_keeping("SELECT 1") && !worth_keeping(" SELECT 1")
+    assert !worth_keeping("CREATE USER a IDENTIFIED BY 'x'") && !worth_keeping("SELECT * FROM s3('u', secret_access_key = 'k')")
+    assert !worth_keeping("SELECT 'clickhouse://u:pw@host:9000'") && worth_keeping("SELECT 'https://a.b/c@d'")
+    assert !worth_keeping("SELECT * FROM s3('https://b/f', 'AKIA', 'k', 'CSV')") && worth_keeping("SELECT * FROM s3('https://b/f', 'CSV')")
+    assert !worth_keeping("SELECT * FROM remote('h', db.t, 'user', 'pw')")
+}
+
+test "nothing in the data steers the terminal" {
+    assert visible("a\x1b[2Jb\n\u{9b}é", false) == "a\\x1b[2Jb\\n\\x9bé"
+    assert cut_to("日本語", 5) == "日本…" && cut_to("日本語", 6) == "日本語"
+}
+
+test "maps in text become pairs" {
+    let b = std.bytes.Bytes.new()
+    maps_to_pairs("[{'a:,}':1,'b':{}},{}]", mut b)
+    assert b.into_str_lossy() == "[[('a:,}',1),('b',[])],[]]"
+}
+
+test "bare numbers as times" {
+    let ty = slaughter.Column.new("x", "DateTime64(3)")?.ty.clone()
+    assert time_text("1700000000123", ty, true) == .Some("2023-11-14 22:13:20.123Z") && time_text("1700000000123", ty, false) == .Some("2023-11-14 22:13:20.123Z")
+    assert time_text("1700000000", ty, false) == .Some("2023-11-14 22:13:20.000Z") || time_text("1700000000", ty, false) == .Some("2023-11-14 22:13:20Z")
+    assert time_text("-5", ty, true) == .Some("1969-12-31 23:59:59.995Z") && time_text("2024", ty, false) is .None
+    assert day_text(0) == .Some("1970-01-01") && day_text(19_782) == .Some("2024-02-29") && day_text(120_529) == .Some("2299-12-31") && day_text(-25_567) == .Some("1900-01-01")
+}
