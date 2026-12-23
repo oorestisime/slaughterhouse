@@ -230,7 +230,7 @@ priv fn rows_and_size(t: TableInfo) -> str {
 /// A key without the parentheses that the server puts around several columns.
 priv fn key_text(key: str) -> str {
     if key == "tuple()" { return "" }
-    if key.starts_with("(") && after_group(key, solid(key), 0) == solid(key).len() { key[1..key.len() - 1].clone() } else { key.clone() }
+    if key.starts_with("(") && key.ends_with(")") && after_group(key, solid(key), 0) == solid(key).len() { key[1..key.len() - 1].clone() } else { key.clone() }
 }
 
 /// `ReplacingMergeTree(updated)`, as the server has it. For a materialized view, of what it keeps its rows in.

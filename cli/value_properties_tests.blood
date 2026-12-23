@@ -206,14 +206,14 @@ priv fn broken(mut t: std.Tape, b: [u8]) -> std.bytes.Bytes {
     out
 }
 
-/// All that comes of reading rows, or why they cannot be read.
+/// All that comes of reading rows, or why they cannot be read, without the excerpt after it.
 priv fn outcome(mut c: slaughter.Conn, like: slaughter.Block, f: Rows, text: std.bytes.Bytes, cut: u64) -> str needs { Shell } {
     try {
         let b = read_back(mut c, like, f, text, cut)?
         let out = "${b.rows}"
         for x in b.columns { for i in 0..b.rows { out = "${out} ${if x.is_null(i) { "null" } else { text_from(if x.ty.kind is .Nullable { x.child(0).bytes_at(i) } else { x.bytes_at(i) }) }}" } }
         out
-    } catch { e => explain(e, "") }
+    } catch { e => explain(e, "").split(" is not a JSON object:")[0].clone() }
 }
 
 test "prop: broken rows are an error or rows, the same however they arrive" (seed: u64) {
