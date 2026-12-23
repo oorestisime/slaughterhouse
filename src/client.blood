@@ -27,8 +27,9 @@ pub struct Config {
     pub password: str = "",
     /// Compress results, with the server's choice of LZ4 or ZSTD, and inserts, with LZ4.
     pub compress: bool = false,
-    /// Read `JSON` columns, as text. This changes a setting on every query, which the server
-    /// refuses for users with `readonly = 1`. Inserting JSON works without it.
+    /// Read `JSON` columns, as text, and `Dynamic` ones with values of any number of types. This changes
+    /// settings on every query, which the server refuses for users with `readonly = 1`. Inserting JSON and
+    /// reading `Dynamic` columns of up to 32 types work without it.
     pub json: bool = false,
     /// Fail when the server sends or accepts nothing for this long. 0 waits forever.
     pub timeout_ms: u64 = 300_000u64,
@@ -118,7 +119,7 @@ priv fn open_conn(cfg: Config, stubborn: bool, login: bool) -> Conn needs { Dial
         timeout_ns: if cfg.timeout_ms == 0u64 { .None } else { .Some(cfg.timeout_ms * 1_000_000u64) },
         buf: std.bytes.Bytes.new(), at: 0u64, end: 0u64, other: std.bytes.Bytes.new(),
         other_at: 0u64, packed: false, tx: std.bytes.Bytes.new(), body: std.bytes.Bytes.new(),
-        scratch: lz4.CompressScratch.new(), unzstd: std.compress.zstd.DecompressScratch.new(), unzstd_out: [], compress: cfg.compress, state: .Ready, json: cfg.json, name: cfg.client_name.clone(), stubborn, give_up, idle_ns: 0u64, doubt: .None, into: [], progress: Progress {},
+        scratch: lz4.CompressScratch.new(), unzstd: std.compress.zstd.DecompressScratch.new(), unzstd_out: [], compress: cfg.compress, state: .Ready, json: cfg.json, name: cfg.client_name.clone(), stubborn, give_up, idle_ns: 0u64, doubt: .None, into: [], progress: Progress {}, totals: Block.new(), extremes: Block.new(),
         server: ServerInfo { name: "", major: 0u64, minor: 0u64, patch: 0u64, timezone: "" },
     }
     let failed: Option<Error> = try {
@@ -351,6 +352,8 @@ pub fn Conn.query_with(mut c: Conn, sql: str, opts: Options) needs { Sockets } f
     for p in opts.params { params.push((p.name.clone(), quote_param(p.value, param_is_text(sql, p)?))) }
     c.state = .Broken
     c.progress = Progress {}
+    c.totals = Block.new()
+    c.extremes = Block.new()
     c.idle_ns = 0u64
     put_uvarint(mut c.tx, 1u64)
     put_str(mut c.tx, opts.id)
@@ -370,7 +373,10 @@ pub fn Conn.query_with(mut c: Conn, sql: str, opts: Options) needs { Sockets } f
     // Quota key, distributed depth, patch, no trace, no parallel replicas.
     for _ in 0u64..7u64 { c.tx.push_byte(0u8) }
     // Flag 0 lets servers from before this setting ignore it.
-    if c.json { put_pair(mut c.tx, "output_format_native_write_json_as_string", 0u64, "1") }
+    if c.json {
+        put_pair(mut c.tx, "output_format_native_write_json_as_string", 0u64, "1")
+        put_pair(mut c.tx, "output_format_native_use_flattened_dynamic_and_json_serialization", 0u64, "1")
+    }
     for s in opts.settings { put_pair(mut c.tx, s.name, 1u64, s.value) }
     c.doubt = if opts.settings.len() > 0u64 { .Settings } else if c.json { .Json } else { .None }
     put_str(mut c.tx, "")
@@ -524,8 +530,12 @@ priv fn read_packet(mut c: Conn, mut b: Block) -> u64 needs { Sockets } fails { 
             let _ = read_uvarint(mut c)?
             let _ = read_u8(mut c)?
         }
-        // Totals and extremes, then server logs and profile events, which are never compressed.
-        7u64 | 8u64 => { let skip: Block = Block.new(); read_block(mut c, mut skip, true)? }
+        7u64 | 8u64 => {
+            let extra: Block = Block.new()
+            read_block(mut c, mut extra, true)?
+            if packet == 7u64 { c.totals = move extra } else { c.extremes = move extra }
+        }
+        // Server logs and profile events, which are never compressed.
         10u64 | 14u64 => { let skip: Block = Block.new(); read_block(mut c, mut skip, false)? }
         11u64 => { let _ = read_str(mut c)?; let _ = read_str(mut c)? }
         _ => fail Error.Unsupported("server packet ${packet}"),
@@ -589,20 +599,79 @@ priv fn read_block(mut c: Conn, mut b: Block, may_pack: bool) needs { Sockets } 
             if i < b.columns.len() { b.columns[i] = move fresh } else { b.columns.push(move fresh) }
         }
         if rows > 0u64 {
-            read_state(mut c, b.columns[i].ty)?
+            read_state(mut c, mut b.columns[i], 0u64)?
             read_column(mut c, mut b.columns[i], rows)?
         }
     }
     if packed { set_packed(mut c, false)? }
 }
 
-/// Every dictionary and JSON column in the tree puts a version number ahead of the column's data.
-priv fn read_state(mut c: Conn, ty: Type) needs { Sockets } fails { Error } {
-    if ty.kind is .LowCardinality && read_u64(mut c)? != 1u64 { fail Error.Unsupported("dictionary version") }
-    if ty.name == "JSON" && read_u64(mut c)? != 1u64 {
+/// Every dictionary, JSON and variant column in the tree puts a version number ahead of the column's data.
+priv fn read_state(mut c: Conn, mut col: Column, depth: u64) needs { Sockets } fails { Error } {
+    // One `Dynamic` can hold another, so the depth of a type is no limit.
+    if depth > 2u64 * MAX_TYPE_DEPTH { fail Error.Unsupported("values are nested too deeply") }
+    if col.ty.kind is .LowCardinality && read_u64(mut c)? != 1u64 { fail Error.Unsupported("dictionary version") }
+    if col.ty.kind is .Variant {
+        col.key_width = 1u64
+        col.null_key = 255u64
+        let flat: bool = col.ty.name == "Dynamic" && read_dynamic(mut c, mut col)?
+        if !flat && read_u64(mut c)? != 0u64 { fail Error.Unsupported("variant layout") }
+    }
+    if col.ty.name == "JSON" && read_u64(mut c)? != 1u64 {
         fail Error.Unsupported("a JSON column needs `json: true` in the Config, or a cast in the query, as in x::String")
     }
-    for k in ty.kids { read_state(mut c, k)? }
+    for i in 0u64..col.kids.len() { read_state(mut c, mut col.kids[i], depth + 1u64)? }
+}
+
+/// Gives a `Dynamic` column a child for each type that it has in this block. True if the server took the
+/// setting for a list of all of them; otherwise the column is a `Variant` from here on.
+priv fn read_dynamic(mut c: Conn, mut col: Column) -> bool needs { Sockets } fails { Error } {
+    let version: u64 = read_u64(mut c)?
+    let flat: bool = version == 3u64
+    if !flat && version != 1u64 { fail Error.Unsupported("dynamic version") }
+    // How many types there may be, which older servers needed.
+    if !flat { let _ = read_uvarint(mut c)? }
+    let count: u64 = read_uvarint(mut c)?
+    if count > if flat { 65_535u64 } else { 254u64 } { fail Error.Protocol("a Dynamic column claims ${count} types") }
+    let names: Vec<str> = []
+    for _ in 0u64..count { names.push(read_str(mut c)?) }
+    if flat {
+        col.key_width = if count < 256u64 { 1u64 } else { 2u64 }
+        col.null_key = count
+    } else {
+        // Not in the list, but there in its place: a variant has its types in order.
+        let at: u64 = 0u64
+        while at < names.len() && names[at] < SHARED { at = at + 1u64 }
+        names.insert(at, SHARED.clone()) ?? ()
+    }
+    for i in 0u64..names.len() {
+        if i < col.kids.len() && col.kids[i].ty.text == names[i] { continue }
+        let kid: Column = Column.new("", names[i])?
+        if i < col.kids.len() {
+            col.ty.kids[i] = kid.ty.clone()
+            col.kids[i] = move kid
+        } else {
+            col.ty.kids.push(kid.ty.clone())
+            col.kids.push(move kid)
+        }
+    }
+    col.ty.kids.truncate(names.len())
+    col.kids.truncate(names.len())
+    flat
+}
+
+/// Finds the place of each row of a `Variant` column in its children, and returns how many rows each has.
+priv fn place_rows(mut col: Column) -> Vec<u64> fails { Error } {
+    let sizes: Vec<u64> = []
+    for _ in 0u64..col.kids.len() { sizes.push(0u64) }
+    for i in 0u64..col.rows {
+        let k: u64 = col.key_at(i)
+        if k == col.null_key { col.spans.push(std.u64.MAX); continue }
+        if k >= sizes.len() { fail Error.Protocol("variant out of range") }
+        col.spans.push((k << 32u64) | sizes[k])
+        sizes[k] = sizes[k] + 1u64
+    }
+    sizes
 }
 
 priv fn read_column(mut c: Conn, mut col: Column, rows: u64) needs { Sockets } fails { Error } {
@@ -636,6 +705,16 @@ priv fn read_column(mut c: Conn, mut col: Column, rows: u64) needs { Sockets } f
             if read_u64(mut c)? != rows { fail Error.Protocol("dictionary key count mismatch") }
             read_exact(mut c, mut col.data, rows * col.key_width)?
             if max_key(col) >= size { fail Error.Protocol("dictionary key out of range") }
+        }
+        .Variant => {
+            read_exact(mut c, mut col.data, rows * col.key_width)?
+            let sizes: Vec<u64> = place_rows(mut col)?
+            for i in 0u64..sizes.len() {
+                if sizes[i] > 0u64 && col.kids[i].ty.name == SHARED {
+                    fail Error.Unsupported("a Dynamic column with values of so many types needs `json: true` in the Config, or a cast in the query, as in x::String")
+                }
+                read_column(mut c, mut col.kids[i], sizes[i])?
+            }
         }
     }
 }

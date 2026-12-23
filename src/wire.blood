@@ -76,6 +76,10 @@ pub linear struct Conn {
     priv into: Vec<(str, str)>,
     /// How far the running query is, as of the last `next` or `step`.
     pub progress: Progress,
+    /// What `WITH TOTALS` and the setting `extremes` add to the last query: a row of totals, and two with the lowest and
+    /// the highest value of each column. Complete at the end of the result; without rows if there are none.
+    pub totals: Block,
+    pub extremes: Block,
     pub server: ServerInfo,
 }
 

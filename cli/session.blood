@@ -127,7 +127,7 @@ pub fn Session.wake(mut s: Session) needs { slaughter.Dial, std.sys.Stdio } fail
 
 /// Whether the server refused the setting for reading JSON columns.
 pub fn json_refused(e: slaughter.Error) -> bool {
-    match e { .Server { code, message, .. } => code == 164 && message.contains("output_format_native_write_json_as_string"), _ => false }
+    match e { .Server { code, message, .. } => code == 164 && (message.contains("output_format_native_write_json_as_string") || message.contains("output_format_native_use_flattened_dynamic_and_json_serialization")), _ => false }
 }
 
 /// Starts a query. A `readonly` user may not change settings, not even the one for reading JSON
@@ -249,6 +249,10 @@ pub fn Session.run(mut s: Session, st: Statement, format: Option<Format>, look: 
             fail e
         } }
     }
+    if !alone && !w.stopping && !p.full() {
+        p.extra(s.conn.totals, true, zone, mut out)?
+        p.extra(s.conn.extremes, false, zone, mut out)?
+    }
     p.end(mut out)
     if f is .Compact {
         let insert = s.conn.progress.written_rows > 0 || ps.len() > 0 && word_is(sql, ps[0], "INSERT")
@@ -273,7 +277,7 @@ pub struct Look { tty: bool, color: bool, width: u64 }
 /// An error as a person wants to read it. For a syntax error, also the line it is in.
 pub fn explain(e: slaughter.Error, sql: str) -> str {
     match e {
-        .Unsupported(why) if why.contains("`json: true`") => "This user may not change settings, and reading JSON columns takes one. Cast them in the query, as in x::String",
+        .Unsupported(why) if why.contains("`json: true`") => "This user may not change settings, and reading this column takes one. Cast it in the query, as in x::String",
         .Io(why) | .Protocol(why) | .Unsupported(why) | .Usage(why) => visible(why, true),
         .Server { code, message, .. } => {
             let m = message.replace("DB::Exception: ", "")

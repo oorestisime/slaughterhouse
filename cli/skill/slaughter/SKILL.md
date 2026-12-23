@@ -38,7 +38,7 @@ Both are saved connections. Exit code 1 means that something differs, 2 that it 
 slaughter prod --agent claude "SELECT city, count() FROM visits WHERE time > now() - INTERVAL 1 DAY GROUP BY city ORDER BY 2 DESC"
 ```
 
-The first line has names and types, and the last line, after `#`, says how many rows there are and how much was read. It also says so if rows, columns or parts of values were left out: do not count or add up what you see then, but let ClickHouse do that. `--rows 500` shows more. A `FORMAT` in the query turns all of this off and prints everything, so keep that for files.
+The first line has names and types, and the last line, after `#`, says how many rows there are and how much was read. It also says so if rows, columns or parts of values were left out: do not count or add up what you see then, but let ClickHouse do that. With `WITH TOTALS`, the line `# totals:` has the totals of all rows, in the same columns; it is not a row. `--rows 500` shows more. A `FORMAT` in the query turns all of this off and prints everything, so keep that for files.
 
 - Let the server do the work: `count()`, `GROUP BY`, `quantile(0.95)(ms)`, `topK(10)(url)`. Name the columns you need rather than `*`.
 - If the last line says that far more was read than you need, look at the sort key again.
