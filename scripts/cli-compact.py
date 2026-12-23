@@ -133,7 +133,9 @@ agent(f"DROP TABLE {TABLE}")
 code, out, err = run(["--agent", "a", "SELECT nope"])
 check("an error", code == 1 and out == b"" and "nope" in err, (out, err))
 code, out, err = run(["--agent", "a", "SELECT number, throwIf(number = 50) AS x FROM numbers(1000) SETTINGS max_block_size = 10"])
-check("an error after some rows", code == 1 and out.endswith(b"\n# Failed after 50 rows; the result is not complete.\n") and "code 395" in err, (out[-200:], err))
+# How many come before the error is up to the server.
+rows = out.count(b"\n") - 2
+check("an error after some rows", code == 1 and 0 < rows <= 50 and out.endswith(b"\n# Failed after %d rows; the result is not complete.\n" % rows) and "code 395" in err, (out[-200:], err))
 code, out, err = run(["--agent", "a", "SELECT 1 AS a; SELECT nope; SELECT 2"])
 check("an error in the second", code == 1 and out.startswith(b"a UInt8\n1\n# 1 row") and out.count(b"\n") == 3, out)
 p = subprocess.Popen(OURS + ["--agent", "a", "SELECT number FROM numbers(3000)", "--rows", "0"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV)

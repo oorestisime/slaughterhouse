@@ -5,7 +5,7 @@ import atexit, os, subprocess, sys
 
 PORT = sys.argv[1] if len(sys.argv) > 1 else "9000"
 OURS = [os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + "/bin/slaughter", "--port", PORT]
-THEIRS = ["clickhouse", "client", "--port", PORT, "--enable_json_type", "1", "-q"]
+THEIRS = ["clickhouse", "client", "--port", PORT, "-q"]
 
 def theirs(sql):
     r = subprocess.run(THEIRS + [sql], capture_output=True)
