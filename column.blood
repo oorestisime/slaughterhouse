@@ -168,8 +168,62 @@ pub fn Column.end_row(mut c: Column) {
 /// Runs `f` on a child column, to append to it.
 pub fn Column.child_mut(mut c: Column, i: u64, f: |mut Column| -> ()) { f(mut c.kids[i]) }
 
-/// Checks that every part of the column agrees on how many rows it holds.
+/// Checks that every part of the column agrees on how many rows it holds, and that the server could
+/// read back every value.
 priv fn check_column(c: Column, rows: u64) fails { Error } {
+    check_shape(c, rows)?
+    check_values(c, rows, [])?
+}
+
+/// ClickHouse stores enum values that are not in the list, and decimals with too many digits, as
+/// they come. `nulls` has the flags of rows to skip, or nothing.
+priv fn check_values(c: Column, rows: u64, nulls: [u8]) fails { Error } {
+    match c.ty.kind {
+        .Nullable => check_values(c.kids[0u64], rows, c.data.view_of())?,
+        .Tuple => for k in c.kids { check_values(k, rows, nulls)? },
+        .Array => check_values(c.kids[0u64], c.kids[0u64].rows, [])?,
+        .Fixed => {
+            let known: Vec<bool> = []
+            let most: Vec<u64> = []
+            match c.ty.name {
+                "Enum8" | "Enum16" => known = enum_values(c.ty),
+                "Decimal" => most = most_digits(c.ty),
+                _ => return,
+            }
+            for i in 0u64..rows {
+                if nulls.len() > 0u64 && nulls[i] != 0u8 { continue }
+                let ok: bool = if known.len() > 0u64 { known[limb(c, i, 0u64, c.ty.width)] } else { in_digits(c, i, most) }
+                if !ok { fail Error.Usage("column ${c.name} ${c.ty.text} cannot hold the value in row ${i}") }
+            }
+        }
+        .String | .LowCardinality => {}
+    }
+}
+
+/// `size` bytes of value `i`, as an unsigned number.
+priv fn limb(c: Column, i: u64, part: u64, size: u64) -> u64 {
+    let at: u64 = i * c.ty.width + part * size
+    let data: [u8] = c.data.view_of()
+    let n: u64 = 0u64
+    for k in 0u64..size { n = n * 256u64 + data[at + size - 1u64 - k].to_u64() }
+    n
+}
+
+/// Whether decimal `i` is at most `most`, which is in 32-bit limbs, lowest first.
+priv fn in_digits(c: Column, i: u64, most: [u64]) -> bool {
+    let top: u64 = most.len() - 1u64
+    // Flipping the bits of a negative number gives its size less one.
+    let minus: bool = limb(c, i, top, 4u64) >= 0x8000_0000u64
+    for k in 0u64..most.len() {
+        let part: u64 = limb(c, i, top - k, 4u64)
+        if minus { part = 0xffff_ffffu64 - part }
+        if part != most[top - k] { return part < most[top - k] }
+    }
+    !minus
+}
+
+/// Checks that every part of the column agrees on how many rows it holds.
+priv fn check_shape(c: Column, rows: u64) fails { Error } {
     let bad: str = ""
     if c.rows != rows { bad = "has ${c.rows} rows, expected ${rows}" }
     let want: u64 = match c.ty.kind {
@@ -183,8 +237,8 @@ priv fn check_column(c: Column, rows: u64) fails { Error } {
     if c.ty.kind is .String && c.spans.len() != rows { bad = "holds values of the wrong type" }
     if bad.len() > 0u64 { fail Error.Usage("column ${c.name} ${c.ty.text} ${bad}") }
     match c.ty.kind {
-        .Nullable => check_column(c.kids[0u64], rows)?,
-        .Tuple => for k in c.kids { check_column(k, rows)? },
+        .Nullable => check_shape(c.kids[0u64], rows)?,
+        .Tuple => for k in c.kids { check_shape(k, rows)? },
         .Array => {
             let prev: u64 = 0u64
             for i in 0u64..rows {
@@ -192,14 +246,14 @@ priv fn check_column(c: Column, rows: u64) fails { Error } {
                 if end < prev { fail Error.Usage("column ${c.name} array offsets go backwards") }
                 prev = end
             }
-            check_column(c.kids[0u64], prev)?
+            check_shape(c.kids[0u64], prev)?
         }
         .LowCardinality => {
             let size: u64 = c.kids[0u64].rows
             for i in 0u64..rows {
                 if c.key_at(i) >= size { fail Error.Usage("column ${c.name} key is outside its dictionary") }
             }
-            check_column(c.kids[0u64], size)?
+            check_shape(c.kids[0u64], size)?
         }
         .Fixed | .String => {}
     }

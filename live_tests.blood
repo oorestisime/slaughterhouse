@@ -536,3 +536,60 @@ test "live: results in ZSTD, which newer servers prefer" {
         assert got.len() == 300_000u64 && got[299_999u64].v == 299_999u64
     }
 }
+
+@derive(slaughter.Row)
+priv struct Limits { e: i8, w: Option<i16>, d: i32, l: Vec<i64>, s: i64 }
+
+test "live: values a column cannot hold are refused" {
+    provide { std.sys.Host } {
+        let c: Conn = local(false)?
+        defer c.close()
+        c.exec("CREATE OR REPLACE TABLE live_limits (e Enum8('a = 9, \\'(' = 1, 'low' = -128), w Nullable(Enum16('x' = -300, 'y' = 1000)), d Decimal(3, 1), l Array(Decimal(18, 2)), s SimpleAggregateFunction(max, Decimal(10, 0))) ENGINE = Memory")?
+        let most: i64 = 999_999_999_999_999_999i64
+        let good: Vec<Limits> = [
+            Limits { e: 1i8, w: .Some(-300i16), d: 999i32, l: [most, -most], s: 9_999_999_999i64 },
+            Limits { e: -128i8, w: .None, d: -999i32, l: [], s: -9_999_999_999i64 },
+        ]
+        c.insert_rows<Limits>("live_limits", good)?
+        let bad: Vec<Limits> = [
+            Limits { e: 9i8, w: .None, d: 0i32, l: [], s: 0i64 },
+            Limits { e: 0i8, w: .None, d: 0i32, l: [], s: 0i64 },
+            Limits { e: 1i8, w: .Some(300i16), d: 0i32, l: [], s: 0i64 },
+            Limits { e: 1i8, w: .None, d: 1000i32, l: [], s: 0i64 },
+            Limits { e: 1i8, w: .None, d: -1000i32, l: [], s: 0i64 },
+            Limits { e: 1i8, w: .None, d: 0i32, l: [0i64, most + 1i64], s: 0i64 },
+            Limits { e: 1i8, w: .None, d: 0i32, l: [-most - 1i64], s: 0i64 },
+            Limits { e: 1i8, w: .None, d: 0i32, l: [], s: 10_000_000_000i64 },
+        ]
+        for i in 0u64..bad.len() {
+            let why: str = try { c.insert_rows<Limits>("live_limits", bad[i..i + 1u64])?; "" } catch { e => std.text.show(e) }
+            assert why.contains("cannot hold the value")
+        }
+        let n: Vec<Name> = c.rows<Name>("SELECT toString(groupArray((e, w, d, l, s))) AS name FROM live_limits")?
+        assert n[0u64].name.contains("-99.9") && n[0u64].name.contains("9999999999999999.99")
+        assert c.rows<One>("SELECT count() AS v FROM live_limits")?[0u64].v == 2u64
+        // The server's own values, up to the widest, pass through.
+        let b: Block = Block.new()
+        c.exec("CREATE OR REPLACE TABLE live_wide (a Decimal(38, 3), b Decimal(76, 0), n Nullable(Enum8('x' = 1))) ENGINE = Memory")?
+        c.exec("INSERT INTO live_wide SELECT toDecimal128('-99999999999999999999999999999999999.999', 3), toDecimal256(repeat('9', 76), 0), NULL")?
+        c.query("SELECT * FROM live_wide")?
+        while c.next(mut b)? { if b.rows > 0u64 { for col in b.columns { check_column(col, b.rows)? } } }
+        c.exec("DROP TABLE live_wide")?
+        c.exec("DROP TABLE live_limits")?
+    }
+}
+
+@derive(slaughter.Row)
+priv struct Twice { v: Option<Option<str>> }
+
+test "live: a null inside a value is not taken for a null" {
+    provide { std.sys.Host } {
+        let c: Conn = local(false)?
+        defer c.close()
+        c.exec("CREATE OR REPLACE TABLE live_twice (v LowCardinality(Nullable(String))) ENGINE = Memory")?
+        assert try { c.insert_rows<Twice>("live_twice", [Twice { v: .Some(.None) }])?; false } catch { e => e is .Usage(_) }
+        c.insert_rows<Twice>("live_twice", [Twice { v: .None }, Twice { v: .Some(.Some("")) }])?
+        assert c.rows<One>("SELECT countIf(v = '') * 10 + countIf(isNull(v)) AS v FROM live_twice")?[0u64].v == 11u64
+        c.exec("DROP TABLE live_twice")?
+    }
+}

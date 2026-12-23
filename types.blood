@@ -148,3 +148,50 @@ priv fn parse_type(text: str, depth: u64) -> Type fails { Error } {
     if width == 0u64 { fail Error.Unsupported("column type ${text}; cast it in the query, as in x::String") }
     Type { kind: .Fixed, width, text: text.clone(), name: name.clone(), nullable: false, kids: [] }
 }
+
+/// The arguments of a type without children, looking through `SimpleAggregateFunction`.
+priv fn leaf_args(ty: Type) -> Vec<str> {
+    let text: str = ty.text.clone()
+    while true {
+        let open: u64 = 0u64
+        while open < text.len() && text.byte(open) != '(' { open = open + 1u64 }
+        if open == text.len() { return [] }
+        let args: Vec<str> = split_args(text[open + 1u64..text.len() - 1u64])
+        if text[0u64..open] != "SimpleAggregateFunction" || args.len() != 2u64 { return args }
+        text = args[1u64].clone()
+    }
+    []
+}
+
+/// For every bit pattern of an enum, whether the type lists it.
+priv fn enum_values(ty: Type) -> Vec<bool> {
+    let size: u64 = if ty.width == 1u64 { 256u64 } else { 65_536u64 }
+    let out: Vec<bool> = []
+    for _ in 0u64..size { out.push(false) }
+    for a in leaf_args(ty) {
+        // `'name' = -5`, where the name can hold anything.
+        let at: u64 = a.len()
+        while at > 0u64 && a.byte(at - 1u64) != '=' { at = at - 1u64 }
+        let n: str = a[at..a.len()].trim()
+        let minus: bool = n.starts_with("-")
+        let v: u64 = std.num.parse_u64(n[if minus { 1u64 } else { 0u64 }..n.len()]) ?? size
+        if v < size { out[if minus && v > 0u64 { size - v } else { v }] = true }
+    }
+    out
+}
+
+/// The highest number a `Decimal` has digits for, in 32-bit limbs, lowest first.
+priv fn most_digits(ty: Type) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for _ in 0u64..ty.width / 4u64 { out.push(0u64) }
+    let args: Vec<str> = leaf_args(ty)
+    for _ in 0u64..std.num.parse_u64(args[0u64]) ?? 0u64 {
+        let carry: u64 = 9u64
+        for i in 0u64..out.len() {
+            let n: u64 = out[i] * 10u64 + carry
+            out[i] = n % 0x1_0000_0000u64
+            carry = n / 0x1_0000_0000u64
+        }
+    }
+    out
+}

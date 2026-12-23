@@ -91,7 +91,9 @@ c.insert_rows<Visit>("visits", [
 ])?
 ```
 
-Columns without a field get their default. For the fastest inserts, fill the columns yourself:
+Columns without a field get their default. Rows go out in blocks of 65,536, so if a large insert fails partway, earlier blocks may already be stored. Check before you retry it.
+
+For the fastest inserts, fill the columns yourself:
 
 ```rust
 let b = slaughter.Block.new()
@@ -103,7 +105,7 @@ c.send(b)?
 c.finish()?
 ```
 
-Call `send` once per block, then `finish`. `send` refuses a block whose names, types or row counts don't match the table, before anything goes out.
+Call `send` once per block, then `finish`. `send` refuses a block whose names, types, row counts or values don't fit the table, before any of it goes out.
 
 ### Share connections
 
@@ -206,7 +208,7 @@ TLS 1.3, with the certificate always checked against `host`. Set `ca_pem` to tru
 | Error | Meaning | Connection |
 |---|---|---|
 | `Server` | ClickHouse refused the query, with its code and message | Usually still good: ask `c.ready()` |
-| `Usage` | A mistake in the calling code, such as a field of the wrong type | Still good |
+| `Usage` | A mistake in the calling code, such as a field of the wrong type | Still good, unless `insert_rows` had already sent rows: ask `c.ready()` |
 | `Io`, `Protocol` | The network failed, or the server sent nonsense | Close it |
 | `Unsupported` | A type or feature we can't read | Close it |
 

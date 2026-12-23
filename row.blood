@@ -286,7 +286,10 @@ impl<T: Cell> Cell for Option<T> {
             }
             .LowCardinality if c.ty.nullable => {
                 if !(c.ty.kids[0u64].kind is .String) { fail Error.Unsupported("inserting into ${c.ty.text}") }
-                if v is .Some(x) { T.put(x, mut c)? } else {
+                if v is .Some(x) {
+                    T.put(x, mut c)?
+                    if c.key_at(c.rows - 1u64) == 0u64 { fail Error.Usage("column ${c.name} ${c.ty.text} has one kind of null, not two") }
+                } else {
                     if c.kids[0u64].rows == 0u64 { c.kids[0u64].push_str("") }
                     c.data.push_u32_le(0u32)
                     c.rows = c.rows + 1u64
