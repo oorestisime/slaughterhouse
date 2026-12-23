@@ -396,7 +396,9 @@ pub fn Conn.step(mut c: Conn, mut b: Block, wait_ms: u64) -> Step needs { Socket
     must_be(c, .Reading)?
     c.state = .Broken
     let since: u64 = std.sys.Clock.now()
-    let arrived: bool = has_arrived(mut c, wait_ms)?
+    // No longer than what is left of the timeout.
+    let wait_ns: u64 = std.num.min<u64>(wait_ms * 1_000_000u64, (c.timeout_ns ?? std.u64.MAX) - c.idle_ns)
+    let arrived: bool = has_arrived(mut c, wait_ns)?
     c.idle_ns = if arrived { 0u64 } else { c.idle_ns + (std.sys.Clock.now() - since) }
     if c.timeout_ns is .Some(ns) { if c.idle_ns >= ns { fail Error.Io("timed out waiting for the server") } }
     let packet: u64 = if arrived { read_packet(mut c, mut b)? } else { 0u64 }

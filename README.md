@@ -83,7 +83,7 @@ while c.next(mut b)? {
 ```
 
 `b.decode<Visit>()` turns one block into structs. `c.cancel()` stops a query early. To show progress or stop a query that has no rows yet, read with
-`c.step(mut b, 100)`, which comes back at least every 100 ms, and look at `c.progress`.
+`c.step(mut b, 100)`, which waits 100 ms at most for the next packet to begin, and look at `c.progress`.
 
 ### Insert
 

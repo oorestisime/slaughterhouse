@@ -87,6 +87,12 @@ test "live: steps that bring nothing add up to the timeout" {
         let b: Block = Block.new()
         c.query("SELECT sleep(1) SETTINGS interactive_delay = 10000000")?
         let steps: u64 = 0u64
+        // One long step is cut short as well.
+        let d: Conn = Conn.open(Config { port: 19_000u16, timeout_ms: 50u64 })?
+        defer d.close()
+        d.query("SELECT sleep(0.5) SETTINGS interactive_delay = 10000000")?
+        let end: bool = try { while !(d.step(mut b, 5_000u64)? is .End) {}; true } catch { _ => false }
+        assert !end
         let why: str = try { while !(c.step(mut b, 10u64)? is .End) { steps = steps + 1u64 }; "" } catch { e => std.text.show(e) }
         assert why.contains("timed out") && steps < 20u64
     }
