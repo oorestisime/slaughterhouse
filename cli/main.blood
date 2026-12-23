@@ -1,7 +1,7 @@
 /// `slaughter`: queries, inserts and a live view of a ClickHouse server, from the terminal.
 namespace terminal_client
 
-pub const VERSION: str = "slaughter 0.5.0"
+pub const VERSION: str = "slaughter 0.6.0"
 
 /// A small ClickHouse client: runs SQL, opens a prompt without any, `slaughter schema` shows tables and columns, `slaughter diff` compares two servers, and `slaughter top` watches the server.
 @derive(cli.Command)
