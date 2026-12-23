@@ -1,6 +1,6 @@
 # slaughter
 
-A small ClickHouse client for the terminal: queries, inserts from files and pipes, a prompt with completion, tables and columns at a glance, and a live view of what the server is doing. One file of 3 MB, ready in a millisecond.
+A small ClickHouse client for the terminal: queries, inserts from files and pipes, a prompt with completion, tables and columns at a glance, and a live view of what the server is doing. One file of a little over 3 MB, ready in a millisecond. [AI agents](#ai-agents) can use it safely too.
 
 <div align="center"><img src="../docs/prompt.png" alt="The slaughter prompt: a dripping red logo, a coloured query with its result, an error that names the right column, and a list of columns to complete." width="820"></div>
 
@@ -112,7 +112,7 @@ slaughter < schema.sql                               # several statements
 
 Formats: `table`, `vertical`, `csv`, `csvwithnames`, `tsv`, `tsvwithnames`, `json`, `jsonl`, `markdown`, `compact`, `null`. `FORMAT CSV` in the query works as well.
 
-### Short output for AI agents
+### Short results
 
 ```console
 $ slaughter --agent claude "SELECT id, city, note FROM visits"
@@ -151,6 +151,21 @@ It tells CSV, TSV and JSON apart by itself, and notices a first line with column
 ## Prompt
 
 `slaughter` without SQL opens a prompt. Tab completes tables, columns, functions and keywords, `\d` and `\d visits` show [tables and columns](#tables-and-columns), Ctrl-R searches history, brackets and quotes left open start a new line, and Ctrl-C stops the running query. History is in `~/.local/state/slaughter/history`; a line that starts with a space, or looks like it has a password or key in it, is not kept.
+
+## AI agents
+
+An agent that can run commands can use `slaughter` as it is. Four things make that safe and cheap:
+
+- **A saved connection** with `read_only` and limits decides [what it may do](#saved-connections), and keeps the password out of its sight.
+- **`--agent claude`**, or `SLAUGHTER_AGENT=claude`, keeps [results short](#short-results), so that they fit in its context.
+- **`slaughter schema`** tells it [all about the tables](#tables-and-columns) in one go.
+- **`slaughter top --filter agents`** shows you [what agents are running](#watch-the-server).
+
+A [skill](skill/slaughter/SKILL.md) teaches it the rest. For Claude Code:
+
+```sh
+mkdir -p ~/.claude/skills && cp -r cli/skill/slaughter ~/.claude/skills/
+```
 
 ## Watch the server
 
