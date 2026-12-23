@@ -1,0 +1,79 @@
+namespace terminal_client
+
+priv fn strings(name: str, rows: Vec<str>) -> slaughter.Block fails { slaughter.Error } {
+    let c = slaughter.Column.new(name, "String")?
+    for s in rows { c.push_str(s) }
+    slaughter.Block { rows: rows.len(), columns: [move c] }
+}
+
+priv fn compact(b: slaughter.Block, max: u64) -> (str, Printer) needs { std.sys.Fs } fails { slaughter.Error } {
+    let p = Printer { format: .Compact, tty: false, color: false, width: 0, short: Short { max } }
+    let out = std.bytes.Bytes.new()
+    p.block(b, "UTC", mut out)?
+    p.end(mut out)
+    (out.into_str_lossy(), move p)
+}
+
+test "a value ends at a character, whatever its bytes" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("é".repeat(100))
+    assert short_end(raw.view_of(), 10) == (20, 90)
+    // Not when the mark would be longer than what it stands for.
+    assert short_end(raw.view_of(), 80) == (200, 0) && short_end(raw.view_of(), 79) == (158, 21)
+    raw.clear()
+    for _ in 0..100 { raw.push_byte(0x80) }
+    assert short_end(raw.view_of(), 10) == (10, 90)
+}
+
+test "one line per row, and none of them reads like the last line" {
+    provide { std.sys.Host } {
+        let (text, _) = compact(strings("# a\tb", ["# x", "#x", "a\nb\\", "\x1b[31m", ""])?, 100)?
+        assert text == "\\x23 a\\tb String\n\\x23 x\n#x\na\\nb\\\\\n\\x1b[31m\n\n"
+    }
+}
+
+test "long values are cut, and rows stop at the limit or the size" {
+    provide { std.sys.Host } {
+        let long = "x".repeat(1434)
+        let (one, p) = compact(strings("s", [long.clone()])?, 100)?
+        assert one == "s String\n${"x".repeat(200)}…(+1234 chars)\n" && p.cut && !p.full()
+        let (two, q) = compact(strings("s", ["a", "b", "c"])?, 2)?
+        assert two == "s String\na\nb\n" && q.full() && !q.short.heavy
+        let (_, exact) = compact(strings("s", ["a", "b"])?, 2)?
+        assert !exact.full()
+        let rows: Vec<str> = []
+        for _ in 0..500 { rows.push(long.clone()) }
+        let (many, h) = compact(strings("s", rows)?, std.u64.MAX)?
+        assert h.full() && h.short.heavy && many.len() <= SHORT_SIZE && many.len() > SHORT_SIZE - 300
+    }
+}
+
+test "wide results lose columns, and a first row that is too long loses more of its values" {
+    provide { std.sys.Host } {
+        let b = slaughter.Block { rows: 2, columns: [] }
+        for i in 0..1000 {
+            let c = slaughter.Column.new("c${i}", "String")?
+            c.push_str("y".repeat(5000))
+            c.push_str("z")
+            b.columns.push(move c)
+        }
+        let (text, p) = compact(b, 100)?
+        assert p.rows > 0 && p.short.cols < 1000 && p.short.cols > 500 && text.len() < SHORT_SIZE + 1000
+        assert p.foot(3, false, false, slaughter.Progress {}).contains("Only the first ${p.short.cols} of 1000 columns fit")
+    }
+}
+
+test "the last line says what there is and what is missing" {
+    let p = Printer { format: .Compact, tty: false, color: false, width: 0, names: ["a"], rows: 3, short: Short { cols: 1 } }
+    let read = slaughter.Progress { rows: 1_200_000, bytes: 100_663_296, written_rows: 5 }
+    assert p.foot(12, false, false, read) == "# 3 rows in 12 ms, read 1.2M rows (96.0 MiB)\n"
+    assert p.foot(12, true, false, slaughter.Progress {}) == "# Stopped after 12 ms, with 3 rows; the result is not complete.\n"
+    p.cut = true
+    assert p.foot(12, false, false, slaughter.Progress {}) == "# 3 rows in 12 ms. Long values are cut; FORMAT Vertical shows them whole.\n"
+    p.cut = false
+    p.short.more = true
+    assert p.foot(12, false, false, read) == "# The first 3 rows; there are more. Use LIMIT, group the rows, or -f csvwithnames > file for all of them.\n"
+    p.names = []
+    assert p.foot(12, false, true, slaughter.Progress { written_rows: 5 }) == "# 5 rows inserted in 12 ms\n"
+    assert p.foot(12, false, false, slaughter.Progress {}) == "# Done in 12 ms\n"
+}

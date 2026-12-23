@@ -541,7 +541,7 @@ pub fn run_prompt(mut s: Session, format: Option<Format>, look: Look) needs { Sh
             } else {
                 match (try s.run(st, format, view, .Some(signals))) {
                     .Ok(o) => {
-                        std.sys.Stdio.eprintln(o.summary(t.elapsed_ms(), look.color))
+                        if !o.said { std.sys.Stdio.eprintln(o.summary(t.elapsed_ms(), look.color)) }
                         // Ctrl-C is for everything that was still to run.
                         if o.stopped { break }
                         .None

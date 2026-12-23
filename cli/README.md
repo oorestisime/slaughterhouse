@@ -43,7 +43,21 @@ slaughter --param city=Athens "SELECT count() FROM visits WHERE city = {city:Str
 slaughter < schema.sql                               # several statements
 ```
 
-Formats: `table`, `vertical`, `csv`, `csvwithnames`, `tsv`, `tsvwithnames`, `json`, `jsonl`, `markdown`, `null`. `FORMAT CSV` in the query works as well.
+Formats: `table`, `vertical`, `csv`, `csvwithnames`, `tsv`, `tsvwithnames`, `json`, `jsonl`, `markdown`, `compact`, `null`. `FORMAT CSV` in the query works as well.
+
+### Short output for AI agents
+
+```console
+$ slaughter --agent claude "SELECT id, city, note FROM visits"
+id UInt64	city LowCardinality(String)	note Nullable(String)
+1	Athens	\N
+2	Berlin	Asked for a table by the window, then for…(+1234 chars)
+# 2 rows in 3 ms, read 2 rows (1.4 KiB). Long values are cut; FORMAT Vertical shows them whole.
+```
+
+With `--agent NAME` or `SLAUGHTER_AGENT`, results are `compact` unless you name another format; `-f compact` gives the same to anyone. No result is much over 30 KB, whatever the query: it stops after 100 rows, or `--rows N` with 0 for no limit, cuts values at about 200 characters, and leaves out columns when there are hundreds. The last line begins with `# ` and says what is missing. If it is not there, the result is not complete.
+
+Values are escaped as in TSV. Control characters are written like `\x1b`, bytes that are not UTF-8 become `�`, and a row that begins with `# ` starts with `\x23` instead, so only the last line looks like the last line.
 
 ### Parquet, Arrow, ORC and Avro
 
@@ -114,12 +128,13 @@ GRANT SELECT ON system.events TO watcher;      -- queries a second
 - `WITH TOTALS` and `extremes` give the rows without the totals or extremes; `WITH ROLLUP` has them as rows.
 - `INTO OUTFILE` and `FROM INFILE` are `> file` and `< file` here.
 - Parquet, Arrow, ORC and Avro use a connection of their own, so they do not see temporary tables. If an export fails halfway, `slaughter` says so and ends with an error, and the file is not complete. If the pipe pauses for 30 seconds, the server gives up, and the export or insert fails. A query stopped with Ctrl-C before its first rows may go on for a while on the server. The count after an insert includes rows that materialized views wrote.
+- In `compact`, the count after `INSERT ... SELECT` includes rows that materialized views wrote.
 - When you stop a query, ClickHouse sends its full text back. `top` drops it.
 - ClickHouse's own `input_format_csv_detect_header=0` and `input_format_tsv_detect_header=0`, with `--set`, keep a first line that looks like column names. A second line that looks like their types has to match the table; if it is a row, name the format, as in `FORMAT CSVWithNames`.
 - Rows are read on this side, so ClickHouse's `input_format_*` settings do not apply, except to Parquet and the like. The few that do are the header ones above, `format_csv_delimiter` and `input_format_null_as_default`; the rest are refused.
 - A large insert is not all or nothing: if a value is refused far into a file, rows before it may be in the table.
 - ClickHouse reads floats inside arrays and maps quickly rather than exactly, so their last digit can change.
 - `NO_COLOR=1` turns the colours off.
-- Tables on a terminal stop after 10,000 rows. Everything else prints all of them.
+- Tables on a terminal stop after 10,000 rows, and `compact` after 100. Everything else prints all of them.
 
 </details>

@@ -16,6 +16,8 @@ pub linear struct Session {
     moved: bool = false,
     /// Whether a file such as Parquet went to the output already.
     wrote: bool = false,
+    /// The most rows of a compact result.
+    max_rows: u64 = SHORT_ROWS,
 }
 
 /// Every setting this client knows to hold for `sql`; later ones win.
@@ -146,8 +148,8 @@ priv fn Watch.draw(mut w: Watch, p: slaughter.Progress) needs { std.sys.Clock, s
     std.sys.Stdio.write_err_bytes("\r${l.end()}\x1b[K") ?? ()
 }
 
-/// How a statement went, for the line below it.
-pub struct Outcome { rows: u64, columns: u64, cut: bool, full: bool, stopped: bool, piped_away: bool }
+/// How a statement went, for the line below it, unless that has been `said`.
+pub struct Outcome { rows: u64, columns: u64, cut: bool, full: bool, stopped: bool, piped_away: bool, said: bool }
 
 /// `3 rows in 12 ms`, and what is missing from the picture.
 pub fn Outcome.summary(o: Outcome, ms: u64, color: bool) -> str {
@@ -166,7 +168,7 @@ pub fn Session.run(mut s: Session, st: Statement, format: Option<Format>, look: 
     if named is .Some(n) { if far_format(n) is .Some(name) { fail .Usage("${name} is for files, as in: slaughter \"SELECT ... FORMAT ${name}\" > file") } }
     if named is .Some(n) { f = Format.named(n) ?? fail .Usage("cannot write ${n}; there is ${FORMATS}") }
     if st.vertical { f = .Vertical }
-    let p = Printer { format: f, tty: look.tty, color: look.color, width: look.width }
+    let p = Printer { format: f, tty: look.tty, color: look.color, width: look.width, short: Short { max: s.max_rows } }
     let w = Watch { signals, line: look.tty && std.sys.Stdio.is_tty(2), color: look.color, width: look.width, since: std.sys.Clock.now() }
     let b = slaughter.Block.new()
     let out = std.bytes.Bytes.new()
@@ -182,17 +184,28 @@ pub fn Session.run(mut s: Session, st: Statement, format: Option<Format>, look: 
             if !(if wash { write_out(visible(out.view_of(), true))? } else { write_out(out.view_of())? }) { alone = true }
             out.clear()
         }
-        if alone || p.full() { s.conn.cancel()?; break }
-        more = s.next(mut b, mut w)?
+        if alone || p.full() {
+            // Nobody waits for the rest of a compact result, so an error there is not one.
+            try { s.conn.cancel()? } catch { e => if !(f is .Compact) || !s.conn.ready() { fail e } }
+            break
+        }
+        more = try { s.next(mut b, mut w)? } catch { e => {
+            if f is .Compact { let _ = write_out("# Failed after ${rows_text(p.rows)}; the result is not complete.\n")? }
+            fail e
+        } }
     }
     p.end(mut out)
-    if !alone && out.len() > 0 { alone = !(if wash { write_out(visible(out.view_of(), true))? } else { write_out(out.view_of())? }) }
     let ps = solid(sql)
+    if f is .Compact {
+        let insert = s.conn.progress.written_rows > 0 || ps.len() > 0 && word_is(sql, ps[0], "INSERT")
+        out.push_str(p.foot((std.sys.Clock.now() - w.since) / 1_000_000, w.stopping, insert, s.conn.progress))
+    }
+    if !alone && out.len() > 0 { alone = !(if wash { write_out(visible(out.view_of(), true))? } else { write_out(out.view_of())? }) }
     if ps.len() > 0 && (word_is(sql, ps[0], "SET") || word_is(sql, ps[0], "USE")) { s.moved = true }
     if ps.len() > 0 && word_is(sql, ps[0], "SET") {
         for x in settings_in(sql) { s.changed.push(x.clone()) }
     }
-    Outcome { rows: p.rows, columns: p.names.len(), stopped: w.stopping, cut: p.cut, full: p.full(), piped_away: alone }
+    Outcome { rows: p.rows, columns: p.names.len(), stopped: w.stopping, cut: p.cut, full: p.full(), piped_away: alone, said: f is .Compact }
 }
 
 /// Whether anyone is still reading, as `head` stops early.

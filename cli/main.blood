@@ -15,7 +15,8 @@ pub struct Cli {
     @cli.Command(short: "d", last_wins: true, value_name: "NAME", help: "database [default]") database: Option<str>,
     @cli.Command(help: "encrypt; on by itself for port 9440 and ClickHouse Cloud") tls: bool,
     @cli.Command(last_wins: true, value_name: "FILE", help: "trust the certificates in this PEM file") ca: Option<str>,
-    @cli.Command(short: "f", last_wins: true, value_name: "FORMAT", help: "table, vertical, csv, csvwithnames, tsv, tsvwithnames, json, jsonl, markdown or null; in files also parquet, arrow, orc or avro") format: Option<str>,
+    @cli.Command(short: "f", last_wins: true, value_name: "FORMAT", help: "table, vertical, csv, csvwithnames, tsv, tsvwithnames, json, jsonl, markdown, compact or null; in files also parquet, arrow, orc or avro") format: Option<str>,
+    @cli.Command(last_wins: true, value_name: "N", help: "with compact: at most this many rows, 0 for no limit [100]") rows: Option<u64>,
     @cli.Command(value_name: "NAME=VALUE", help: "a setting for every query") set: Vec<str>,
     @cli.Command(value_name: "NAME=VALUE", help: "fills {name:Type} in the SQL") param: Vec<str>,
     @cli.Command(help: "compress what goes over the network") compress: bool,
@@ -162,8 +163,10 @@ priv fn work(c: Cli, look: Look) -> u8 needs { Shell, Screen, std.sys.Signals } 
     }
     if given == "" && std.sys.Stdio.is_tty(0) && look.tty {
         if c.format is .Some(f) { if far_format(f) is .Some(name) { fail .Usage("${name} is for files, as in: slaughter -f ${f} \"SELECT ...\" > file") } }
+        if c.rows is .Some(_) && !(format is .Some(.Compact)) { fail .Usage(ROWS_HELP) }
         let s = Session.open(config_of(c)?, pairs(c.set, "--set")?, pairs(c.param, "--param")?)?
         defer s.close()
+        s.max_rows = max_rows(c)
         run_prompt(mut s, format, look)?
         return 0
     }
@@ -173,8 +176,11 @@ priv fn work(c: Cli, look: Look) -> u8 needs { Shell, Screen, std.sys.Signals } 
         sql = text_from(raw.view_of())
         if !same_bytes(sql, raw.view_of()) { fail .Usage("the SQL is not UTF-8") }
     }
+    if c.format is .None && agent_of(c)? != "" { format = .Some(.Compact) }
+    if c.rows is .Some(_) { for st in statements(sql) { if insert_of(st.sql) is .None && !is_compact(st, format) { fail .Usage(ROWS_HELP) } } }
     let s = Session.open(config_of(c)?, pairs(c.set, "--set")?, pairs(c.param, "--param")?)?
     defer s.close()
+    s.max_rows = max_rows(c)
     s.http_port = c.http_port ?? 0
     for st in statements(sql) {
         let bad: Option<slaughter.Error> = try { if !one(mut s, st, c, format, look, given != "")? { return 0 }; .None } catch { e => .Some(e) }
@@ -184,6 +190,16 @@ priv fn work(c: Cli, look: Look) -> u8 needs { Shell, Screen, std.sys.Signals } 
         }
     }
     0
+}
+
+priv const ROWS_HELP: str = "--rows is only for -f compact. For other formats, put LIMIT in the query"
+
+priv fn max_rows(c: Cli) -> u64 { match c.rows { .Some(0) => std.u64.MAX, .Some(n) => n, .None => SHORT_ROWS } }
+
+/// Whether the result of `st` comes out compact, given the format for all of them.
+priv fn is_compact(st: Statement, format: Option<Format>) -> bool {
+    if st.vertical { return false }
+    match take_format(st.sql).1 { .Some(n) => Format.named(n) is .Some(.Compact), .None => format is .Some(.Compact) }
 }
 
 /// Runs one statement and says how it went. False if nobody is reading the output any more.
@@ -198,7 +214,7 @@ priv fn one(mut s: Session, st: Statement, c: Cli, format: Option<Format>, look:
             if look.tty { fail .Usage("${name} is not for reading on a screen; add > file to the command") }
         }
         let r = s.run(st, format, look, .None)?
-        if look.tty && !r.piped_away { std.sys.Stdio.eprintln(r.summary(t.elapsed_ms(), look.color)) }
+        if look.tty && !r.piped_away && !r.said { std.sys.Stdio.eprintln(r.summary(t.elapsed_ms(), look.color)) }
         return !r.piped_away
     }
     let named: Option<str> = if i.format is .Some(f) { .Some(f.clone()) } else { c.format.clone() }
@@ -206,6 +222,8 @@ priv fn one(mut s: Session, st: Statement, c: Cli, format: Option<Format>, look:
         // -f is about files, and these rows are in the statement.
         if i.values { named = .None } else { i = i.with_tail() }
     } }
+    // That is for what comes out, not for these rows.
+    if i.format is .None { if Format.named(named ?? "") is .Some(.Compact) { named = .None } }
     let piped = may_pipe && i.data == ""
     if piped && std.sys.Stdio.is_tty(0) { fail .Usage("this insert needs rows, as in: slaughter \"INSERT INTO visits\" < visits.csv") }
     let text = std.bytes.Bytes.new()
@@ -214,6 +232,7 @@ priv fn one(mut s: Session, st: Statement, c: Cli, format: Option<Format>, look:
     let far: Option<str> = match named { .Some(f) => far_format(f), .None => if piped && !i.values { far_guess(src.peek()?) } else { .None } }
     if far is .Some(name) { if !piped || i.values { fail .Usage("${name} comes from a file, as in: slaughter \"INSERT INTO visits FORMAT ${name}\" < file") } }
     let n = if far is .Some(name) { s.store(st.sql, i, name, mut src)? } else { s.insert(i, move src, named)? }
+    if format is .Some(.Compact) { return write_out("# ${rows_text(n)} inserted in ${took(t.elapsed_ms())}\n")? }
     if n > 0 && std.sys.Stdio.is_tty(2) { std.sys.Stdio.eprintln(paint("${n} rows inserted in ${took(t.elapsed_ms())}", "2", look.color)) }
     true
 }
