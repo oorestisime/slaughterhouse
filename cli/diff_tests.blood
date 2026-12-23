@@ -33,10 +33,14 @@ test "parentheses that change nothing" {
 
 test "logins stay off the screen" {
     for s in ["url('http://h/?user=a&password=dummy&n=1', 'CSV')", "`'http://me:dummy@host/1'`", "'http://me:dummy@h/x?k=dummy' b", "url('http://h/1', headers('Authorization' = 'dummy', 'x' = f('dummy')), 'CSV')", "\"http://a:dummy@b\" String",
-        "url(concat('http://h/', '?password=dummy&n=1'), 'CSV')", "'http://h/?a=it\\'s&password=dummy'", "remoteSecure('h', 'a', 'b', 'me', 'dummy')", "concat('x', '&password=dummy')", "'http://h/it''s dummy'"] {
+        "url(concat('http://h/', '?password=dummy&n=1'), 'CSV')", "'http://h/?a=it\\'s&password=dummy'", "remoteSecure('h', 'a', 'b', 'me', 'dummy')", "concat('x', '&password=dummy')", "'http://h/it''s dummy'",
+        "WITH 'dummy' AS api_key SELECT 1", "WITH 'dummy' AS `my password` SELECT 1", "SELECT 1 WHERE token = 'dummy'"] {
         assert !shown(s).contains("dummy") && shown(s).len() > 4
     }
     assert shown("url('http://h/a/b?n=1', 'CSV') + 1") == "url(…) + 1" && shown("a ? b : c 'x'") == "a ? b : c 'x'" && shown("'https://bold.example:80/x' + `url`") == "'https://bold.example:80…' + `url`"
+    assert shown("hasToken(a, 'x') + input_tokens") == "hasToken(a, 'x') + input_tokens"
+    let p = "CREATE TABLE shop.t (`password` String DEFAULT 'dummy') ENGINE = Memory"
+    assert !told(p, p.replace("dummy", "dummy2"))[0].contains("dummy")
     let v = "CREATE TABLE shop.t (`a` String DEFAULT 'http://h/?password=one') ENGINE = Memory"
     assert told(v, v.replace("one", "two")) == ["  column a (in a part that is not shown, as it may be a login)\n    dev   String DEFAULT '…'\n    prod  String DEFAULT '…'"]
 }

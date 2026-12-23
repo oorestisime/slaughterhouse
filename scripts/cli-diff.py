@@ -111,6 +111,8 @@ PAIRS = [
     (f"CREATE VIEW @.x AS SELECT x FROM (SELECT [1] AS `{A}.item`, [2] AS `{B}.item`) ARRAY JOIN %s.item AS x", A, B),
     ("CREATE VIEW @.x AS SELECT replaceRegexpOne('https://user@site', '^https://%s@', '')", ".*", "admin"),
     ("CREATE VIEW @.x AS SELECT * FROM url(concat('http://127.0.0.1:1/', '?password=swordfish&n=%s'), 'CSV', 'a UInt8')", "1", "2"),
+    ("CREATE VIEW @.x AS WITH 'swordfish' AS api_key SELECT * FROM url('http://127.0.0.1:1/%s', 'CSV', 'a UInt8', headers('X-API-Key' = api_key))", "1", "2"),
+    ("CREATE TABLE @.x (password String DEFAULT 'swordfish%s') ENGINE = Memory", "1", "2"),
     ("CREATE VIEW @.x AS SELECT 'http://me:swordfish@host/%s'", "1", "2"),
     ("CREATE VIEW @.x AS SELECT * FROM url('http://127.0.0.1:1/%s', 'CSV', 'a UInt8', headers('Authorization' = 'swordfish'))", "1", "2"),
     ("CREATE VIEW @.x AS SELECT * FROM url('http://me:swordfish@127.0.0.1:1/%s', 'CSV', 'a UInt8')", "1", "2"),

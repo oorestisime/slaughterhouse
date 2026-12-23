@@ -106,8 +106,25 @@ priv fn alike(a: str, b: str) -> bool { a == b || unversioned(a) == b || a == un
 /// Functions that take an address or a login somewhere in their arguments.
 priv const CALLS: str = "URL URLCLUSTER HEADERS REMOTE REMOTESECURE MYSQL POSTGRESQL MONGODB REDIS ODBC JDBC SQLITE S3 S3CLUSTER GCS COSN OSS HDFS HDFSCLUSTER AZUREBLOBSTORAGE AZUREBLOBSTORAGECLUSTER ICEBERG ICEBERGS3 ICEBERGAZURE ICEBERGHDFS ICEBERGCLUSTER ICEBERGS3CLUSTER ICEBERGAZURECLUSTER DELTALAKE DELTALAKES3 DELTALAKEAZURE DELTALAKECLUSTER HUDI HUDICLUSTER YTSAURUS ARROWFLIGHT ENCRYPT DECRYPT AES_ENCRYPT_MYSQL AES_DECRYPT_MYSQL HMAC"
 
+/// Whether something in `text` is called password, api_key or the like. Functions such as hasToken, and
+/// counts of tokens, are not.
+priv fn names_login(text: str) -> bool {
+    let ps = solid(text)
+    for i in 0..ps.len() {
+        if !(ps[i].kind is .Word | .Quoted) || i + 1 < ps.len() && text.byte(ps[i + 1].from) == '(' { continue }
+        let word: str = text[ps[i].from..ps[i].to].clone()
+        let low = std.text.ascii_lower_str(word)
+        for w in ["passw", "pwd", "secret", "apikey", "api_key", "api-key", "authorization", "credential"] { if low.contains(w) { return true } }
+        if low.contains("token") && !low.contains("tokens") { return true }
+    }
+    false
+}
+
 /// Text for the screen, without what may be a login. It hides too much rather than too little.
-pub fn shown(text: str) -> str {
+pub fn shown(text: str) -> str { shown_in(text, names_login(text)) }
+
+/// The same, and with `all` without any text in quotes.
+priv fn shown_in(text: str, all: bool) -> str {
     let ps = solid(text)
     let deep = depths(text, ps)
     let out = std.bytes.Bytes.new()
@@ -117,8 +134,8 @@ pub fn shown(text: str) -> str {
         let word: str = text[ps[i].from..ps[i].to].clone()
         if ps[i].kind is .Text | .Quoted {
             let low = std.text.ascii_lower_str(word)
-            let hide: Option<u64> = .None
-            if find(word, "://", 0) is .Some(k) {
+            let hide: Option<u64> = if all && ps[i].kind is .Text { .Some(1) } else { .None }
+            if hide is .None && find(word, "://", 0) is .Some(k) {
                 // The host may stay, if there is nothing before it.
                 let end = k + 3
                 while end < word.len() && (is_word_byte(word.byte(end)) || is_digit(word.byte(end)) || word.byte(end) == '.' || word.byte(end) == '-' || word.byte(end) == ':') { end += 1 }
@@ -280,13 +297,14 @@ pub fn parted(a: str, b: str) -> (str, str) {
 }
 
 priv fn only(f: Fact, name: str, color: bool) -> str {
-    "  only in ${paint(name, RUST, color)}: ${shown(f.what)}${if f.what.starts_with("setting ") { " = " } else { " " }}${cut_to(shown(f.text), 200)}"
+    "  only in ${paint(name, RUST, color)}: ${shown(f.what)}${if f.what.starts_with("setting ") { " = " } else { " " }}${cut_to(shown_in(f.text, names_login(f.what) || names_login(f.text)), 200)}"
 }
 
 /// `what` with the text of either side below it.
 priv fn both(what: str, x: str, y: str, names: (str, str), color: bool) -> str {
     let wide = std.num.max<u64>(names.0.len(), names.1.len())
-    let (l, r) = parted(shown(x), shown(y))
+    let all = names_login(what) || names_login(x) || names_login(y)
+    let (l, r) = parted(shown_in(x, all), shown_in(y, all))
     let out = "  ${shown(what)}${if l == r { " (in a part that is not shown, as it may be a login)" } else { "" }}"
     for (name, s) in [(names.0.clone(), l), (names.1.clone(), r)] { out = "${out}\n    ${paint(fit(name, wide, false), RUST, color)}  ${if s == "" { "none" } else { visible(s, false) }}" }
     out
