@@ -402,7 +402,7 @@ pub fn run_schema(mut s: Session, what: str, examples: bool, look: Look, asked: 
     } else if list.len() == 1 {
         let t = list[0]
         let one = Scope { whole: "${t.database}.${t.name}", database: t.database.clone(), name: t.name.clone() }
-        let cols = ask<ColumnInfo>(mut s, columns_sql(one, "c.data_compressed_bytes"), one.options(s))?.filter({ c => c.database == t.database && c.table == t.name })
+        let cols = ask<ColumnInfo>(mut s, columns_sql(one, if t.bytes is .None { "toUInt64(0)" } else { "c.data_compressed_bytes" }), one.options(s))?.filter({ c => c.database == t.database && c.table == t.name })
         let found: Vec<Vec<str>> = []
         // An empty one says so already.
         if examples && t.rows != .Some(0) {
@@ -417,9 +417,9 @@ pub fn run_schema(mut s: Session, what: str, examples: bool, look: Look, asked: 
         out = many_tables(list, widths, asked, look.color)
     }
     // It decides where a day or a month begins.
-    if list.len() > 0 { out.push("\nTimes are in ${visible(s.zone(""), false)} unless the type names a zone.") }
+    if list.len() > 0 { for z in ask<Name>(mut s, "SELECT timezone() AS what, toUInt64(0) AS n", s.options(""))? { out.push("\nTimes are in ${visible(z.what, false)} unless the type names a zone.") } }
     if after != "" { out.push(after) }
-    if names.len() > 0 { out.push("${""}Other databases: ${std.text.join(names, ", ")}") }
+    if names.len() > 0 { out.push("Other databases: ${std.text.join(names, ", ")}") }
     let text = std.bytes.Bytes.new()
     for l in out { text.push_str(l); text.push_byte('\n') }
     let _ = write_out(text.view_of())?

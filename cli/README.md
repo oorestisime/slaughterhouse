@@ -85,6 +85,8 @@ shop.visits  MergeTree  1.2B rows, 48.0 GiB  -- one row per page view
   day Date MATERIALIZED toDate(time)  12.0 MiB
   INDEX url_words url TYPE tokenbf_v1(8192, 3, 0) GRANULARITY 4
   inserts also go to shop.daily_mv
+
+Times are in UTC unless the type names a zone.
 ```
 
 ```sh

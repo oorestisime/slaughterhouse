@@ -35,7 +35,7 @@ pub fn Session.effective(s: Session, sql: str) -> Vec<(str, str)> {
 }
 
 /// The time zone of dates in the result of `sql`.
-pub fn Session.zone(s: Session, sql: str) -> str {
+priv fn Session.zone(s: Session, sql: str) -> str {
     let z = ""
     for (name, value) in s.effective(sql) { if name == "session_timezone" { z = value.clone() } }
     if z == "" { s.conn.server.timezone.clone() } else { z }
@@ -309,7 +309,7 @@ priv fn Session.hint(s: Session, e: slaughter.Error, sql: str) -> str {
     let advice: str = match code {
         241 if message.contains("(total)") => return "The whole server is short of memory, not only this query. Try again later",
         241 if message.contains("User memory limit") || message.contains("(for user)") => return "This is the limit for all queries of the user together. Try again when fewer run",
-        241 => "Filter more rows, group by fewer values, or use IN instead of JOIN. To count distinct numbers, groupBitmap is exact and small; uniq takes any type and is usually within 1%",
+        241 => "Filter more rows, group by fewer values, or use IN instead of JOIN. To count distinct ids, groupBitmap is exact and small if they are whole numbers close together, not hashes; uniq takes anything and is usually within 1%",
         159 if message.contains("Timeout exceeded: elapsed") => "Filter more rows, or read fewer columns",
         158 if message.contains("max_rows_to_read") || message.contains("rows or bytes to read") => "Filter by the columns that the table is ordered by, so that it reads less",
         _ => return "",

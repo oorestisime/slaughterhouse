@@ -21,7 +21,7 @@ slaughter prod --agent claude schema shop       # another database
 slaughter prod --agent claude schema visits     # one table, with sizes and indexes
 ```
 
-`sorted by (user_id, time)` is what makes a query fast: filter on the first of these columns if you can, then on the next. A filter on the partition or an indexed column helps too. Anything else reads the whole table. The last line names the time zone, which decides where a day or month begins. `--examples` shows real values of one table, which can be personal data, so use it only if you need it.
+`sorted by (user_id, time)` is what makes a query fast: filter on the first of these columns if you can, then on the next. A filter on the partition or an indexed column helps too. Anything else reads the whole table. A line at the end names the time zone, which decides where a day or month begins. `--examples` shows real values of one table, which can be personal data, so use it only if you need it.
 
 ## Queries
 
@@ -35,7 +35,7 @@ The first line has names and types, and the last line, after `#`, says how many 
 - If the last line says that far more was read than you need, look at the sort key again.
 - Stopped for memory? In this order:
   - Filter more, group by fewer values, name fewer columns. `IN (SELECT ...)` takes less than a `JOIN`; else put the smaller table on the right of it.
-  - To count distinct whole numbers, `groupBitmap(user_id)` is as exact as `uniqExact` and far smaller. `uniq` takes any type, but is only close, usually within 1%, so say so.
+  - To count distinct ids, `groupBitmap(user_id)` is as exact as `uniqExact` and far smaller, if they are whole numbers that lie close together or fit in 32 bits. For hashes and random 64-bit ids it takes more. `uniq` takes anything, but is only close, usually within 1%, so say so.
   - Grouping by the first columns of the sort key needs almost no memory with `--set optimize_aggregation_in_order=1 --set max_threads=1 --set max_block_size=8192`. It is slower.
 - Values from outside go in as parameters: `--param "name=O'Hara" "SELECT * FROM users WHERE name = {name:String}"`.
 - An exit code other than 0 means it failed, and what was printed before is not complete.
@@ -47,7 +47,7 @@ slaughter prod --agent claude -f csvwithnames "SELECT ..." > out.csv     # every
 slaughter --agent claude "INSERT INTO visits" < visits.csv               # CSV, TSV, JSON or Parquet
 ```
 
-When a file is complete, its size or number of rows goes to stderr, after `#`.
+When a file is complete, its size or number of rows goes to stderr, after `#`. So do not send stderr into the file with `2>&1`.
 
 ## What the server is doing
 
