@@ -3,7 +3,11 @@
 namespace terminal_client
 
 @derive(slaughter.Row)
-priv struct Made { name: str, engine: str, made: str, query: str }
+priv struct Made { name: str, engine: str, made: str, query: str,
+    /// A hash of a statement that is not UTF-8, which the text here cannot show.
+    odd: str,
+    /// How many tables there are, as a setting such as `limit` can keep some from arriving.
+    total: u64 }
 
 /// Something that a table can have in common with its counterpart: a column, an index, its sort key.
 @derive(Eq, Show)
@@ -12,90 +16,175 @@ pub struct Fact { what: str, text: str }
 pub struct Outline { name: str, facts: Vec<Fact>, columns: Vec<str> }
 
 /// One of the two servers.
-priv struct Side { name: str, place: str, zone: str, tables: Vec<Outline>,
-    /// Tables whose statement this user may not see.
-    hidden: Vec<str> }
+priv struct Side { name: str, database: str, place: str, zone: str, tables: Vec<Made> }
 
 /// Differences of one table when there are several, and lines after which only names follow.
 priv const EACH: u64 = 30
 priv const MOST: u64 = 500
 
-/// `text` without what may differ for the same table: the name of its own database, as the two can have
-/// different ones, and the version of an aggregate's state, which only newer servers write down.
-pub fn plain(text: str, db: str) -> str {
-    let ps = pieces(text)
+/// Tables whose rows are somewhere else. What is between the parentheses of these says where, and how to log in.
+priv const FAR: str = "AZUREBLOBSTORAGE AZUREQUEUE COSN DELTALAKE DELTALAKEAZURE DELTALAKELOCAL DELTALAKES3 DISTRIBUTED EXECUTABLE EXECUTABLEPOOL EXTERNALDISTRIBUTED FILE FILELOG GCS HDFS HIVE HUDI ICEBERG ICEBERGAZURE ICEBERGHDFS ICEBERGLOCAL ICEBERGS3 JDBC KAFKA MATERIALIZEDPOSTGRESQL MONGODB MYSQL NATS ODBC OSS POSTGRESQL RABBITMQ REDIS S3 S3QUEUE SQLITE URL YTSAURUS"
+
+/// `text` without what may differ for the same table: the name of its own database, if `db` has it, the
+/// version of an aggregate's state, which only newer servers write down, and a login in a URL. With `refs`
+/// it is a list of tables; else a name counts as one only where a table has to be, as `shop.a` can also be
+/// a column of something called shop.
+pub fn plain(text: str, db: str, refs: bool) -> str {
+    let ps = solid(text)
     let out = std.bytes.Bytes.new()
+    // Whether each open parenthesis is in the part of a query that names tables.
+    let from: Vec<bool> = [refs]
+    let called = false
+    for i in 1..ps.len() { if word_is(text, ps[i - 1], "AS") && (ps[i].kind is .Word && text[ps[i].from..ps[i].to] == db || ps[i].kind is .Quoted && unquote(text[ps[i].from..ps[i].to]) == db) { called = true } }
+    let done: u64 = 0
     let i: u64 = 0
     while i < ps.len() {
         let p = ps[i]
-        let word = text[p.from..p.to]
-        let dot = i + 1 < ps.len() && text.byte(ps[i + 1].from) == '.'
-        let after = i > 0 && text.byte(ps[i - 1].from) == '.'
-        if dot && !after && (p.kind is .Word && word == db || p.kind is .Quoted && unquote(word) == db) { i += 2; continue }
-        // As in dictGet('shop.names', ...).
-        if p.kind is .Text && word.starts_with("'${db}.") { out.push_byte('\''); out.push_str(word[db.len() + 2..word.len()]); i += 1; continue }
-        out.push_str(word)
-        i += 1
-        // AggregateFunction(1, uniq, UInt64)
-        if p.kind is .Word && word == "AggregateFunction" && i + 3 < ps.len() && text.byte(ps[i].from) == '(' && ps[i + 1].kind is .Number && text.byte(ps[i + 2].from) == ',' {
-            out.push_byte('(')
-            i += if ps[i + 3].kind is .Space { 4 } else { 3 }
+        let word: str = text[p.from..p.to].clone()
+        out.push_str(text[done..p.from])
+        done = p.from
+        let last: str = if i > 0 { text[ps[i - 1].from..ps[i - 1].to].clone() } else { "" }
+        if word == "(" { from.push(false) } else if word == ")" && from.len() > 1 { let _ = from.pop() ?? false } else if p.kind is .Word && last != "." && !refs {
+            if word == "FROM" || word == "JOIN" { from[from.len() - 1] = true } else if one_of("SELECT WHERE PREWHERE GROUP ORDER HAVING LIMIT SETTINGS ON USING WITH QUALIFY WINDOW UNION", word) && word == std.text.ascii_upper_str(word) { from[from.len() - 1] = false }
         }
+        let of = i > 1 && last == "(" && ps[i - 2].kind is .Word && (text[ps[i - 2].from..ps[i - 2].to].starts_with("dict") || text[ps[i - 2].from..ps[i - 2].to].starts_with("joinGet"))
+        let named = i + 2 < ps.len() && text[ps[i + 1].from..ps[i + 1].to] == "." && (p.kind is .Word && word == db || p.kind is .Quoted && unquote(word) == db)
+        let table = of || last == "IN" || from[from.len() - 1] && (refs && last != "." || last == "FROM" || last == "JOIN" || last == ",")
+        // `shop.visits.city`, unless something in the query is itself called shop.
+        let whole = last != "." && !called && i + 4 < ps.len() && text[ps[i + 3].from..ps[i + 3].to] == "." && !(ps[i + 4].kind is .Other)
+        if db != "" && named && (table || whole) { done = ps[i + 1].to; i += 2; continue }
+        if p.kind is .Text {
+            let s: str = if db != "" && of && word.starts_with("'${db}.") { "'${word[db.len() + 2..word.len()]}" } else { word.clone() }
+            out.push_str(no_login(s))
+            done = p.to
+        }
+        // AggregateFunction(1, uniq, UInt64)
+        if p.kind is .Word && word == "AggregateFunction" && i + 4 < ps.len() && text.byte(ps[i + 1].from) == '(' && ps[i + 2].kind is .Number && text.byte(ps[i + 3].from) == ',' {
+            out.push_str("AggregateFunction(")
+            from.push(false)
+            i += 4
+            done = ps[i].from
+            continue
+        }
+        i += 1
     }
+    out.push_str(text[done..text.len()])
     out.into_str_lossy()
 }
 
-/// A column or dictionary attribute without its comment.
-priv fn without_comment(s: str) -> str {
+/// `http://me:secret@host/x` as `http://…@host/x`. ClickHouse shows those as they are.
+priv fn no_login(s_: str) -> str {
+    let s: str = s_.clone()
+    let at: u64 = 0
+    while find(s, "://", at) is .Some(k) {
+        let end = k + 3
+        let mark: Option<u64> = .None
+        while end < s.len() && s.byte(end) != '/' && s.byte(end) != '?' && !is_space(s.byte(end)) { if s.byte(end) == '@' { mark = .Some(end) }; end += 1 }
+        if mark is .Some(m) { s = "${s[0..k + 3]}…${s[m..s.len()]}" }
+        at = k + 3
+    }
+    s
+}
+
+/// A column without its comment, and without the parentheses that some versions put around a default.
+priv fn column_text(s: str) -> str {
     let ps = solid(s)
-    let depth: u64 = 0
+    let deep = depths(s, ps)
     for i in 0..ps.len() {
-        if ps[i].kind is .Other { if s.byte(ps[i].from) == '(' { depth += 1 } else if s.byte(ps[i].from) == ')' && depth > 0 { depth -= 1 } }
-        if depth == 0 && word_is(s, ps[i], "COMMENT") && i + 1 < ps.len() && ps[i + 1].kind is .Text { return "${s[0..ps[i].from].trim()}${s[ps[i + 1].to..s.len()]}" }
+        if deep[i] > 0 || !(ps[i].kind is .Word) || i + 1 >= ps.len() { continue }
+        let word = s[ps[i].from..ps[i].to]
+        if word == "COMMENT" && ps[i + 1].kind is .Text { return column_text("${s[0..ps[i].from].trim()}${s[ps[i + 1].to..s.len()]}") }
+        if (word == "DEFAULT" || word == "MATERIALIZED" || word == "ALIAS") && s.byte(ps[i + 1].from) == '(' {
+            let k = i + 2
+            while k < ps.len() && deep[k] > 0 { k += 1 }
+            if k < ps.len() && (k + 1 == ps.len() || ps[k + 1].kind is .Word && one_of("CODEC TTL STATISTICS SETTINGS COMMENT PRIMARY", s[ps[k + 1].from..ps[k + 1].to])) { return column_text("${s[0..ps[i + 1].from]}${s[ps[i + 1].to..ps[k].from]}${s[ps[k].to..s.len()]}") }
+        }
     }
     s.clone()
 }
 
-/// When a refreshable view runs, as in `EVERY 1 HOUR APPEND`.
-priv fn refreshed(made: str) -> str {
-    let s = clause(made, "REFRESH", "")
-    for p in solid(s) { if word_is(s, p, "TO") || word_is(s, p, "ENGINE") || word_is(s, p, "EMPTY") || s.byte(p.from) == '(' { return s[0..p.from].trim().clone() } }
-    s
+/// The engine with all that it was given, except for where the replicas of a table find each other.
+priv fn engine_fact(engine: str, text: str, db: str) -> str {
+    let made: str = if text.starts_with("= ") { text[2..text.len()].clone() } else { text.clone() }
+    let at = find(made, "(", 0) ?? made.len()
+    let name: str = made[0..at].clone()
+    if one_of(FAR, name) { return name }
+    let args = parts(made[at..made.len()])
+    if name.ends_with("MergeTree") {
+        for w in ["Shared", "Replicated"] { if name.starts_with(w) {
+            name = name[w.len()..name.len()].clone()
+            if args.len() > 1 && args[0].starts_with("'") && args[0].contains("/") && args[1].starts_with("'") { args = args.slice(2, args.len()) }
+        } }
+        // Some versions write SummingMergeTree(n), others SummingMergeTree((n)).
+        if args.len() == 1 { args[0] = key_text(args[0]) }
+    }
+    if (name == "Buffer" || name == "Merge") && args.len() > 0 && db != "" && unquote(args[0]) == db { args[0] = "currentDatabase()" }
+    let whole: str = if args.len() == 0 { name } else { "${name}(${std.text.join(args, ", ")})" }
+    if engine == "MaterializedView" { "MaterializedView of ${whole}" } else { whole }
 }
 
-/// What there is to compare. What is not here is not compared: comments, the size of anything, where
-/// other tables and dictionaries get their rows, who a view runs as and which disks a table is on.
+/// Everything there is to compare. `db` is the name of its database if that may differ. What is left out
+/// is left out here by name: comments, who a view runs as, disks, and where rows from elsewhere come from.
 pub fn outline_of(name: str, engine: str, made: str, query: str, db: str) -> Outline {
     let t = Outline { name: name.clone(), facts: [], columns: [] }
-    let kind = engine_of(engine, made)
-    // Some versions write SummingMergeTree(n), others SummingMergeTree((n)).
-    if find(kind, "(", 0) is .Some(at) { let args = key_text(kind[at + 1..kind.len() - 1].clone()); kind = "${kind[0..at].clone()}(${args})" }
-    t.facts.push(Fact { what: "engine", text: kind.clone() })
-    let sorted = key_text(clause(made, "ORDER", "BY"))
-    let primary = key_text(clause(made, "PRIMARY", "KEY"))
-    let partition = key_text(clause(made, "PARTITION", "BY"))
-    for (what, text) in [
-        ("sorted by", sorted.clone()), ("primary key", if primary == sorted { "" } else { primary }), ("partition by", partition), ("sample by", clause(made, "SAMPLE", "BY")), ("TTL", clause(made, "TTL", "")),
-        ("layout", key_text(clause(made, "LAYOUT", ""))), ("lifetime", key_text(clause(made, "LIFETIME", ""))), ("range", key_text(clause(made, "RANGE", ""))),
-        ("refresh", refreshed(made)), ("writes to", written_to(made)),
-    ] { t.facts.push(Fact { what: what.clone(), text: plain(text, db) }) }
-    for i in items(made) {
-        let ps = solid(i)
-        if ps[0].kind is .Quoted {
-            let column = unquote(i[0..ps[0].to])
-            t.facts.push(Fact { what: "column ${name_text(column, true)}", text: plain(without_comment(i[ps[0].to..i.len()].trim()), db) })
-            t.columns.push(move column)
-        } else if ps.len() > 1 { t.facts.push(Fact { what: "${i[0..ps[0].to]} ${i[ps[1].from..ps[1].to]}", text: plain(i[ps[1].to..i.len()].trim(), db) }) }
-    }
-    // Those of others say where a stream comes from.
-    if kind.contains("MergeTree") || engine == "MaterializedView" {
-        for x in type_args("(${clause(made, "SETTINGS", "")})") {
-            let at = find(x, " = ", 0) ?? x.len()
-            if x == "index_granularity = 8192" || at == x.len() || x[0..at] == "storage_policy" || x[0..at] == "disk" { continue }
-            t.facts.push(Fact { what: "setting ${x[0..at]}", text: plain(x[at + 3..x.len()], db) })
+    // Most tables have these, so without one, it says none.
+    let facts: Vec<Fact> = []
+    for w in ["engine", "sorted by", "primary key", "partition by", "sample by", "TTL", "refresh", "writes to", "query"] { facts.push(Fact { what: w.clone(), text: "" }) }
+    facts[0].text = engine.clone()
+    let add = (query != "", one_of(FAR, engine))
+    let sorted = ""
+    let primary = ""
+    let settings: Vec<str> = []
+    for (what, text) in sections(made) {
+        match what {
+            "ENGINE" if facts[0].text == engine => facts[0].text = plain(engine_fact(engine, text, db), db, false),
+            "ORDER BY" => sorted = key_text(text),
+            "PRIMARY KEY" => primary = if text == "tuple()" { text.clone() } else { key_text(text) },
+            "PARTITION BY" => facts[3].text = plain(key_text(text), db, false),
+            "SAMPLE BY" => facts[4].text = plain(key_text(text), db, false),
+            "TTL" if facts[5].text == "" => facts[5].text = plain(text, db, false),
+            "REFRESH" => facts[6].text = plain(text, db, true),
+            "TO" => facts[7].text = plain(written_to(made), db, true),
+            "AS" => if !add.0 { facts[8].text = plain(text, db, false) },
+            "SETTINGS" => for x in parts(if text.starts_with("(") { text.clone() } else { "(${text})" }) { settings.push(x.clone()) },
+            "DEFINER" | "SQL SECURITY" | "SOURCE" => {}
+            "COMMENT" => {
+                let more: str = text[solid(text)[0].to..text.len()].trim().clone()
+                if more != "" { t.facts.push(Fact { what: "after the comment", text: plain(more, db, false) }) }
+            }
+            "(" => {}
+            _ => t.facts.push(Fact { what: std.text.ascii_lower_str(what), text: plain(if text.starts_with("(") { key_text(text) } else { text.clone() }, db, false) }),
         }
     }
-    t.facts.push(Fact { what: "query", text: plain(query, db) })
+    if add.0 { facts[8].text = plain(query, db, false) }
+    facts[1].text = plain(sorted, db, false)
+    facts[2].text = if primary == sorted { "" } else { plain(primary, db, false) }
+    for f in t.facts { facts.push(f.clone()) }
+    for i in items(made) {
+        let ps = solid(i)
+        if ps.len() == 0 { continue }
+        if ps[0].kind is .Quoted {
+            let column = unquote(i[0..ps[0].to])
+            facts.push(Fact { what: "column ${name_text(column, true)}", text: plain(column_text(i[ps[0].to..i.len()].trim()), db, false) })
+            t.columns.push(move column)
+        } else { let k = std.num.min<u64>(1, ps.len() - 1); facts.push(Fact { what: i[0..ps[k].to].clone(), text: plain(i[ps[k].to..i.len()].trim(), db, false) }) }
+    }
+    if !add.1 {
+        for x in settings {
+            let at = find(x, " = ", 0) ?? x.len()
+            if x == "index_granularity = 8192" || x[0..at] == "storage_policy" || x[0..at] == "disk" { continue }
+            facts.push(Fact { what: "setting ${x[0..at]}", text: if at == x.len() { "" } else { plain(x[at + 3..x.len()], db, false) } })
+        }
+    }
+    // A window view can have two engines. One name for two things would hide the first.
+    t.facts = []
+    let at: Map<str, u64> = Map.new()
+    for f in facts {
+        let i = at.get(f.what) ?? t.facts.len()
+        if i < t.facts.len() { t.facts[i].text = "${t.facts[i].text}; ${f.text}"; continue }
+        let _ = at.insert(f.what.clone(), i)
+        t.facts.push(f.clone())
+    }
     t
 }
 
@@ -146,17 +235,24 @@ pub fn differences(a: Outline, b: Outline, names: (str, str), color: bool) -> Ve
 priv fn side_of(c: Cli, saved: Saved, t: Scope) -> Side needs { Shell, std.sys.Process } fails { slaughter.Error } {
     let s = start(c, .Some(saved.clone()), [], false)?
     defer s.close()
+    // With such settings, the server leaves out rows without a word, and what is missing would look the same.
+    let cut = "getSetting('read_overflow_mode')::String != 'throw' AND (getSetting('max_rows_to_read') > 0 OR getSetting('max_bytes_to_read') > 0) OR getSetting('read_overflow_mode_leaf')::String != 'throw' AND (getSetting('max_rows_to_read_leaf') > 0 OR getSetting('max_bytes_to_read_leaf') > 0) OR getSetting('result_overflow_mode')::String != 'throw' AND (getSetting('max_result_rows') > 0 OR getSetting('max_result_bytes') > 0) OR getSetting('sort_overflow_mode')::String != 'throw' AND (getSetting('max_rows_to_sort') > 0 OR getSetting('max_bytes_to_sort') > 0) OR getSetting('timeout_overflow_mode')::String != 'throw' AND toFloat64(getSetting('max_execution_time')) > 0"
+    let zones = ask<Name>(mut s, "SELECT timezone() AS what, toUInt64(${cut}) AS n", s.options(""))?
+    let short = "the settings of this user can cut a list of tables short: limit, offset, or an overflow mode other than throw. Use a user without them"
+    if zones.len() != 1 || zones[0].n != 0 { fail .Usage(short) }
     let o = t.options(s)
     let name: str = if t.like { " AND t.name LIKE {schema_nl:String}" } else if t.name != "" { " AND t.name = {schema_n:String}" } else { "" }
-    let found = ask<Made>(mut s, "SELECT toValidUTF8(t.name) AS name, toString(t.engine) AS engine, toValidUTF8(t.create_table_query) AS made, toValidUTF8(t.as_select) AS query FROM system.tables AS t WHERE t.database = ${if t.database == "" { "currentDatabase()" } else { "{schema_d:String}" }}${name} AND NOT startsWith(t.name, '.inner') ORDER BY t.name", o)?
+    let odd = "if(isValidUTF8(t.name) AND isValidUTF8(t.create_table_query), '', hex(SHA256(concat(t.name, replaceOne(t.create_table_query, concat(t.database, '.'), '')))))"
+    let found = ask<Made>(mut s, "SELECT toValidUTF8(t.name) AS name, toString(t.engine) AS engine, toValidUTF8(t.create_table_query) AS made, toValidUTF8(t.as_select) AS query, ${odd} AS odd, count() OVER () AS total FROM system.tables AS t WHERE t.database = ${if t.database == "" { "currentDatabase()" } else { "{schema_d:String}" }}${name} AND NOT startsWith(t.name, '.inner.') AND NOT startsWith(t.name, '.inner_id.') ORDER BY t.name", o)?
+    if found.len() > 0 && found[0].total != found.len() { fail .Usage(short) }
     let db: str = if t.database == "" { s.cfg.database.clone() } else { t.database.clone() }
-    let side = Side { name: saved.name.clone(), place: visible("${db} on ${s.cfg.host}:${s.cfg.port}", false), zone: "", tables: [], hidden: [] }
-    for x in found {
-        if x.made == "" { side.hidden.push(x.name.clone()); continue }
-        side.tables.push(outline_of(x.name, x.engine, x.made, x.query, db))
-    }
-    for z in ask<Name>(mut s, "SELECT timezone() AS what, toUInt64(0) AS n", s.options(""))? { side.zone = z.what.clone() }
-    side
+    Side { name: saved.name.clone(), place: visible("${db} on ${s.cfg.host}:${s.cfg.port}", false), database: db, zone: zones[0].what.clone(), tables: move found }
+}
+
+priv fn Made.outline(m: Made, db: str) -> Outline {
+    let t = outline_of(m.name, m.engine, m.made, m.query, db)
+    if m.odd != "" { t.facts.push(Fact { what: "text that is not UTF-8, by its hash", text: m.odd.clone() }) }
+    t
 }
 
 priv fn many(n: u64, what: str) -> str { "${n} ${what}${if n == 1 { "" } else { "s" }}" }
@@ -184,7 +280,7 @@ pub fn run_diff(mut c: Cli, look: Look) -> bool needs { Shell, std.sys.Process }
     for x in [one, two] { sides.push(try { side_of(c, x, target)? } catch { e => fail .Usage("${x.name}: ${explain(e, "")}") }) }
     let a = sides[0]
     let b = sides[1]
-    if a.tables.len() + a.hidden.len() + b.tables.len() + b.hidden.len() == 0 {
+    if a.tables.len() + b.tables.len() == 0 {
         fail .Usage("neither user can see ${if target.whole == "" { "any tables" } else { visible(target.whole, false) }} in ${a.place} and ${b.place}")
     }
     let names = (a.name.clone(), b.name.clone())
@@ -197,14 +293,15 @@ pub fn run_diff(mut c: Cli, look: Look) -> bool needs { Shell, std.sys.Process }
     let out = std.bytes.Bytes.new()
     out.push_str("${paint(a.name, RUST, look.color)} is ${a.place}, ${paint(b.name, RUST, look.color)} is ${b.place}\n")
     let skip: Map<str, u64> = Map.new()
-    for x in a.hidden { let _ = skip.insert(x.clone(), 0) }
-    for x in b.hidden { let _ = skip.insert(x.clone(), 0) }
+    for x in sides { for t in x.tables { if t.made == "" { let _ = skip.insert(t.name.clone(), 0) } } }
+    // Only then does it have to go from the statements.
+    let (mine, yours): (str, str) = if a.database == b.database { ("", "") } else { (a.database.clone(), b.database.clone()) }
     for t in a.tables {
         if skip.contains(t.name) { continue }
         let _ = here.insert(t.name.clone(), 0)
         let i = there.get(t.name) ?? b.tables.len()
         if i == b.tables.len() { left.push(t.name.clone()); continue }
-        let found = differences(t, b.tables[i], names, look.color)
+        let found = differences(t.outline(mine), b.tables[i].outline(yours), names, look.color)
         if found.len() == 0 { same += 1; continue }
         changed += 1
         if lines > MOST { late.push(t.name.clone()); continue }
@@ -226,6 +323,9 @@ pub fn run_diff(mut c: Cli, look: Look) -> bool needs { Shell, std.sys.Process }
     if total.len() > 0 { out.push_str("\n${std.text.join(total, ", ")}\n") }
     if a.zone != b.zone { out.push_str("Without a time zone in the type, times are in ${visible(a.zone, false)} on ${a.name} and ${visible(b.zone, false)} on ${b.name}\n") }
     let _ = write_out(out.view_of())?
-    for x in sides { if x.hidden.len() > 0 { fail .Usage("not compared, as the user of ${x.name} may not read all their columns: ${listed(x.hidden)}") } }
+    for x in sides {
+        let hidden: Vec<str> = x.tables.filter({ t => t.made == "" }).map({ t => t.name.clone() })
+        if hidden.len() > 0 { fail .Usage("not compared, as the user of ${x.name} may not read all their columns: ${listed(hidden)}") }
+    }
     equal
 }

@@ -10,7 +10,7 @@ ME = f"diff_py_{os.getpid()}_{os.urandom(4).hex()}"
 A, B, MANY, USER = ME + "_a", ME + "_b", ME + "_many", ME + "_user"
 
 def theirs(sql, ok=False):
-    r = subprocess.run(["clickhouse", "client", "--port", PORT, "-mn"], input=sql, capture_output=True, text=True)
+    r = subprocess.run(["clickhouse", "client", "--port", PORT, "-mn"], input=sql, capture_output=True, text=True, errors="surrogateescape")
     if r.returncode and not ok:
         sys.exit(f"{sql[:300]}\n{r.stderr[:500]}")
     return r.returncode == 0
@@ -70,7 +70,7 @@ diff(["-d", A, "diff", "dev", "prod"], 0, [f"prod is {A}"])
 def change(sql, back, want, table="visits", code=1):
     """Makes one change in prod's database, looks, and undoes it."""
     theirs(sql.replace("@", B))
-    diff(["--agent", "x", "diff", "dev", "prod"], code, want + ([f"\n{table}\n", "1 table differs, 8 the same"] if code else []))
+    diff(["--agent", "x", "diff", "dev", "prod"], code, want + ([f"\n{table}\n", "1 table differs, 8 the same"] if code and table else []))
     theirs(back.replace("@", B))
     diff(["diff", "dev", "prod"], 0)
 
@@ -86,6 +86,36 @@ change(V + "DROP PROJECTION p", V + "ADD PROJECTION p (SELECT city, count() GROU
 change(V + "MODIFY SETTING merge_with_ttl_timeout = 99", V + "RESET SETTING merge_with_ttl_timeout", ["\n  only in prod: setting merge_with_ttl_timeout = 99\n"])
 change(V + "MODIFY COLUMN e Enum8('b' = 2, 'a' = 1) FIRST", V + "MODIFY COLUMN e Enum8('b' = 2, 'a' = 1) AFTER g", ["\n  order of columns\n    dev   user_id, ", "\n    prod  e, user_id, "])
 change(V + "COMMENT COLUMN city 'else', MODIFY COMMENT 'page views'", V + "COMMENT COLUMN city 'by IP'", [], code=0)
+change("CREATE TABLE @.k (a UInt8) ENGINE = Join(ANY, LEFT, a)", "DROP TABLE @.k", [], None, code=1)
+# Each pair is different, though it takes a second look. @ is the database.
+PAIRS = [
+    ("CREATE TABLE @.x (source UInt8, comment UInt8) ENGINE = MergeTree ORDER BY %s", "source", "comment"),
+    ("CREATE TABLE @.x (d Date, source UInt8) ENGINE = MergeTree ORDER BY d TTL d + INTERVAL 1 MONTH DELETE WHERE source = %s", "1", "2"),
+    ("CREATE TABLE @.x (a Array(UInt8) DEFAULT [1, %s, 3]) ENGINE = MergeTree ORDER BY tuple()", "1", "2"),
+    ("CREATE TABLE @.x (a UInt8) ENGINE = MergeTree %s ORDER BY a", "", "PRIMARY KEY tuple()"),
+    ("CREATE TABLE @.x (a UInt8, b UInt8) ENGINE = Join(ANY, LEFT, %s)", "a", "b"),
+    ("CREATE TABLE @.x (a UInt8) ENGINE = Memory SETTINGS max_rows_to_keep = %s", "100", "200"),
+    (f"CREATE VIEW @.x AS SELECT %s.a FROM (SELECT 1 AS a) AS {A} CROSS JOIN (SELECT 2 AS a) AS {B}", A, B),
+    ("CREATE TABLE @.x (s String DEFAULT '%s.price') ENGINE = Memory", A, B),
+    ("CREATE TABLE @.x (s String DEFAULT '%s') ENGINE = Memory", "\udcf1", "\udcf2"),
+    ("CREATE TABLE @.`.inner_x` (s String DEFAULT '%s') ENGINE = Memory", "a", "b"),
+    ("CREATE MATERIALIZED VIEW @.x REFRESH EVERY 1 HOUR SETTINGS refresh_retries = 2 (a UInt8) ENGINE = MergeTree ORDER BY a SETTINGS merge_with_ttl_timeout = %s EMPTY AS SELECT 1 AS a", "12", "22"),
+    ("CREATE MATERIALIZED VIEW @.x REFRESH EVERY 1 HOUR DEPENDS ON @.%s (a UInt8) ENGINE = MergeTree ORDER BY a EMPTY AS SELECT 1 AS a", "one", "two"),
+    ("CREATE DICTIONARY @.x (id UInt64, source UInt64) PRIMARY KEY %s SOURCE(NULL()) LAYOUT(FLAT()) LIFETIME(0)", "id", "source"),
+    ("CREATE DICTIONARY @.x (id UInt64, s String) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'rep')) LAYOUT(FLAT()) LIFETIME(0) SETTINGS(max_threads = %s)", "1", "2"),
+    ("CREATE VIEW @.x AS SELECT * FROM url('http://me:swordfish@127.0.0.1:1/%s', 'CSV', 'a UInt8')", "1", "2"),
+]
+for sql, x, y in PAIRS:
+    name = "`.inner_x`" if ".inner_x" in sql else "x"
+    kind = "DICTIONARY" if "DICTIONARY" in sql else "TABLE"
+    theirs((sql % x).replace("@.", A + "."))
+    theirs((sql % x).replace("@.", B + "."))
+    diff(["diff", "dev", "prod"], 0, ["10 tables the same"], never=["swordfish"])
+    theirs(f"DROP {kind} {B}.{name}")
+    theirs((sql % y).replace("@.", B + "."))
+    diff(["diff", "dev", "prod"], 1, ["1 table differs, 9 the same"], never=["swordfish"])
+    theirs(f"DROP {kind} {A}.{name}; DROP {kind} {B}.{name}")
+
 change("DROP TABLE @.`odd name`; CREATE TABLE @.`odd name` (`a b` UInt8) ENGINE = MergeTree ORDER BY `a b`", "DROP TABLE @.`odd name`; CREATE TABLE @.`odd name` (`a b` UInt8) ENGINE = Memory",
        ["\n  engine\n    dev   Memory\n    prod  MergeTree\n  sorted by\n    dev   none\n    prod  `a b`\n"], "`odd name`")
 MV = make(B)[4]
@@ -109,6 +139,15 @@ if users:
     diff(["diff", "dev", "few", "v*"], 0, ["2 tables the same"])
 else:
     print("not checked: users with few rights, as this server lets nobody create one")
+
+# Settings that cut a list short would make this the same.
+if users:
+    theirs(f"GRANT SELECT ON {B}.* TO {USER}")
+    for x in ("limit = 1", "offset = 1", "read_overflow_mode = 'break', max_rows_to_read = 1", "result_overflow_mode = 'break', max_result_rows = 1", "timeout_overflow_mode = 'break', max_execution_time = 1"):
+        theirs(f"ALTER USER {USER} SETTINGS readonly = 1, {x}")
+        diff(["diff", "dev", "few"], 2, ["cut a list of tables short"], never=["the same"])
+    theirs(f"ALTER USER {USER} SETTINGS readonly = 1, result_overflow_mode = 'break', timeout_overflow_mode = 'break'")
+    diff(["diff", "dev", "few", "v*"], 0, ["2 tables the same"])
 
 # Trouble is 2, so that a script can tell it from a difference.
 diff(["diff", "dev", "prod", "nope"], 2, ["neither user can see nope"])

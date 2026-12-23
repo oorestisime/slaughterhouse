@@ -94,57 +94,100 @@ priv fn name_text(s: str, dots: bool) -> str {
 
 pub fn TableInfo.full_name(t: TableInfo) -> str { "${name_text(t.database, false)}.${name_text(t.name, false)}" }
 
-/// What follows `first second` in a CREATE statement, up to the next clause.
-pub fn clause(sql: str, first: str, second: str) -> str {
-    let ps = solid(sql)
+/// How deep in parentheses and brackets each piece is. The brackets themselves count as outside.
+pub fn depths(sql: str, ps: Vec<Piece>) -> Vec<u64> {
+    let out: Vec<u64> = []
     let depth: u64 = 0
-    let from: Option<u64> = .None
-    for i in 0..ps.len() {
-        let p = ps[i]
-        if p.kind is .Other { if sql.byte(p.from) == '(' { depth += 1 } else if sql.byte(p.from) == ')' && depth > 0 { depth -= 1 } }
-        // `shop.order` is a name.
-        if depth > 0 || !(p.kind is .Word) || i > 0 && sql.byte(ps[i - 1].from) == '.' { continue }
-        if from is .Some(a) {
-            for w in ["PARTITION", "PRIMARY", "ORDER", "SAMPLE", "TTL", "SETTINGS", "COMMENT", "DEFINER", "SQL", "AS", "SOURCE", "LIFETIME", "LAYOUT", "RANGE"] { if word_is(sql, p, w) { return sql[a..p.from].trim().clone() } }
-        } else if word_is(sql, p, first) && (second == "" || i + 1 < ps.len() && word_is(sql, ps[i + 1], second)) { from = .Some(if second == "" { p.to } else { ps[i + 1].to }) } else if word_is(sql, p, "AS") { return "" }
+    for p in ps {
+        let b: u8 = if p.kind is .Other { sql.byte(p.from) } else { 0 }
+        if (b == ')' || b == ']' || b == '}') && depth > 0 { depth -= 1 }
+        out.push(depth)
+        if b == '(' || b == '[' || b == '{' { depth += 1 }
     }
-    match from { .Some(a) => sql[a..sql.len()].trim().clone(), .None => "" }
+    out
+}
+
+/// A CREATE statement as the server writes it, cut into its clauses: `ORDER BY` with `(a, b)`, `(` with the
+/// columns, `AS` with the query. All that follows the name is in one of them, so whoever compares them
+/// all misses nothing. The server writes keywords in capitals, and a column may be called `source`.
+pub fn sections(sql: str) -> Vec<(str, str)> {
+    let ps = solid(sql)
+    let deep = depths(sql, ps)
+    let out: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i < ps.len() && !one_of("TABLE VIEW DICTIONARY", sql[ps[i].from..ps[i].to]) { i += 1 }
+    if i >= ps.len() { return out }
+    let dictionary = sql[ps[i].from..ps[i].to] == "DICTIONARY"
+    i += if i + 2 < ps.len() && sql.byte(ps[i + 2].from) == '.' { 4 } else { 2 }
+    let name = "rest"
+    let from: u64 = if i < ps.len() { ps[i].from } else { sql.len() }
+    // Before the columns and the engine of a view comes when it runs and where it writes to.
+    let head = true
+    while i < ps.len() {
+        let word: str = if ps[i].kind is .Word || ps[i].kind is .Other { sql[ps[i].from..ps[i].to].clone() } else { "" }
+        let next: str = if i + 1 < ps.len() { sql[ps[i + 1].from..ps[i + 1].to].clone() } else { "" }
+        let text = i + 1 < ps.len() && ps[i + 1].kind is .Text
+        let found: u64 = if deep[i] > 0 || i > 0 && sql.byte(ps[i - 1].from) == '.' { 0 } else { match word {
+            "(" if head => 1,
+            "REFRESH" | "TO" if head => 1,
+            "PARTITION" | "ORDER" | "SAMPLE" if next == "BY" => 2,
+            "PRIMARY" | "UNIQUE" if next == "KEY" => 2,
+            "ENGINE" | "DEFINER" | "WATERMARK" | "ALLOWED_LATENESS" if next == "=" => 1,
+            "SQL" if next == "SECURITY" => 2,
+            "TTL" | "AS" => 1,
+            // Those of a refresh stay with it.
+            "SETTINGS" if !head || name != "REFRESH" => 1,
+            "COMMENT" if text => 1,
+            "SOURCE" | "LIFETIME" | "LAYOUT" | "RANGE" if dictionary && next == "(" => 1,
+            _ => 0,
+        } }
+        if found == 0 { i += 1; continue }
+        out.push((name, sql[from..ps[i].from].trim().clone()))
+        name = if found == 2 { "${word} ${next}" } else { word.clone() }
+        if word != "REFRESH" && word != "TO" { head = false }
+        from = if word == "(" { ps[i].from } else { ps[i + found - 1].to }
+        if word == "AS" { break }
+        i += found
+        if word == "(" {
+            while i < ps.len() && !(deep[i] == 0 && sql.byte(ps[i].from) == ')') { i += 1 }
+            let end: u64 = if i < ps.len() { ps[i].to } else { sql.len() }
+            out.push((name, sql[from..end].clone()))
+            name = "rest"
+            from = end
+            i += 1
+        }
+    }
+    out.push((name, sql[from..sql.len()].trim().clone()))
+    out.filter({ x => x.1 != "" })
+}
+
+/// One of them, or nothing.
+pub fn clause(sql: str, name: str) -> str {
+    for (what, text) in sections(sql) { if what == name { return text.clone() } }
+    ""
 }
 
 /// Where a materialized view writes to, or nothing if it keeps its rows itself.
 pub fn written_to(sql: str) -> str {
-    let ps = solid(sql)
-    let depth: u64 = 0
-    for i in 0..ps.len() {
-        let p = ps[i]
-        if p.kind is .Other { if sql.byte(p.from) == '(' { depth += 1 } else if sql.byte(p.from) == ')' && depth > 0 { depth -= 1 } }
-        if depth > 0 || i > 0 && sql.byte(ps[i - 1].from) == '.' { continue }
-        if word_is(sql, p, "AS") || word_is(sql, p, "ENGINE") { return "" }
-        if word_is(sql, p, "TO") && i + 1 < ps.len() && !word_is(sql, ps[i + 1], "INNER") {
-            let last: u64 = if i + 3 < ps.len() && sql.byte(ps[i + 2].from) == '.' { i + 3 } else { i + 1 }
-            return sql[ps[i + 1].from..ps[last].to].clone()
-        }
-    }
-    ""
+    let to = clause(sql, "TO")
+    if to.starts_with("INNER ") { "" } else { to }
 }
 
-/// What is between the parentheses of a CREATE statement: columns, indexes and the like.
-pub fn items(sql: str) -> Vec<str> {
+/// What commas separate between the parentheses that `sql` begins and ends with.
+pub fn parts(sql: str) -> Vec<str> {
     let out: Vec<str> = []
-    let depth: u64 = 0
-    let from: Option<u64> = .None
     let ps = solid(sql)
-    for i in 0..ps.len() {
-        let p = ps[i]
-        let b: u8 = if p.kind is .Other { sql.byte(p.from) } else { 0 }
-        // Without a list of columns, those are the parentheses of a query or an engine.
-        if depth == 0 && (word_is(sql, p, "AS") || word_is(sql, p, "ENGINE")) && !(i > 0 && sql.byte(ps[i - 1].from) == '.') { break }
-        if depth == 1 && (b == ',' || b == ')') { if from is .Some(a) { out.push(sql[a..p.from].trim().clone()) }; from = .None }
-        if b == '(' { depth += 1 } else if b == ')' && depth > 0 { depth -= 1; if depth == 0 { break } }
-        if depth == 1 && (b == '(' || b == ',') && i + 1 < ps.len() { from = .Some(ps[i + 1].from) }
+    if ps.len() < 3 { return out }
+    let deep = depths(sql, ps)
+    let from = ps[0].to
+    for i in 1..ps.len() {
+        if i + 1 == ps.len() || deep[i] == 1 && ps[i].kind is .Other && sql.byte(ps[i].from) == ',' { out.push(sql[from..ps[i].from].trim().clone()); from = ps[i].to }
     }
     out
 }
+
+/// The columns, indexes and the like of a CREATE statement.
+pub fn items(sql: str) -> Vec<str> { parts(clause(sql, "(")) }
 
 /// The indexes and projections among them.
 pub fn extras(sql: str) -> Vec<str> { items(sql).filter({ x => x.starts_with("INDEX ") || x.starts_with("PROJECTION ") }) }
@@ -187,7 +230,7 @@ priv fn key_text(key: str) -> str {
 
 /// `ReplacingMergeTree(updated)`, as the server has it. For a materialized view, of what it keeps its rows in.
 priv fn made_engine(made: str) -> str {
-    let e = clause(made, "ENGINE", "")
+    let e = clause(made, "ENGINE")
     if e.starts_with("= ") { e[2..e.len()].clone() } else { e }
 }
 
@@ -213,10 +256,10 @@ priv fn TableInfo.layout(t: TableInfo, cols: Vec<ColumnInfo>, most: u64, color: 
     let out: Vec<str> = []
     if made.contains("MergeTree") && t.engine == "MaterializedView" || t.engine.ends_with("MergeTree") {
         let own = t.engine != "MaterializedView"
-        let sorted = key_text(if own { t.sorted } else { clause(t.made, "ORDER", "BY") })
-        let primary = key_text(if own { t.primary } else { clause(t.made, "PRIMARY", "KEY") })
-        let partition: str = if own { t.partition.clone() } else { clause(t.made, "PARTITION", "BY") }
-        let ttl = clause(t.made, "TTL", "")
+        let sorted = key_text(if own { t.sorted } else { clause(t.made, "ORDER BY") })
+        let primary = key_text(if own { t.primary } else { clause(t.made, "PRIMARY KEY") })
+        let partition: str = if own { t.partition.clone() } else { clause(t.made, "PARTITION BY") }
+        let ttl = clause(t.made, "TTL")
         let key: str = if sorted == "" { if partition == "" { "no sort key, so a query reads everything" } else { "no sort key" } } else { "sorted by (${cut_to(visible(sorted, false), most)})" }
         let rest = ""
         if primary != "" && primary != sorted { rest = "${rest}; primary key (${cut_to(visible(primary, false), most)})" }
@@ -233,11 +276,11 @@ priv fn TableInfo.layout(t: TableInfo, cols: Vec<ColumnInfo>, most: u64, color: 
         "Merge" if args.len() > 1 => out.push("  reads all tables of ${visible(unquote(args[0]), false)} that match ${visible(unquote(args[1]), false)}"),
         "Kafka" | "RabbitMQ" | "NATS" | "S3Queue" | "AzureQueue" | "FileLog" => out.push("  a stream, not for queries: a materialized view moves its rows to a table"),
         "Dictionary" => {
-            let key = key_text(clause(t.made, "PRIMARY", "KEY"))
+            let key = key_text(clause(t.made, "PRIMARY KEY"))
             let keys: Vec<str> = key.split(",").map({ k => unquote(k.trim()) })
             let value = ""
             for c in cols { if value == "" && !keys.any({ k => k == c.name }) { value = c.name.clone() } }
-            if key != "" { out.push("  keyed by ${visible(key, false)}${if value != "" && clause(t.made, "RANGE", "") == "" { ", as in dictGet('${visible(t.database, false)}.${visible(t.name, false)}', '${visible(value, false)}', ${if keys.len() > 1 { "(${visible(key, false)})" } else { visible(key, false) }})" } else { "" }}") }
+            if key != "" { out.push("  keyed by ${visible(key, false)}${if value != "" && clause(t.made, "RANGE") == "" { ", as in dictGet('${visible(t.database, false)}.${visible(t.name, false)}', '${visible(value, false)}', ${if keys.len() > 1 { "(${visible(key, false)})" } else { visible(key, false) }})" } else { "" }}") }
         }
         _ => {}
     }
