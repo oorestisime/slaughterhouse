@@ -194,7 +194,7 @@ priv fn work(c: Cli, look: Look) -> u8 needs { Shell, Screen, std.sys.Signals } 
 
 priv const ROWS_HELP: str = "--rows is only for -f compact. For other formats, put LIMIT in the query"
 
-priv fn max_rows(c: Cli) -> u64 { match c.rows { .Some(0) => std.u64.MAX, .Some(n) => n, .None => SHORT_ROWS } }
+priv fn max_rows(c: Cli) -> Option<u64> { if c.rows is .Some(0) { .Some(std.u64.MAX) } else { c.rows } }
 
 /// Whether the result of `st` comes out compact, given the format for all of them.
 priv fn is_compact(st: Statement, format: Option<Format>) -> bool {

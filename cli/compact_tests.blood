@@ -35,8 +35,8 @@ test "one line per row, and none of them reads like the last line" {
 test "long values are cut, and rows stop at the limit or the size" {
     provide { std.sys.Host } {
         let long = "x".repeat(1434)
-        let (one, p) = compact(strings("s", [long.clone()])?, 100)?
-        assert one == "s String\n${"x".repeat(200)}…(+1234 chars)\n" && p.cut && !p.full()
+        let (six, p) = compact(strings("s", [long.clone(), "a", "b", "c", "d", "e"])?, 100)?
+        assert six == "s String\n${"x".repeat(200)}…(+1234 chars)\na\nb\nc\nd\ne\n" && p.cut && !p.full()
         let (two, q) = compact(strings("s", ["a", "b", "c"])?, 2)?
         assert two == "s String\na\nb\n" && q.full() && !q.short.heavy
         let (_, exact) = compact(strings("s", ["a", "b"])?, 2)?
@@ -45,6 +45,36 @@ test "long values are cut, and rows stop at the limit or the size" {
         for _ in 0..500 { rows.push(long.clone()) }
         let (many, h) = compact(strings("s", rows)?, std.u64.MAX)?
         assert h.full() && h.short.heavy && many.len() <= SHORT_SIZE && many.len() > SHORT_SIZE - 300
+    }
+}
+
+test "a few rows keep long values whole while there is room" {
+    provide { std.sys.Host } {
+        let long = "x".repeat(6000)
+        let (one, p) = compact(strings("s", [long.clone(), "a"])?, 100)?
+        assert one == "s String\n${long}\na\n" && !p.cut
+        // Together too long, so all are cut the same.
+        let (two, q) = compact(strings("s", [long.clone(), long.clone(), long.clone()])?, 100)?
+        let short = "${"x".repeat(200)}…(+5800 chars)\n"
+        assert two == "s String\n${short}${short}${short}" && q.cut
+        let (huge, r) = compact(strings("s", ["y".repeat(12_021)])?, 100)?
+        assert huge == "s String\n${"y".repeat(12_000)}…(+21 chars)\n" && r.cut
+        // A plan is not held to 200 characters, however many rows it has.
+        let b = strings("explain", ["a", "b", "c", "d", "e", "f", "z".repeat(3000)])?
+        let e = Printer { format: .Compact, tty: false, color: false, width: 0, short: Short { value: LONG_VALUE } }
+        let out = std.bytes.Bytes.new()
+        e.block(b, "UTC", mut out)?
+        e.end(mut out)
+        assert !e.cut && out.len() > 3000
+    }
+}
+
+test "a single value of several lines is plain text, unless a terminal would obey it" {
+    provide { std.sys.Host } {
+        assert compact(strings("s", ["# 1 row in 2 ms\n\tit's \\\n"])?, 100)?.0 == "s String, as 3 lines of plain text:\n# 1 row in 2 ms\n\tit's \\\n\n"
+        assert compact(strings("s", ["a\n\x1b[2J"])?, 100)?.0 == "s String\na\\n\\x1b[2J\n"
+        assert compact(strings("s", ["it's"])?, 100)?.0 == "s String\nit\\'s\n"
+        assert compact(strings("s", ["a\nb", "c"])?, 100)?.0 == "s String\na\\nb\nc\n"
     }
 }
 

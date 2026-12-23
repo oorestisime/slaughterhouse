@@ -16,8 +16,8 @@ pub linear struct Session {
     moved: bool = false,
     /// Whether a file such as Parquet went to the output already.
     wrote: bool = false,
-    /// The most rows of a compact result.
-    max_rows: u64 = SHORT_ROWS,
+    /// The most rows of a compact result, if someone said.
+    max_rows: Option<u64> = .None,
 }
 
 /// Every setting this client knows to hold for `sql`; later ones win.
@@ -168,7 +168,12 @@ pub fn Session.run(mut s: Session, st: Statement, format: Option<Format>, look: 
     if named is .Some(n) { if far_format(n) is .Some(name) { fail .Usage("${name} is for files, as in: slaughter \"SELECT ... FORMAT ${name}\" > file") } }
     if named is .Some(n) { f = Format.named(n) ?? fail .Usage("cannot write ${n}; there is ${FORMATS}") }
     if st.vertical { f = .Vertical }
-    let p = Printer { format: f, tty: look.tty, color: look.color, width: look.width, short: Short { max: s.max_rows } }
+    let ps = solid(sql)
+    // A plan is one thing in many rows, so only the size of the whole ends it.
+    let plan = ps.len() > 0 && word_is(sql, ps[0], "EXPLAIN")
+    let short = Short { max: s.max_rows ?? if plan { std.u64.MAX } else { SHORT_ROWS } }
+    if plan { short.value = LONG_VALUE }
+    let p = Printer { format: f, tty: look.tty, color: look.color, width: look.width, short: move short }
     let w = Watch { signals, line: look.tty && std.sys.Stdio.is_tty(2), color: look.color, width: look.width, since: std.sys.Clock.now() }
     let b = slaughter.Block.new()
     let out = std.bytes.Bytes.new()
@@ -190,12 +195,15 @@ pub fn Session.run(mut s: Session, st: Statement, format: Option<Format>, look: 
             break
         }
         more = try { s.next(mut b, mut w)? } catch { e => {
-            if f is .Compact { let _ = write_out("# Failed after ${rows_text(p.rows)}; the result is not complete.\n")? }
+            if f is .Compact {
+                p.end(mut out)
+                out.push_str("# Failed after ${rows_text(p.rows)}; the result is not complete.\n")
+                let _ = write_out(out.view_of())?
+            }
             fail e
         } }
     }
     p.end(mut out)
-    let ps = solid(sql)
     if f is .Compact {
         let insert = s.conn.progress.written_rows > 0 || ps.len() > 0 && word_is(sql, ps[0], "INSERT")
         out.push_str(p.foot((std.sys.Clock.now() - w.since) / 1_000_000, w.stopping, insert, s.conn.progress))

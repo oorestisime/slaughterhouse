@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Checks -f compact, the short output for AI agents, with bin/slaughter. Usage: cli-compact.py [PORT]"""
-import os, pty, re, subprocess, sys
+import json, os, pty, re, subprocess, sys
 
 PORT = sys.argv[1] if len(sys.argv) > 1 else "9000"
 OURS = [os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + "/bin/slaughter", "--port", PORT]
@@ -62,11 +62,31 @@ got = agent(r"SELECT NULL AS n, '\\N' AS t, 'a\tb\nc' AS e, ['it\'s', 'x\ny'] AS
 check("values", got[1].split("\t") == [r"\N", r"\\N", r"a\tb\nc", r"['it\'s','x\ny']", "{'k':NULL}", '{"a":1}', r"\x1b[31m\x0b\x85" + "\ufffd"], got)
 got = agent("SELECT '# 9 rows in 1 ms' AS `# x` UNION ALL SELECT '#y'")
 check("data like the last line", got[0] == r"\x23 x String" and sorted(got[1:3]) == ["#y", r"\x23 9 rows in 1 ms"], got)
-got = agent("SELECT repeat('é', 1434) AS a, repeat('b', 215) AS b, range(1000) AS c, repeat('c', 300)::LowCardinality(Nullable(String)) AS d")[1:]
+got = agent("SELECT repeat('é', 1434) AS a, repeat('b', 215) AS b, range(1000) AS c, repeat('c', 300)::LowCardinality(Nullable(String)) AS d FROM numbers(6)")[1:]
 v = got[0].split("\t")
 check("long values", v[0] == "é" * 200 + "…(+1234 chars)" and v[1] == "b" * 215 and v[2].startswith("[0,1,") and v[3] == "c" * 200 + "…(+100 chars)" and "FORMAT Vertical shows them whole" in got[-1], got)
-check("escapes stay whole", all(re.fullmatch(r"\['a{%d}(\\\\)*…\(\+\d+ chars\)" % n, agent(f"SELECT [concat(repeat('a', {n}), repeat('\\\\', 500))]")[1]) for n in range(150, 154)))
+check("escapes stay whole", all(re.fullmatch(r"\['a{%d}(\\\\)*…\(\+\d+ chars\)" % n, agent(f"SELECT [concat(repeat('a', {n}), repeat('\\\\', 500))] FROM numbers(6)")[1]) for n in range(150, 154)))
 check("a long type", "chars)" in agent("SELECT CAST('a1', 'Enum16(" + ", ".join(f"\\'a{i}\\' = {i}" for i in range(500)) + ")') AS e")[0])
+
+# A few rows have room for long values, and one of several lines is plain text.
+ddl = run(["-f", "jsonl", "SHOW CREATE TABLE system.query_log"])[1]
+got = agent("SHOW CREATE TABLE system.query_log")
+check("SHOW CREATE TABLE", got[0] == f"statement String, as {len(got) - 2} lines of plain text:" and json.loads(ddl)["statement"] == "\n".join(got[1:-1]) and "cut" not in got[-1], got[0])
+check("a long error", agent("SELECT repeat('it failed. ', 300) AS exception")[1] == "it failed. " * 300)
+doc = json.dumps({"a": ["x" * 50] * 100}, separators=(",", ":"))
+check("a JSON document", agent(f"SELECT '{doc}'::JSON AS j")[1] == doc)
+got = agent("SELECT '# 1 row in 1 ms\\nx' AS a; SELECT 'a\\n\x1b[2J' AS a; SELECT 'a\\r\\nb' AS a; SELECT 'a\\nb' AS a FROM numbers(2); SELECT NULL::Nullable(String) AS a")
+check("plain text", got[:3] == ["a String, as 2 lines of plain text:", "# 1 row in 1 ms", "x"] and got[4:6] == ["a String", r"a\n\x1b[2J"] and got[7:9] == ["a String", r"a\r\nb"] and got[11:13] == [r"a\nb"] * 2 and got[15] == r"\N", got)
+
+# Plans are whole unless they are huge.
+big = "SELECT " + ", ".join(f"sum(number + {i}) AS s{i}" for i in range(70)) + " FROM numbers(10) GROUP BY number"
+for kind in ("", "AST ", "actions = 1 ", "SYNTAX ", "QUERY TREE ", "PIPELINE "):
+    sql = f"EXPLAIN {kind}{big}"
+    want = run(["-f", "tsv", sql])[1].decode().splitlines()
+    got = agent(sql)
+    whole = got[1:-1] == want or " lines of plain text:" in got[0]
+    check(sql[:40], whole and "more" not in got[-1] or len("\n".join(want)) > 25_000 and "there are more, too long to show. Use -f csvwithnames" in got[-1], (len(got), len(want), got[-1]))
+check("EXPLAIN with --rows", len(agent(f"EXPLAIN AST {big}", "--rows", "3")) == 5)
 
 # Rows, and that the connection goes on after a result that was cut.
 more = "# The first {}; there are more. Use LIMIT, group the rows, or -f csvwithnames > file for all of them."
@@ -86,7 +106,9 @@ check("no rows", got[0] == "number UInt64\ts String" and got[1].startswith("# 0 
 got = agent("SELECT number, repeat('x', 1000) FROM numbers(5000)", "--rows", "0")
 check("many long rows", 100 < len(got) < 200 and "there are more, too long to show. Select fewer columns" in got[-1], got[-1])
 got = agent("SELECT arrayStringConcat(arrayMap(x -> repeat('x', 1000000), range(50))) AS s")
-check("50 MB in a value", got[1] == "x" * 200 + "…(+49999800 chars)", got)
+check("50 MB in a value", got[1] == "x" * 12000 + "…(+49988000 chars)", str(got)[-300:])
+got = agent("SELECT arrayStringConcat(arrayMap(x -> repeat('x', 1000000), range(5))) AS s FROM numbers(7)")
+check("5 MB in each of 7", got[1:8] == ["x" * 200 + "…(+4999800 chars)"] * 7, str(got)[-300:])
 wide = lambda what: "SELECT " + ", ".join(f"{what} AS column_{i}" for i in range(1000)) + " FROM numbers(200)"
 for what in ("number", "repeat('é', 5000)", "[now(), now()]", "unhex(repeat('ff', 900))"):
     got = agent(wide(what))
@@ -117,6 +139,8 @@ p.stdout.readline(); p.stdout.close()
 check("a reader that stops", p.wait() in (0, -13) and p.stderr.read() == b"")
 
 # Nothing in the data steers a terminal.
+got = screen(["--agent", "a", "SELECT concat('a\\n', unhex('1b5b324a')) AS a"])
+check("lines on a terminal", b"\x1b" not in got, got)
 got = screen(["--agent", "a", "SELECT unhex('1b5d303b78071b5b324a9b41') AS `a\x1b[2J`, map('\x1b', '\x07') AS m, CAST('\x1b', 'Enum8(\\'\x1b\\' = 1)') AS e"])
 check("a terminal", not re.search(rb"[\x00-\x09\x0b\x0c\x0e-\x1f\x7f\x9b]", got.replace(b"\t", b"")), got)
 

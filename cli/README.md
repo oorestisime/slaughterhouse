@@ -51,13 +51,14 @@ Formats: `table`, `vertical`, `csv`, `csvwithnames`, `tsv`, `tsvwithnames`, `jso
 $ slaughter --agent claude "SELECT id, city, note FROM visits"
 id UInt64	city LowCardinality(String)	note Nullable(String)
 1	Athens	\N
-2	Berlin	Asked for a table by the window, then for…(+1234 chars)
-# 2 rows in 3 ms, read 2 rows (1.4 KiB). Long values are cut; FORMAT Vertical shows them whole.
+...
+9	Berlin	Asked for a table by the window, then for…(+1234 chars)
+# 9 rows in 3 ms, read 9 rows (1.7 KiB). Long values are cut; FORMAT Vertical shows them whole.
 ```
 
-With `--agent NAME` or `SLAUGHTER_AGENT`, results are `compact` unless you name another format; `-f compact` gives the same to anyone. No result is much over 30 KB, whatever the query: it stops after 100 rows, or `--rows N` with 0 for no limit, cuts values at about 200 characters, and leaves out columns when there are hundreds. The last line begins with `# ` and says what is missing. If it is not there, the result is not complete.
+With `--agent NAME` or `SLAUGHTER_AGENT`, results are `compact` unless you name another format; `-f compact` gives the same to anyone. No result is much over 30 KB, whatever the query: it stops after 100 rows, or `--rows N` with 0 for no limit, cuts values at about 200 characters, and leaves out columns when there are hundreds. Up to 5 rows are left whole as long as they take less than 15 KB, so `SHOW CREATE TABLE` and a JSON document are not cut, and `EXPLAIN` stops only at 30 KB. The last line begins with `# ` and says what is missing. If it is not there, the result is not complete.
 
-Values are escaped as in TSV. Control characters are written like `\x1b`, bytes that are not UTF-8 become `�`, and a row that begins with `# ` starts with `\x23` instead, so only the last line looks like the last line.
+Values are escaped as in TSV. Control characters are written like `\x1b`, bytes that are not UTF-8 become `�`, and a row that begins with `# ` starts with `\x23` instead, so only the last line looks like the last line. A single value of several lines is printed as it is, and the first line says how many there are: `statement String, as 14 lines of plain text:`.
 
 ### Parquet, Arrow, ORC and Avro
 
@@ -135,6 +136,6 @@ GRANT SELECT ON system.events TO watcher;      -- queries a second
 - A large insert is not all or nothing: if a value is refused far into a file, rows before it may be in the table.
 - ClickHouse reads floats inside arrays and maps quickly rather than exactly, so their last digit can change.
 - `NO_COLOR=1` turns the colours off.
-- Tables on a terminal stop after 10,000 rows, and `compact` after 100. Everything else prints all of them.
+- Tables on a terminal stop after 10,000 rows, and `compact` after 100, except for `EXPLAIN`. Everything else prints all of them.
 
 </details>

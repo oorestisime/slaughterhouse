@@ -128,6 +128,7 @@ pub fn Printer.block(mut p: Printer, b: slaughter.Block, zone: str, mut out: std
 pub fn Printer.end(mut p: Printer, mut out: std.bytes.Bytes) {
     match p.format {
         .Table => put_table(mut p, mut out),
+        .Compact => put_short_rest(mut p, mut out),
         .Json => if p.plans.len() > 0 {
             if p.rows > 0 { out.push_byte('\n') }
             out.push_str("\t],\n\n\t\"rows\": ")
@@ -174,7 +175,7 @@ priv fn put_head(mut p: Printer, mut out: std.bytes.Bytes) {
             for x in p.plans { out.push_str(if x.is_number() { "-:|" } else { ":-|" }) }
             out.push_byte('\n')
         }
-        .Compact => put_short_head(mut p, mut out),
+        .Compact => put_short_head(mut p),
         _ => {}
     }
 }
