@@ -49,16 +49,15 @@ pub fn plain(text: str, db: str, refs: bool) -> str {
         }
         let of = i > 1 && last == "(" && ps[i - 2].kind is .Word && (text[ps[i - 2].from..ps[i - 2].to].starts_with("dict") || text[ps[i - 2].from..ps[i - 2].to].starts_with("joinGet"))
         let named = i + 2 < ps.len() && text[ps[i + 1].from..ps[i + 1].to] == "." && (p.kind is .Word && word == db || p.kind is .Quoted && unquote(word) == db)
-        // The server writes `IN shop.n` as `IN (shop.n)`.
-        let listed = last == "(" && i > 1 && !called && text[ps[i - 2].from..ps[i - 2].to] == "IN" && i + 3 < ps.len() && text[ps[i + 3].from..ps[i + 3].to] == ")"
-        let table = of || last == "IN" || listed || from[from.len() - 1] && (refs && last != "." || last == "FROM" || last == "JOIN" || last == "," || last == "(")
+        // The server writes `IN shop.n` as `IN (shop.n)`, which can also be a field of a column, so that stays.
+        let table = of || last == "IN" || from[from.len() - 1] && (refs && last != "." || last == "FROM" || last == "JOIN" || last == "," || last == "(")
         // `shop.visits.city`, if it reads from shop.visits and nothing in the query is itself called shop.
         let whole = named && last != "." && !called && i + 4 < ps.len() && text[ps[i + 3].from..ps[i + 3].to] == "." && !(ps[i + 4].kind is .Other) && reads(text, ps, text[p.from..ps[i + 2].to])
         if db != "" && named && (table || whole) { out.push_str("{db}."); done = ps[i + 1].to; i += 2; continue }
         if db != "" && of && word.starts_with("'${db}.") { out.push_str("'{db}"); done = p.from + 1 + db.len() }
         // merge('shop', '^v') and cluster('c', 'shop', 'v')
         let first = i > 1 && last == "(" && word_is(text, ps[i - 2], "merge") || last == "," && from[from.len() - 1]
-        if db != "" && first && p.kind is .Text && i + 1 < ps.len() && text[ps[i + 1].from..ps[i + 1].to] == "," && unquote(word) == db { out.push_str("'{db}'"); done = p.to }
+        if db != "" && first && (p.kind is .Text && unquote(word) == db || p.kind is .Word && word == db) && i + 1 < ps.len() && text[ps[i + 1].from..ps[i + 1].to] == "," { out.push_str("'{db}'"); done = p.to }
         i += 1
     }
     out.push_str(text[done..text.len()])

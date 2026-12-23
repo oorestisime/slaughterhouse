@@ -89,7 +89,7 @@ priv fn a_query(mut t: std.Tape, deep: u64) -> str {
     out = "${out}SELECT ${maybe(mut t, "DISTINCT ")}${an_expr(mut t, 2)}${if t.bool() { " AS z" } else { "" }}, ${if from == "◆.visits" && t.bool() { "◆.visits.a" } else { an_expr(mut t, 1) }} FROM ${from}"
     if t.pick(4) == 0 { out = "${out} ${pick_of(mut t, "ARRAY|LEFT ARRAY")} JOIN ${a_name(mut t)} AS e" }
     if t.pick(3) == 0 { out = "${out} ${pick_of(mut t, "INNER|LEFT|GLOBAL ANY LEFT")} JOIN ${a_table(mut t)} AS j ${if t.bool() { "ON a = j.a" } else { "USING (a)" }}" }
-    if t.bool() { out = "${out} WHERE ${match t.pick(3) { 0 => "a ${pick_of(mut t, "IN|NOT IN|GLOBAL IN")} (${a_table(mut t)})", 1 if deep > 0 => "a IN (${a_query(mut t, d)})", _ => an_expr(mut t, 2) }}" }
+    if t.bool() { out = "${out} WHERE ${match t.pick(3) { 0 => "a ${pick_of(mut t, "IN|NOT IN|GLOBAL IN")} ${a_table(mut t)}", 1 if deep > 0 => "a IN (${a_query(mut t, d)})", _ => an_expr(mut t, 2) }}" }
     if t.pick(3) == 0 { out = "${out} GROUP BY ${a_name(mut t)}, ${an_expr(mut t, 1)}${maybe(mut t, " WITH TOTALS")}${maybe(mut t, " HAVING count() > 1")}" }
     if t.pick(4) == 0 { out = "${out} ORDER BY ${a_name(mut t)} ${pick_of(mut t, "ASC|DESC NULLS LAST")}${maybe(mut t, " LIMIT 10")}" }
     if deep > 0 && t.pick(5) == 0 { out = "${out} UNION ALL ${a_query(mut t, d)}" }

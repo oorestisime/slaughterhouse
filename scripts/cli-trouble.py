@@ -69,7 +69,8 @@ check("inserts slow down", any(l.startswith("✗ parts") and "125 parts" in l fo
 
 # A table goes by its own limits, and by the size of its parts and all of them together, as inserts do.
 OWN = {"low": ("parts_to_delay_insert = 10, parts_to_throw_insert = 12", "12 parts in partition 0; inserts slow down at 10 and fail at 12"), "total": ("max_parts_in_total = 10", "10 parts in all; inserts fail at 10"),
-       "large": ("parts_to_delay_insert = 10, parts_to_throw_insert = 12, max_avg_part_size_for_too_many_parts = 1", ""), "inactive": ("inactive_parts_to_delay_insert = 14", "")}
+       "large": ("parts_to_delay_insert = 10, parts_to_throw_insert = 12, max_avg_part_size_for_too_many_parts = 1", ""), "small": ("parts_to_delay_insert = 0, parts_to_throw_insert = 12, max_avg_part_size_for_too_many_parts = '1ki'", "12 parts in partition 0; inserts fail at 12"),
+       "many": ("max_parts_in_total = '1K'", ""), "inactive": ("inactive_parts_to_delay_insert = 14", "")}
 for name, (settings, note) in OWN.items():
     theirs(f"CREATE TABLE {D}.{name} (a UInt8) ENGINE = MergeTree PARTITION BY {'a' if name == 'total' else '0 * a'} ORDER BY a SETTINGS {settings}; SYSTEM STOP MERGES {D}.{name}")
     theirs("".join(f"INSERT INTO {D}.{name} VALUES ({i});" for i in range(12)), False)
@@ -79,7 +80,7 @@ lines = [l for l in trouble(filter=f"{D} parts").split("\n") if l[:2] in ("✗ "
 for name, (_, note) in OWN.items():
     found = [l for l in lines if f".{name} " in l]
     check(f"parts of {name}", [note in l and l[0] == "✗" for l in found] == ([True] if note else []), found)
-check("the worst first", [l[0] for l in lines] == sorted((l[0] for l in lines), key="✗!".index) and len(lines) == 58, len(lines))
+check("the worst first", [l[0] for l in lines] == sorted((l[0] for l in lines), key="✗!".index) and len(lines) == 59, len(lines))
 
 # Names that a terminal or a server would obey.
 odd = "`a\\'; DROP TABLE x --\x1b[31m\n`"

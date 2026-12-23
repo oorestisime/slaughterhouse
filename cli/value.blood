@@ -189,11 +189,14 @@ priv fn row_is_null(p: Plan, c: slaughter.Column, i: u64) -> bool {
 /// Appends row `i` as one cell.
 pub fn put_cell(p: Plan, c: slaughter.Column, i: u64, style: Style, mut out: std.bytes.Bytes) {
     if style is .Json { put_json(p, c, i, mut out); return }
-    if row_is_null(p, c, i) { out.push_str(if style is .Plain { "NULL" } else { "\\N" }); return }
     match p.leaf {
-        .Nullable => put_cell(p.kids[0], c.child(0), i, style, mut out),
-        .Dict => put_cell(p.kids[0], c.child(0), c.key_at(i), style, mut out),
-        .Variant => if c.variant_at(i) is .Some((k, row)) { put_cell(p.kids[k], c.child(k), row, style, mut out) },
+        .Nullable => if c.is_null(i) { put_null(style, mut out) } else { put_cell(p.kids[0], c.child(0), i, style, mut out) },
+        .Dict => {
+            let k = c.key_at(i)
+            if k == 0 && c.ty.nullable { put_null(style, mut out) } else { put_cell(p.kids[0], c.child(0), k, style, mut out) }
+        }
+        .Nothing => put_null(style, mut out),
+        .Variant => put_variant(p, c, i, style, mut out),
         _ => if style is .Csv && holds_quotes(p) {
             out.push_byte('"')
             let from = out.len()
@@ -202,6 +205,14 @@ pub fn put_cell(p: Plan, c: slaughter.Column, i: u64, style: Style, mut out: std
             out.push_byte('"')
         } else { put_plain(p, c, i, style, mut out) },
     }
+}
+
+priv fn put_null(style: Style, mut out: std.bytes.Bytes) { out.push_str(if style is .Plain { "NULL" } else { "\\N" }) }
+
+/// On its own, as it would slow down all other cells.
+@inline(never)
+priv fn put_variant(p: Plan, c: slaughter.Column, i: u64, style: Style, mut out: std.bytes.Bytes) {
+    if c.variant_at(i) is .Some((k, row)) { put_cell(p.kids[k], c.child(k), row, style, mut out) } else { put_null(style, mut out) }
 }
 
 /// Doubles every `"` from `from` on.
@@ -416,20 +427,23 @@ priv fn put_scalar(p: Plan, c: slaughter.Column, i: u64, mut out: std.bytes.Byte
         .DateTime64 => {
             let unit = pow10(p.scale)
             let v = c.i64_at(i)
-            let secs = floor_div(v, unit)
-            let ticks = v % unit
-            put_stamp(p, secs, (if ticks < 0 { ticks + unit } else { ticks }).to_u64(), mut out)
+            let secs = v / unit
+            let ticks = v - secs * unit
+            if ticks < 0 { ticks += unit; secs -= 1 }
+            put_stamp(p, secs, ticks.to_u64(), mut out)
         }
         .Time | .Time64 => {
             let v: i64 = if p.leaf is .Time { c.i32_at(i).to_i64() } else { c.i64_at(i) }
             let unit = pow10(p.scale)
+            let whole = v / unit
+            let ticks = v - whole * unit
             // What is outside of 999:59:59 keeps its fraction.
-            v = std.num.clamp<i64>(v / unit, -3_599_999, 3_599_999) * unit + v % unit
-            if v < 0 { out.push_byte('-'); v = -v }
-            let secs = (v / unit).to_u64()
+            if whole > 3_599_999 { whole = 3_599_999 } else if whole < -3_599_999 { whole = -3_599_999 }
+            if v < 0 { out.push_byte('-'); whole = -whole; ticks = -ticks }
+            let secs = whole.to_u64()
             put_padded(secs / 3600, 2, mut out)
             put_minutes(secs, mut out)
-            put_ticks((v % unit).to_u64(), p.scale, mut out)
+            put_ticks(ticks.to_u64(), p.scale, mut out)
         }
         .Uuid => {
             let b = fixed_at(p, c, i)
@@ -600,9 +614,10 @@ priv fn put_float(v: f64, single: bool, mut out: std.bytes.Bytes) {
     }
 }
 
-/// 1900-01-01 and 2299-12-31. A server can send days outside of these, and writes them as the nearest.
-priv const FIRST_DAY: i64 = -25_567
-priv const LAST_DAY: i64 = 120_529
+/// 0000-01-01 and 9999-12-31. A server can send days outside of these, and writes them as the nearest. Before
+/// 26.8 it does that from 1900 to 2299, and what is outside of that is shown here as what it is.
+priv const FIRST_DAY: i64 = -719_528
+priv const LAST_DAY: i64 = 2_932_896
 
 /// `YYYY-MM-DD` for a number of days since 1970.
 priv fn put_date(days: i64, mut out: std.bytes.Bytes) {
@@ -623,12 +638,13 @@ priv fn put_date(days: i64, mut out: std.bytes.Bytes) {
 }
 
 priv fn put_stamp(p: Plan, secs: i64, ticks: u64, mut out: std.bytes.Bytes) {
-    // What is far outside comes closer, but keeps its minutes.
-    let near = std.num.clamp<i64>(secs, -3_600_000_000, 10_440_000_000 + secs % 3600)
-    let local = near + match p.zone { .Some(z) => z.offset_at(near).offset_secs.to_i64(), .None => 0 }
+    // A day more on both sides, for the zone.
+    let secs = secs
+    if secs < (FIRST_DAY - 1) * 86_400 { secs = (FIRST_DAY - 1) * 86_400 } else if secs > (LAST_DAY + 2) * 86_400 { secs = (LAST_DAY + 2) * 86_400 }
+    let local = secs + match p.zone { .Some(z) => z.offset_at(secs).offset_secs.to_i64(), .None => 0 }
     let days = floor_div(local, 86_400)
     let s = (local - days * 86_400).to_u64()
-    if days < FIRST_DAY { days = FIRST_DAY; s = 0 } else if days > LAST_DAY { days = LAST_DAY; s = 82_800 + s % 3600 }
+    if days < FIRST_DAY { days = FIRST_DAY; s = 0 } else if days > LAST_DAY { days = LAST_DAY; s = 86_399 }
     put_date(days, mut out)
     out.push_byte(' ')
     put_padded(s / 3600, 2, mut out)
