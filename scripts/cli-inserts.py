@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Inserts random rows of many types with bin/slaughter, as TSV, CSV and JSON, and checks that ClickHouse holds what was sent.
-Then checks what gets refused. Usage: inserts.py [PORT] [ROUNDS]"""
+Then checks what gets refused, and given the HTTP port, Parquet and the like. Usage: cli-inserts.py [PORT] [ROUNDS] [HTTP_PORT]"""
 import atexit, json, os, subprocess, sys
 
 PORT = sys.argv[1] if len(sys.argv) > 1 else "9000"
@@ -203,6 +203,31 @@ cases("a String, b String", [("$ FORMAT CSVWithNames", "b,a\n1,2\n", ['["2","1"]
 create(f"{C}_ids", "a UUID, b UUID")
 run(OURS + [f"INSERT INTO {C}_ids VALUES " + ", ".join(["(generateUUIDv4(), generateUUIDv4())"] * 250)])
 check("random values", theirs(f"SELECT uniqExact(a), uniqExact(b), countIf(a = b) FROM {C}_ids") == b"250\t250\t0\n")
+
+# What the server writes and reads itself, over HTTP: out to a file, and back in.
+if len(sys.argv) > 3:
+    OURS += ["--http-port", sys.argv[3]]
+    D, E = f"{C}_far", f"{C}_far2"
+    create(D, "id UInt64, s String, a Array(Nullable(Int32)), m Map(String, UInt8), d Decimal(18, 4), n Nullable(String)")
+    create(E, "id UInt64, s String, a Array(Nullable(Int32)), m Map(String, UInt8), d Decimal(18, 4), n Nullable(String)")
+    theirs(f"INSERT INTO {D} SELECT number, repeat('x', number % 50), [number, NULL], map('k', number % 200), number / 7, if(number % 3 = 0, NULL, 'v') FROM numbers(300000)")
+    for f in ("Parquet", "Arrow", "ArrowStream", "ORC", "Avro"):
+        cols = "id, s, n" if f == "Avro" else "*"
+        file = run(OURS + [f"SELECT {cols} FROM {D} FORMAT {f}"])
+        theirs(f"TRUNCATE TABLE {E}")
+        # Three of them say themselves what they are.
+        into = f"INSERT INTO {E}" + (" (id, s, n)" if f == "Avro" else "") + (f" FORMAT {f}" if f in ("ArrowStream", "ORC") else "")
+        back = run(OURS + [into], file.stdout)
+        same = theirs(f"SELECT count(), (SELECT count() FROM (SELECT {cols} FROM {D} EXCEPT SELECT {cols} FROM {E})) FROM {E}")
+        check(f, same == b"300000\t0\n", (file.stderr + back.stderr).decode()[:300] + str(same))
+    theirs(f"TRUNCATE TABLE {E}")
+    run(OURS + ["-f", "parquet", f"INSERT INTO {E} (s, id)"], run(OURS + ["-f", "parquet", "USE system; SET max_threads = 3; SELECT currentDatabase() AS s, getSetting('max_threads') AS id"]).stdout)
+    check("USE and SET", theirs(f"SELECT s, id FROM {E}") == b"system\t3\n")
+    for f in ("Parquet", "ArrowStream", "Avro"):
+        r = run(OURS + [f"SELECT number, throwIf(number = 20000000) AS x FROM numbers(30000000) FORMAT {f}"])
+        check(f"{f} that fails halfway", r.returncode == 1 and b"code 395" in r.stderr, r.stderr.decode()[:300])
+    r = run(OURS + [f"INSERT INTO {E} FORMAT Parquet"], file.stdout)
+    check("not Parquet", r.returncode == 1 and theirs(f"SELECT count() FROM {E}") == b"1\n", r.stderr.decode()[:300])
 
 print("all good" if not failed else f"{failed} failed")
 sys.exit(failed > 0)

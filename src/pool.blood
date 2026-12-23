@@ -63,7 +63,7 @@ pub fn Pool.acquire(p: Pool) -> Lease needs { Dial } fails { Error } {
                 drop_ticket(p, move ticket)
             }
             .Ok(.Create { ticket }) => {
-                match move (try open_conn(p.config.conn, p.stubborn)) {
+                match move (try open_conn(p.config.conn, p.stubborn, true)) {
                     .Ok(conn) => return Lease { conn: move conn, ticket: move ticket },
                     .Err(e) => {
                         drop_ticket(p, move ticket)

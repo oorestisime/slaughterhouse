@@ -45,6 +45,15 @@ slaughter < schema.sql                               # several statements
 
 Formats: `table`, `vertical`, `csv`, `csvwithnames`, `tsv`, `tsvwithnames`, `json`, `jsonl`, `markdown`, `null`. `FORMAT CSV` in the query works as well.
 
+### Parquet, Arrow, ORC and Avro
+
+```sh
+slaughter -f parquet "SELECT * FROM visits" > visits.parquet
+slaughter "INSERT INTO visits" < visits.parquet
+```
+
+ClickHouse itself writes and reads these, over its HTTP port: 8443 on ClickHouse Cloud, or `--http-port`. Files are streamed, so they can be larger than memory. Columns go by name. An ORC or Arrow stream file needs its format named, as in `INSERT INTO visits FORMAT ORC`.
+
 ## Insert
 
 ```sh
@@ -102,9 +111,10 @@ GRANT SELECT ON system.events TO watcher;      -- queries a second
 - `Variant`, `Dynamic` and `AggregateFunction` columns need a cast in the query, as in `x::String`.
 - `WITH TOTALS` and `extremes` give the rows without the totals or extremes; `WITH ROLLUP` has them as rows.
 - `INTO OUTFILE` and `FROM INFILE` are `> file` and `< file` here.
+- Parquet, Arrow, ORC and Avro use a connection of their own, so they do not see temporary tables. If an export fails halfway, `slaughter` says so and ends with an error, and the file is not complete.
 - When you stop a query, ClickHouse sends its full text back. `top` drops it.
 - ClickHouse's own `input_format_csv_detect_header=0` and `input_format_tsv_detect_header=0`, with `--set`, keep a first line that looks like column names. A second line that looks like their types has to match the table; if it is a row, name the format, as in `FORMAT CSVWithNames`.
-- Rows are read on this side, so ClickHouse's `input_format_*` settings do not apply. The few that do are the header ones above, `format_csv_delimiter` and `input_format_null_as_default`; the rest are refused.
+- Rows are read on this side, so ClickHouse's `input_format_*` settings do not apply, except to Parquet and the like. The few that do are the header ones above, `format_csv_delimiter` and `input_format_null_as_default`; the rest are refused.
 - A large insert is not all or nothing: if a value is refused far into a file, rows before it may be in the table.
 - ClickHouse reads floats inside arrays and maps quickly rather than exactly, so their last digit can change.
 - `NO_COLOR=1` turns the colours off.

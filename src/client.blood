@@ -66,9 +66,25 @@ pub struct Block { pub rows: u64, pub columns: Vec<Column> }
 pub fn Block.new() -> Block { Block { rows: 0u64, columns: [] } }
 
 /// Connects and logs in. Without `tls` the password is sent unencrypted.
-pub fn Conn.open(cfg: Config) -> Conn needs { Dial } fails { Error } { open_conn(cfg, false)? }
+pub fn Conn.open(cfg: Config) -> Conn needs { Dial } fails { Error } { open_conn(cfg, false, true)? }
 
-priv fn open_conn(cfg: Config, stubborn: bool) -> Conn needs { Dial } fails { Error } {
+/// Connects, with TLS if asked, but says nothing. For talking to ClickHouse's HTTP port with `send_bytes`
+/// and `receive_bytes`; queries do not work on it.
+pub fn Conn.dial(cfg: Config) -> Conn needs { Dial } fails { Error } { open_conn(cfg, false, false)? }
+
+/// Sends bytes as they are, on a connection from `Conn.dial`.
+pub fn Conn.send_bytes(mut c: Conn, bytes: [u8]) needs { Sockets } fails { Error } {
+    if !(c.state is .Bare) { fail Error.Usage("send_bytes is for connections from Conn.dial") }
+    send_all(mut c, bytes)?
+}
+
+/// Waits for bytes and adds them to `into`, on a connection from `Conn.dial`.
+pub fn Conn.receive_bytes(mut c: Conn, mut into: std.bytes.Bytes) needs { Sockets } fails { Error } {
+    if !(c.state is .Bare) { fail Error.Usage("receive_bytes is for connections from Conn.dial") }
+    recv_into(mut c, mut into, READ_CHUNK)?
+}
+
+priv fn open_conn(cfg: Config, stubborn: bool, login: bool) -> Conn needs { Dial } fails { Error } {
     let give_up: u64 = if cfg.connect_timeout_ms == 0u64 { std.u64.MAX } else { std.sys.Clock.now() + cfg.connect_timeout_ms * 1_000_000u64 }
     let fd: std.os.Fd = dial(cfg, give_up)?
     let poll: std.sys.Poller = try { std.sys.Poll.open()? } catch {
@@ -104,7 +120,7 @@ priv fn open_conn(cfg: Config, stubborn: bool) -> Conn needs { Dial } fails { Er
         server: ServerInfo { name: "", major: 0u64, minor: 0u64, patch: 0u64, timezone: "" },
     }
     let failed: Option<Error> = try {
-        hello(mut c, cfg)?
+        if login { hello(mut c, cfg)? } else { c.state = .Bare }
         c.give_up = std.u64.MAX
         .None
     } catch { err => .Some(err) }

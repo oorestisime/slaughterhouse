@@ -4,7 +4,7 @@ namespace terminal_client
 @derive(Copy, Eq, Show)
 pub enum Format { Table, Vertical, Csv, CsvNames, Tsv, TsvNames, Json, JsonLines, Markdown, Null }
 
-pub const FORMATS: str = "table, vertical, csv, csvwithnames, tsv, tsvwithnames, json, jsonl, markdown, null"
+pub const FORMATS: str = "table, vertical, csv, csvwithnames, tsv, tsvwithnames, json, jsonl, markdown, null, and in files parquet, arrow, orc, avro"
 
 /// Ours and ClickHouse's names.
 pub fn Format.named(name: str) -> Option<Format> {

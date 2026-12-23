@@ -10,6 +10,8 @@ pub linear struct Session {
     params: Vec<(str, str)>,
     /// What `SET` changed on this connection.
     changed: Vec<(str, str)> = [],
+    /// Where the server speaks HTTP, or 0 for the usual port.
+    http_port: u16 = 0,
 }
 
 /// Every setting this client knows to hold for `sql`; later ones win.
@@ -156,6 +158,7 @@ pub fn Session.run(mut s: Session, st: Statement, format: Option<Format>, look: 
     if has_infile(st.sql) { fail .Usage("FROM INFILE is for clickhouse client; here, leave it out and add < file to the command") }
     let (sql, named) = take_format(st.sql)
     let f: Format = format ?? if look.tty { .Table } else { .Tsv }
+    if named is .Some(n) { if far_format(n) is .Some(name) { fail .Usage("${name} is for files, as in: slaughter \"SELECT ... FORMAT ${name}\" > file") } }
     if named is .Some(n) { f = Format.named(n) ?? fail .Usage("cannot write ${n}; there is ${FORMATS}") }
     if st.vertical { f = .Vertical }
     let p = Printer { format: f, tty: look.tty, color: look.color, width: look.width }
