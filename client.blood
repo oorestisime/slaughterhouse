@@ -7,7 +7,7 @@ priv const REVISION: u64 = 54_460u64
 /// How long a server that may have hung up gets to answer.
 priv const PING_NS: u64 = 2_000_000_000u64
 priv const VERSION_MAJOR: u64 = 0u64
-priv const VERSION_MINOR: u64 = 1u64
+priv const VERSION_MINOR: u64 = 2u64
 
 @derive(Show)
 pub struct ServerInfo { pub name: str, pub major: u64, pub minor: u64, pub patch: u64, pub timezone: str }
