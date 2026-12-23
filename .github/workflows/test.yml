@@ -35,7 +35,7 @@ jobs:
           echo "$HOME/ch" >> "$GITHUB_PATH"
       - if: matrix.blood == 'latest'
         run: blood pkg update
-      - run: blood --version && blood check
+      - run: blood --version && blood pkg fetch && blood check
       - run: scripts/server.sh start
       - run: blood test
       - run: scripts/build.sh && g++ -O2 bench/tape.cc -o bin/tape -lpthread
