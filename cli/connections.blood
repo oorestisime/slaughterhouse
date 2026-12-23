@@ -1,0 +1,407 @@
+/// Saved connections, from `~/.config/slaughter/connections.toml`, and the limits that go with them.
+/// A guardrail that is misspelt must not be off, so everything in the file is understood or refused.
+/// Errors name the line and never repeat a value, as any of them may be a password.
+namespace terminal_client
+
+@derive(Eq, Show)
+priv enum Value { Text { text: str }, Flag { on: bool }, Number { n: u64 } }
+
+priv struct Key { name: str, value: Value, line: u64 }
+
+pub struct Saved { name: str, line: u64, keys: Vec<Key> = [] }
+
+/// A limit from the file: its key there, ClickHouse's setting, the value to send and how to say it.
+pub struct Limit { key: str, setting: str, value: str, text: str }
+
+/// What a saved connection does not let queries do.
+pub struct Guard { name: str = "", file: str = "", read_only: bool = false, limits: Vec<Limit> = [] }
+
+/// What statements begin with, so that no connection has such a name.
+priv const VERBS: str = "ALTER ATTACH BACKUP BEGIN CALL CHECK COMMIT COPY CREATE DELETE DESC DESCRIBE DETACH DROP EXCHANGE EXECUTE EXISTS EXPLAIN FROM GRANT INSERT KILL MOVE OPTIMIZE PARALLEL RENAME REPLACE RESTORE REVOKE ROLLBACK SELECT SET SHOW START SYSTEM TRUNCATE UNDROP UPDATE USE VALUES WATCH WITH"
+/// The ones that only read. ClickHouse itself lets a readonly query do more, such as BACKUP and KILL.
+priv const READERS: str = "SELECT WITH FROM SHOW DESCRIBE DESC EXPLAIN EXISTS CHECK USE SET WATCH"
+
+priv fn one_of(list: str, word: str) -> bool { let up = std.text.ascii_upper_str(word); list.split(" ").any({ w => w == up }) }
+
+/// Letters, digits, - and _.
+priv fn plain_word(s: str) -> bool {
+    for i in 0..s.len() { let b = s.byte(i); if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || is_digit(b) || b == '-' || b == '_') { return false } }
+    s != ""
+}
+
+/// What could be the name of a connection: nothing that means something else to `slaughter` or in SQL.
+pub fn may_be_name(s: str) -> bool { plain_word(s) && s != "top" && s != "schema" && s != "connections" && !one_of(VERBS, s) }
+
+priv fn wrong(line: u64, why: str) -> slaughter.Error { .Usage("line ${line}: ${why}") }
+
+/// Text in double quotes from `at`, and where it ends.
+priv fn quoted(s: str, at: u64, line: u64) -> (str, u64) fails { slaughter.Error } {
+    let out = std.bytes.Bytes.new()
+    let i = at + 1
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' { return (out.into_str_lossy(), i + 1) }
+        if b < 32 && b != '\t' || b == 127 { fail wrong(line, "there is a control character in the text") }
+        if b != '\\' { out.push_byte(b); i += 1; continue }
+        let e: u8 = if i + 1 < s.len() { s.byte(i + 1) } else { 0 }
+        i += 2
+        let long: u64 = match e { 'u' => 4, 'U' => 8, _ => 0 }
+        if long > 0 {
+            let n: u32 = 0
+            let ok = i + long <= s.len()
+            if ok { for k in i..i + long {
+                let h = s.byte(k)
+                let v: u8 = if is_digit(h) { h - '0' } else if h >= 'a' && h <= 'f' { h - 'a' + 10 } else if h >= 'A' && h <= 'F' { h - 'A' + 10 } else { ok = false; 0 }
+                if n > 0x10ffff { ok = false } else { n = n * 16 + v.to_u32() }
+            } }
+            if !ok || n == 0 || n > 0x10ffff || n >= 0xd800 && n < 0xe000 { fail wrong(line, "\\${if long == 4 { "u" } else { "U" }} takes ${long} hex digits of a character") }
+            let _ = out.push_scalar(n)
+            i += long
+            continue
+        }
+        match e {
+            '"' | '\\' => out.push_byte(e), 'n' => out.push_byte('\n'), 't' => out.push_byte('\t'), 'r' => out.push_byte('\r'),
+            _ => fail wrong(line, "after \\ comes one of \" \\ n t r u; a \\ itself is written \\\\"),
+        }
+    }
+    fail wrong(line, "the text has no closing \"")
+}
+
+/// The file's sections, each checked.
+pub fn read_connections(text: str) -> Vec<Saved> fails { slaughter.Error } {
+    let out: Vec<Saved> = []
+    let n: u64 = 0
+    for raw in text.split("\n") {
+        n += 1
+        let l: str = raw.trim().clone()
+        if l == "" || l.starts_with("#") { continue }
+        if l.starts_with("[") {
+            let .Some(end) = find(l, "]", 0) else { fail wrong(n, "a connection begins with its name in brackets, as in [prod]") }
+            let name: str = l[1..end].trim().clone()
+            let after: str = l[end + 1..l.len()].trim().clone()
+            if after != "" && !after.starts_with("#") { fail wrong(n, "nothing goes after the ]") }
+            if !plain_word(name) { fail wrong(n, "the name of a connection takes letters, digits, - and _") }
+            if !may_be_name(name) { fail wrong(n, "a connection cannot be called ${name}, which means something else already") }
+            if out.any({ s => s.name == name }) { fail wrong(n, "there is a [${name}] already") }
+            out.push(Saved { name, line: n })
+            continue
+        }
+        let .Some(eq) = find(l, "=", 0) else { fail wrong(n, "this is neither [name] nor key = value") }
+        let key: str = l[0..eq].trim().clone()
+        let i = eq + 1
+        while i < l.len() && (l.byte(i) == ' ' || l.byte(i) == '\t') { i += 1 }
+        let value: Value = .Flag { on: false }
+        if i < l.len() && l.byte(i) == '"' {
+            let (t, end) = quoted(l, i, n)?
+            value = .Text { text: t }
+            i = end
+        } else {
+            let from = i
+            while i < l.len() && l.byte(i) != '#' && !is_space(l.byte(i)) { i += 1 }
+            let w: str = l[from..i].clone()
+            if w == "true" || w == "false" { value = .Flag { on: w == "true" } } else {
+                // As TOML has it: _ only between digits, and no 0 in front.
+                let good = w != "" && w.len() < 24 && (w == "0" || w.byte(0) != '0')
+                for k in 0..w.len() { if !(is_digit(w.byte(k)) || w.byte(k) == '_' && k > 0 && k + 1 < w.len() && w.byte(k - 1) != '_') { good = false } }
+                let digits = w.replace("_", "")
+                if !good || digits.len() > 18 { fail wrong(n, "a value is \"text\" in double quotes, true, false or a whole number") }
+                value = .Number { n: std.num.parse_u64(digits) ?? 0 }
+            }
+        }
+        let rest: str = l[i..l.len()].trim().clone()
+        if rest != "" && !rest.starts_with("#") { fail wrong(n, "there is something after the value") }
+        if out.len() == 0 { fail wrong(n, "the name of the connection comes first, as in [prod]") }
+        let kind: str = match key {
+            "url" | "host" | "user" | "password" | "password_command" | "database" | "ca" | "max_memory" | "max_time" => "text",
+            "port" | "http_port" | "max_rows_read" => "number",
+            "tls" | "read_only" => "flag",
+            // What is no key at all may be part of a password.
+            _ => fail wrong(n, if plain_word(key) && key.len() <= 24 { "there is no key ${key}. There are url, host, port, http_port, user, password, password_command, database, tls, ca, read_only, max_memory, max_time and max_rows_read" } else { "this is neither [name] nor key = value" }),
+        }
+        match value {
+            .Text { text: t } => {
+                if kind != "text" { fail wrong(n, if kind == "flag" { "${key} is true or false, without quotes" } else { "${key} is a number, without quotes" }) }
+                if t == "" && key != "password" { fail wrong(n, "${key} is empty") }
+            }
+            .Flag { .. } => if kind != "flag" { fail wrong(n, if kind == "text" { "${key} takes text in double quotes" } else { "${key} is a number" }) },
+            .Number { .. } => if kind != "number" { fail wrong(n, if kind == "text" { "${key} takes text in double quotes" } else { "${key} is true or false" }) },
+        }
+        let last = out.len() - 1
+        if out[last].keys.any({ k => k.name == key }) { fail wrong(n, "${key} is there twice") }
+        out[last].keys.push(Key { name: key, value: move value, line: n })
+    }
+    for s in out {
+        let cfg = slaughter.Config {}
+        s.fill(mut cfg)?
+        let _ = s.guard()?
+    }
+    out
+}
+
+pub fn Saved.text(s: Saved, key: str) -> Option<str> {
+    for k in s.keys { if k.name == key { if k.value is .Text { text } { return .Some(text.clone()) } } }
+    .None
+}
+pub fn Saved.number(s: Saved, key: str) -> Option<u64> {
+    for k in s.keys { if k.name == key { if k.value is .Number { n } { return .Some(n) } } }
+    .None
+}
+pub fn Saved.flag(s: Saved, key: str) -> Option<bool> {
+    for k in s.keys { if k.name == key { if k.value is .Flag { on } { return .Some(on) } } }
+    .None
+}
+/// The line of a key, or of the connection.
+priv fn Saved.at(s: Saved, key: str) -> u64 {
+    for k in s.keys { if k.name == key { return k.line } }
+    s.line
+}
+
+/// Where to connect and as whom, except for a password that a command has to tell.
+pub fn Saved.fill(s: Saved, mut cfg: slaughter.Config) fails { slaughter.Error } {
+    cfg.host = ""
+    cfg.port = 0
+    cfg.user = ""
+    cfg.password = ""
+    cfg.database = ""
+    if s.text("url") is .Some(url) {
+        let line = s.at("url")
+        for k in ["host", "port"] { if s.at(k) != s.line { fail wrong(s.at(k), "the url says that already") } }
+        if find(url, "?", 0) is .Some(q) {
+            let query: str = url[q + 1..url.len()].clone()
+            for part in query.split("&") { match part { "tls=1" | "tls=true" | "secure=1" | "secure=true" | "secure" => {}, _ => fail wrong(line, "after the ? in the url goes only tls=1; everything else has a key of its own, such as read_only = true") } }
+        }
+        try { read_url(mut cfg, url)? } catch { slaughter.Error.Usage(why) => fail wrong(line, why), e => fail e }
+        if cfg.host == "" { fail wrong(line, "there is no host in the url") }
+    } else if s.text("host") is .Some(h) {
+        let ok = true
+        for i in 0..h.len() { match h.byte(i) { '/' | '@' | '?' | ' ' => ok = false, _ => {} } }
+        try { if ok { set_host(mut cfg, h)? } } catch { _ => ok = false }
+        if !ok || cfg.host == "" { fail wrong(s.at("host"), "host is a name or an address, or host:port") }
+    } else { fail wrong(s.line, "${s.name} needs a url or a host") }
+    if s.number("port") is .Some(p) {
+        if cfg.port != 0 { fail wrong(s.at("port"), "the host has a port already") }
+        if p == 0 || p > 65_535 { fail wrong(s.at("port"), "a port is a number up to 65535") }
+        cfg.port = p.to_u16()
+    }
+    if s.number("http_port") is .Some(p) { if p == 0 || p > 65_535 { fail wrong(s.at("http_port"), "a port is a number up to 65535") } }
+    if s.text("user") is .Some(v) { if cfg.user != "" { fail wrong(s.at("user"), "the url has a user already") }; cfg.user = v }
+    if s.text("database") is .Some(v) { if cfg.database != "" { fail wrong(s.at("database"), "the url has a database already") }; cfg.database = v }
+    let command = s.text("password_command") is .Some(_)
+    if cfg.password != "" && (command || s.text("password") is .Some(_)) { fail wrong(s.at(if command { "password_command" } else { "password" }), "the url has a password already; keep one of them") }
+    if s.text("password") is .Some(v) { if command { fail wrong(s.at("password_command"), "there is a password already; keep one of them") }; cfg.password = v }
+    if cfg.user == "" { cfg.user = "default" }
+    if cfg.database == "" { cfg.database = "default" }
+    if s.flag("tls") is .Some(on) { if !on && cfg.tls { fail wrong(s.at("tls"), "the url turns TLS on") }; cfg.tls = on }
+}
+
+/// `2GB` as 2 and `gb`. Not 0, which ClickHouse takes for no limit.
+priv fn amount(s: str) -> Option<(u64, str)> {
+    let i: u64 = 0
+    while i < s.len() && is_digit(s.byte(i)) { i += 1 }
+    if i == 0 || i > 12 { return .None }
+    let n = std.num.parse_u64(s[0..i]) ?? 0
+    let unit: str = s[i..s.len()].trim().clone()
+    if n == 0 { .None } else { .Some((n, std.text.ascii_lower_str(unit))) }
+}
+
+/// `1,000,000`
+priv fn grouped(n: u64) -> str {
+    let out = "${n % 1000}"
+    let left = n / 1000
+    while left > 0 {
+        while out.len() % 4 != 3 { out = "0${out}" }
+        out = "${left % 1000},${out}"
+        left = left / 1000
+    }
+    out
+}
+
+pub fn Saved.guard(s: Saved) -> Guard fails { slaughter.Error } {
+    let g = Guard { name: s.name.clone(), read_only: s.flag("read_only") ?? false }
+    if s.text("max_memory") is .Some(v) {
+        let (n, unit) = amount(v) ?? (0, "")
+        let (size, name): (u64, str) = match unit {
+            "kb" => (1_000, "KB"), "mb" => (1_000_000, "MB"), "gb" => (1_000_000_000, "GB"), "tb" => (1_000_000_000_000, "TB"),
+            "kib" => (1 << 10, "KiB"), "mib" => (1 << 20, "MiB"), "gib" => (1 << 30, "GiB"), "tib" => (1 << 40, "TiB"),
+            _ => (0, ""),
+        }
+        // ClickHouse counts memory with a sign, so more than that would be no limit.
+        if size == 0 || n > (1 << 60) / size { fail wrong(s.at("max_memory"), "max_memory is a size such as \"500MB\" or \"2GB\"") }
+        g.limits.push(Limit { key: "max_memory", setting: "max_memory_usage", value: "${n * size}", text: "${n} ${name}" })
+    }
+    if s.text("max_time") is .Some(v) {
+        let (n, unit) = amount(v) ?? (0, "")
+        let (size, name): (u64, str) = match unit { "s" => (1, "s"), "m" => (60, "min"), "h" => (3600, "h"), _ => (0, "") }
+        if size == 0 || n > 100_000_000 { fail wrong(s.at("max_time"), "max_time is a time such as \"30s\", \"5m\" or \"1h\"") }
+        g.limits.push(Limit { key: "max_time", setting: "max_execution_time", value: "${n * size}", text: "${n} ${name}" })
+    }
+    if s.number("max_rows_read") is .Some(n) {
+        if n == 0 { fail wrong(s.at("max_rows_read"), "0 would be no limit; leave max_rows_read out for that") }
+        g.limits.push(Limit { key: "max_rows_read", setting: "max_rows_to_read", value: "${n}", text: "${grouped(n)} rows" })
+    }
+    g
+}
+
+/// Refuses a `--set` that would undo what the connection sets.
+pub fn Guard.check(g: Guard, settings: Vec<(str, str)>) fails { slaughter.Error } {
+    if !g.read_only && g.limits.len() == 0 { return }
+    for (raw, _) in settings {
+        let low = std.text.ascii_lower_str(raw)
+        let name: str = low.trim().clone()
+        let key: str = match name {
+            "readonly" => "read_only",
+            "max_memory_usage" | "max_untracked_memory" => "max_memory",
+            "max_execution_time" | "max_execution_time_leaf" | "timeout_overflow_mode" | "timeout_overflow_mode_leaf" => "max_time",
+            "max_rows_to_read" | "read_overflow_mode" => "max_rows_read",
+            // A profile can hold any setting. Over HTTP, `query` is no setting but more SQL.
+            "profile" | "query" => fail .Usage("${g.name} has limits, so --set ${name} is not possible with it"),
+            _ => "",
+        }
+        if key == "read_only" && g.read_only || g.limits.any({ l => l.key == key }) { fail .Usage("--set ${name} is not possible with ${g.name}, as its ${key} in ${g.file} decides that") }
+    }
+}
+
+/// Whether a statement could set a setting back to its default, which ClickHouse allows a readonly
+/// query, also for `readonly` itself. Looks at the bare text, as it must not miss one: what a comment
+/// or a string hides may be read differently by the server.
+pub fn resets_setting(sql: str) -> bool {
+    let low = std.text.ascii_lower_str(sql)
+    if find(low, "set", 0) is .None { return false }
+    let at: u64 = 0
+    while find(low, "=", at) is .Some(i) {
+        at = i + 1
+        let k = at
+        // ClickHouse skips the blanks of Unicode as well.
+        while k < low.len() && (low.byte(k) <= 32 || low.byte(k) >= 0x80) { k += 1 }
+        let rest = low[k..low.len()]
+        if rest.starts_with("default") { return true }
+        if (rest.starts_with("--") || rest.starts_with("//") || rest.starts_with("/*") || rest.starts_with("#")) && find(low, "default", k) is .Some(_) { return true }
+    }
+    false
+}
+
+/// On a read-only connection, fails for a statement that does more than read. The server refuses most
+/// of those by itself, but not all: `= DEFAULT`, BACKUP, KILL and SET profile get past `readonly = 1`.
+pub fn Guard.allow(g: Guard, sql: str) fails { slaughter.Error } {
+    if !g.read_only && g.limits.len() == 0 { return }
+    let ps = solid(sql)
+    if ps.len() == 0 { return }
+    let first: str = sql[ps[0].from..ps[0].to].clone()
+    let set: str = if one_of("SET", first) { std.text.ascii_lower_str(sql) } else { "" }
+    // The server would take it, and from then on refuse the limits that go with each query.
+    if set.contains("readonly") { fail .Usage("SET readonly does not go with ${g.name}, where read_only in ${g.file} decides that") }
+    if !g.read_only { return }
+    if first != "(" && !one_of(READERS, first) { fail .Usage("${g.name} is read-only. It runs SELECT, SHOW, DESCRIBE, EXPLAIN and the like, not ${cut_to(visible(first, false), 40)}") }
+    if resets_setting(sql) { fail .Usage("${g.name} is read-only, and = DEFAULT could turn that off. Leave it out, or give text that has it with --param") }
+    if set.contains("profile") { fail .Usage("${g.name} is read-only, so its settings profile stays as it is") }
+}
+
+/// `prod (read-only) `, for the prompt.
+pub fn Guard.label(g: Guard) -> str { if g.name == "" { "" } else if g.read_only { "${g.name} (read-only) " } else { "${g.name} " } }
+
+/// Where the file is.
+priv fn connections_path() -> str needs { std.sys.Env } {
+    let file: str = std.sys.Env.var("SLAUGHTER_CONNECTIONS") ?? ""
+    if file != "" { return file }
+    let dir: str = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if dir == "" { dir = "${std.sys.Env.var("HOME") ?? ""}/.config" }
+    "${dir}/slaughter/connections.toml"
+}
+
+/// Everything in the file. Without one, nothing.
+priv fn load_connections(path: str) -> Vec<Saved> needs { std.sys.Fs } fails { slaughter.Error } {
+    let shown = visible(path, false)
+    let text: str = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => { if kind is .NotFound { return [] }; fail .Usage("cannot read ${shown}: ${kind.message()}") }
+        _ => fail .Usage("${shown} is not UTF-8 text")
+    }
+    let list = try { read_connections(text)? } catch { slaughter.Error.Usage(why) => fail .Usage("${shown}, ${why}"), e => fail e }
+    for s in list {
+        let cfg = slaughter.Config {}
+        s.fill(mut cfg)?
+        if cfg.password == "" { continue }
+        let mode = try { std.sys.Fs.stat(path)?.mode } catch { _ => fail .Usage("cannot tell who may read ${shown}") }
+        if mode & 0o044 != 0 { fail .Usage("${shown} has a password in it and others can read it. Run: chmod 600 ${shown}") }
+    }
+    list
+}
+
+/// Takes the name of a saved connection off the front of the arguments, if there is one.
+priv fn take_saved(mut c: Cli) -> Option<Saved> needs { std.sys.Env, std.sys.Fs } fails { slaughter.Error } {
+    if c.sql.len() == 0 || !may_be_name(c.sql[0]) { return .None }
+    let name: str = c.sql[0].clone()
+    let path = connections_path()
+    let list = load_connections(path)?
+    for s in list {
+        if s.name != name { continue }
+        for (flag, given) in [("--url", c.url is .Some(_)), ("--host", c.host is .Some(_)), ("--port", c.port is .Some(_)), ("--user", c.user is .Some(_))] {
+            if given { fail .Usage("${name} is a saved connection, and ${flag} names another. Use one of them") }
+        }
+        let _ = c.sql.remove(0) ?? ""
+        return .Some(s.clone())
+    }
+    // No statement begins with such a word, so sending it to some other server would not help.
+    let names: Vec<str> = []
+    for s in list { names.push(s.name.clone()) }
+    fail .Usage(if names.len() == 0 { "there is no connection ${name}, as ${visible(path, false)} has none. SQL goes in quotes, as in: slaughter \"SELECT 1\"" } else { "there is no connection ${name}. There ${if names.len() == 1 { "is" } else { "are" }} ${std.text.join(names, ", ")}" })
+}
+
+/// Has a shell run `password_command`. What it prints is the password.
+pub fn Saved.ask(s: Saved, command: str) -> str needs { std.sys.Process, std.sys.Stdio } fails { slaughter.Error } {
+    let argv: Vec<std.bytes.Bytes> = []
+    for a in ["/bin/sh", "-c", command.clone()] { let b = std.bytes.Bytes.new(); b.push_str(a); argv.push(move b) }
+    // It may ask the person something, but must not eat rows or SQL that are piped in.
+    let input: std.sys.StdinMode = if std.sys.Stdio.is_tty(0) { .Inherit } else { .Null }
+    let opts = std.sys.SpawnOptions { stdin: input, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let child = try { std.sys.spawn_stdout_raw(std.sys.RawCommand.new(move argv), opts)? } catch { e => fail .Io("cannot run the password_command of ${s.name}: ${e.kind.message()}") }
+    let out = std.bytes.Bytes.new()
+    let bad = try { while out.len() < 65_536 && child.read_some(mut out)? > 0 {}; false } catch { _ => true }
+    if bad || out.len() >= 65_536 { child.abort(); fail .Io("cannot read what the password_command of ${s.name} prints") }
+    let exit = try { child.close()? } catch { e => fail .Io("the password_command of ${s.name} failed: ${e.kind.message()}") }
+    match exit {
+        .Code { code } if code == 0 => {}
+        .Code { code } => fail .Usage("the password_command of ${s.name} failed with exit code ${code}"),
+        _ => fail .Usage("the password_command of ${s.name} was stopped"),
+    }
+    let text = text_from(out.view_of())
+    if !same_bytes(text, out.view_of()) { fail .Usage("what the password_command of ${s.name} prints is not UTF-8 text") }
+    let word: str = if text.ends_with("\n") { text[0..text.len() - 1].clone() } else { text }
+    if word == "" { fail .Usage("the password_command of ${s.name} printed nothing") }
+    word
+}
+
+/// `slaughter connections`
+priv fn list_connections(look: Look) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { slaughter.Error } {
+    let path = connections_path()
+    let list = load_connections(path)?
+    if list.len() == 0 { std.sys.Stdio.eprintln("There are no saved connections. They go in ${visible(path, false)}"); return }
+    let rows: Vec<Vec<str>> = [["NAME", "HOST", "USER", "DATABASE", "LIMITS"]]
+    for s in list {
+        let cfg = slaughter.Config {}
+        s.fill(mut cfg)?
+        settle(mut cfg, s.flag("tls"))
+        let g = s.guard()?
+        let limits: Vec<str> = if g.read_only { ["read-only"] } else { [] }
+        for l in g.limits { limits.push(l.text.clone()) }
+        rows.push([s.name.clone(), visible("${cfg.host}:${cfg.port}", false), visible(cfg.user, false), visible(cfg.database, false), std.text.join(limits, ", ")])
+    }
+    let out = std.bytes.Bytes.new()
+    for r in 0..rows.len() {
+        let line = ""
+        for k in 0..5 {
+            let wide: u64 = 0
+            for x in rows { wide = std.num.max<u64>(wide, std.text.str_width(x[k])) }
+            line = "${line}${fit(rows[r][k], wide, false)}  "
+        }
+        let t: str = line.trim_end().clone()
+        out.push_str(if r == 0 { paint(t, LABEL, look.color) } else { t })
+        out.push_byte('\n')
+    }
+    let _ = write_out(out.view_of())?
+}
+
+/// TLS and the port, where nobody said.
+pub fn settle(mut cfg: slaughter.Config, tls: Option<bool>) {
+    if tls ?? (cfg.tls || cfg.port == 9440 || cfg.host.ends_with(".clickhouse.cloud")) { cfg.tls = true }
+    if cfg.port == 0 { cfg.port = if cfg.tls { 9440 } else { 9000 } }
+}

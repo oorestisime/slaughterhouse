@@ -168,7 +168,7 @@ pub fn engine_text(engine: str) -> str {
 }
 
 /// `3.0M rows, 29.3 MiB`
-priv fn amount(t: TableInfo) -> str {
+priv fn rows_and_size(t: TableInfo) -> str {
     let size: str = if (t.bytes ?? 0) > 0 && t.rows != .Some(0) { size_text((t.bytes ?? 0).to_f64()) } else { "" }
     let rows: str = match t.rows { .None => "", .Some(0) => "empty", .Some(1) => "1 row", .Some(n) => "${count_text(n.to_f64())} rows" }
     if rows != "" && size != "" { "${rows}, ${size}" } else { "${rows}${size}" }
@@ -190,7 +190,7 @@ priv fn TableInfo.made_engine(t: TableInfo) -> str {
 priv fn TableInfo.title(t: TableInfo, name: str, color: bool) -> str {
     let made = t.made_engine()
     let engine: str = if t.engine == "MaterializedView" { if made == "" { t.engine.clone() } else { "MaterializedView of ${engine_text(made)}" } } else { engine_text(if t.engine.ends_with("MergeTree") && made != "" { made } else { t.engine }) }
-    let much = amount(t)
+    let much = rows_and_size(t)
     "${paint(name, "1;${BLOOD}", color)}  ${visible(engine, false)}${if much != "" { "  ${much}" } else { "" }}"
 }
 

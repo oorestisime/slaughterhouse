@@ -233,6 +233,7 @@ priv fn mentions(sql: str, name: str) -> bool {
 
 /// Runs an insert whose rows come from here. Returns how many.
 pub fn Session.insert(mut s: Session, i: Insert, move src: Source, named: Option<str>) -> u64 needs { Shell } fails { slaughter.Error } {
+    s.guard.allow(i.into)?
     if !s.conn.ready() { s.reopen()? }
     let b = slaughter.Block.new()
     let o = s.options("")

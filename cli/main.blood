@@ -28,7 +28,7 @@ pub struct Cli {
     @cli.Command(help: "with top: begin with the queries that have finished, by shape") recent: bool,
     @cli.Command(last_wins: true, default: "", value_name: "TEXT", help: "with top: only these, as in 'errors', '>500ms', 'user:me', 'agents' or a word of the query") filter: str,
     @cli.Command(help: "with schema NAME: up to 3 values of each column, off as they can be personal data") examples: bool,
-    @cli.Command(positional: true, value_name: "SQL", help: "what to run, or top, or schema [NAME] for tables and columns") sql: Vec<str>,
+    @cli.Command(positional: true, value_name: "SQL", help: "what to run, or top, or schema [NAME] for tables and columns, or connections to list the saved ones. The name of a saved connection goes before any of these") sql: Vec<str>,
 }
 
 /// `a=b`, as in `--set max_threads=4`.
@@ -122,11 +122,24 @@ pub fn agent_of(c: Cli) -> str needs { std.sys.Env } fails { slaughter.Error } {
     name
 }
 
-/// Later wins: the environment, the URL, then the flags.
-priv fn config_of(c: Cli) -> slaughter.Config needs { std.sys.Env, std.sys.Fs } fails { slaughter.Error } {
+/// Later wins: the environment, the URL, then the flags. A saved connection takes nothing from the environment.
+priv fn config_of(c: Cli, saved: Option<Saved>) -> slaughter.Config needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { slaughter.Error } {
     let cfg = slaughter.Config { host: "localhost", port: 0, compress: c.compress, json: true, client_name: "slaughter" }
     let agent = agent_of(c)?
     if agent != "" { cfg.client_name = "${AGENT}${agent}" }
+    if saved is .Some(s) {
+        s.fill(mut cfg)?
+        let command = s.text("password_command")
+        if c.password is .Some(_) && (cfg.password != "" || command is .Some(_)) { fail .Usage("${s.name} has a password already, so leave out --password") }
+        if c.password is .Some(v) { cfg.password = v.clone() }
+        if c.database is .Some(v) { cfg.database = v.clone() }
+        settle(mut cfg, if c.tls { .Some(true) } else { s.flag("tls") })
+        let ca: Option<str> = match c.ca { .Some(v) => .Some(v.clone()), .None => s.text("ca") }
+        if ca is .Some(v) { cfg.ca_pem = std.sys.Fs.read_text(v) ?? fail .Usage("cannot read ${visible(v, false)}, the ca of ${s.name}") }
+        // Last, so that nobody is asked for a password in vain.
+        if command is .Some(v) { cfg.password = s.ask(v)? }
+        return cfg
+    }
     if std.sys.Env.var("CLICKHOUSE_HOST") is .Some(v) { set_host(mut cfg, v)? }
     if std.sys.Env.var("CLICKHOUSE_PORT") is .Some(v) { cfg.port = port_of(v)? }
     if std.sys.Env.var("CLICKHOUSE_USER") is .Some(v) { cfg.user = v }
@@ -139,8 +152,7 @@ priv fn config_of(c: Cli) -> slaughter.Config needs { std.sys.Env, std.sys.Fs } 
     if c.user is .Some(v) { cfg.user = v.clone() }
     if c.password is .Some(v) { cfg.password = v.clone() }
     if c.database is .Some(v) { cfg.database = v.clone() }
-    if c.tls || cfg.port == 9440 || cfg.host.ends_with(".clickhouse.cloud") { cfg.tls = true }
-    if cfg.port == 0 { cfg.port = if cfg.tls { 9440 } else { 9000 } }
+    settle(mut cfg, if c.tls { .Some(true) } else { .None })
     if c.ca is .Some(v) { cfg.ca_pem = std.sys.Fs.read_text(v) ?? fail .Usage("cannot read ${v}") }
     cfg
 }
@@ -152,29 +164,43 @@ priv fn read_all() -> std.bytes.Bytes needs { std.sys.Stdio } fails { slaughter.
     b
 }
 
-priv fn work(c: Cli, look: Look) -> u8 needs { Shell, Screen, std.sys.Signals } fails { slaughter.Error } {
+/// Connects, with what a saved connection asks for.
+priv fn start(c: Cli, saved: Option<Saved>, move params: Vec<(str, str)>, json: bool) -> Session needs { Shell, std.sys.Process } fails { slaughter.Error } {
+    let settings = pairs(c.set, "--set")?
+    let guard = Guard {}
+    if saved is .Some(v) { guard = v.guard()?; guard.file = visible(connections_path(), false) }
+    guard.check(settings)?
+    let cfg = config_of(c, saved)?
+    cfg.json = json
+    let s = Session.open(move cfg, move settings, move params, move guard)?
+    let far: Option<u64> = if saved is .Some(v) { v.number("http_port") } else { .None }
+    s.http_port = c.http_port ?? (far ?? 0).to_u16()
+    s
+}
+
+priv fn work(move c: Cli, look: Look) -> u8 needs { Shell, Screen, std.sys.Signals, std.sys.Process } fails { slaughter.Error } {
+    if c.sql.len() == 1 && c.sql[0] == "connections" { list_connections(look)?; return 0 }
+    let saved = take_saved(mut c)?
     let format: Option<Format> = match c.format { .Some(f) if far_format(f) is .Some(_) => .None, .Some(f) => .Some(Format.named(f) ?? fail .Usage("there is no format ${f}, only ${FORMATS}")), .None => .None }
     let given = std.text.join(c.sql, " ")
     if given == "top" {
         if c.every == 0 || c.every > 86_400 { fail .Usage("--every takes 1 second to a day") }
-        let s = Session.open(config_of(c)?, pairs(c.set, "--set")?, [])?
+        let s = start(c, saved, [], true)?
         defer s.close()
         run_top(mut s, TopOptions { every_ns: c.every * 1_000_000_000, values: c.values, text: !c.no_text, once: c.once || !look.tty, look, recent: c.recent, filter: c.filter.clone() })?
         return 0
     }
     if given == "schema" || given.starts_with("schema ") {
-        let cfg = config_of(c)?
         // It reads no JSON, so it needs no setting that a `readonly` user may not change.
-        cfg.json = false
-        let s = Session.open(move cfg, pairs(c.set, "--set")?, [])?
+        let s = start(c, saved, [], false)?
         defer s.close()
-        run_schema(mut s, given[6..given.len()].trim(), c.examples, look, "slaughter schema")?
+        try { run_schema(mut s, given[6..given.len()].trim(), c.examples, look, "slaughter schema")? } catch { e => { std.sys.Stdio.eprintln("slaughter: ${s.why(e, "")}"); return 1 } }
         return 0
     }
     if given == "" && std.sys.Stdio.is_tty(0) && look.tty {
         if c.format is .Some(f) { if far_format(f) is .Some(name) { fail .Usage("${name} is for files, as in: slaughter -f ${f} \"SELECT ...\" > file") } }
         if c.rows is .Some(_) && !(format is .Some(.Compact)) { fail .Usage(ROWS_HELP) }
-        let s = Session.open(config_of(c)?, pairs(c.set, "--set")?, pairs(c.param, "--param")?)?
+        let s = start(c, saved, pairs(c.param, "--param")?, true)?
         defer s.close()
         s.max_rows = max_rows(c)
         run_prompt(mut s, format, look)?
@@ -188,14 +214,13 @@ priv fn work(c: Cli, look: Look) -> u8 needs { Shell, Screen, std.sys.Signals } 
     }
     if c.format is .None && agent_of(c)? != "" { format = .Some(.Compact) }
     if c.rows is .Some(_) { for st in statements(sql) { if insert_of(st.sql) is .None && !is_compact(st, format) { fail .Usage(ROWS_HELP) } } }
-    let s = Session.open(config_of(c)?, pairs(c.set, "--set")?, pairs(c.param, "--param")?)?
+    let s = start(c, saved, pairs(c.param, "--param")?, true)?
     defer s.close()
     s.max_rows = max_rows(c)
-    s.http_port = c.http_port ?? 0
     for st in statements(sql) {
         let bad: Option<slaughter.Error> = try { if !one(mut s, st, c, format, look, given != "")? { return 0 }; .None } catch { e => .Some(e) }
         if move bad is .Some(e) {
-            std.sys.Stdio.eprintln("slaughter: ${explain(e, st.sql)}")
+            std.sys.Stdio.eprintln("slaughter: ${s.why(e, st.sql)}")
             return 1
         }
     }
@@ -214,6 +239,7 @@ priv fn is_compact(st: Statement, format: Option<Format>) -> bool {
 
 /// Runs one statement and says how it went. False if nobody is reading the output any more.
 priv fn one(mut s: Session, st: Statement, c: Cli, format: Option<Format>, look: Look, may_pipe: bool) -> bool needs { Shell, std.sys.Signals, std.os.Libc } fails { slaughter.Error } {
+    s.guard.allow(st.sql)?
     let t = std.time.Timer.start()
     let asked: Option<str> = match c.format { .Some(f) => far_format(f), .None => .None }
     let .Some(i) = insert_of(st.sql) else {
@@ -268,6 +294,6 @@ pub fn main() -> u8 {
         }
         let tty = std.sys.Stdio.is_tty(1)
         let look = Look { tty, color: tty && std.sys.Env.var("NO_COLOR") is .None, width: if tty { screen_width() } else { 0 } }
-        try { work(c, look)? } catch { e => { std.sys.Stdio.eprintln("slaughter: ${explain(e, "")}"); 1 } }
+        try { work(move c, look)? } catch { e => { std.sys.Stdio.eprintln("slaughter: ${explain(e, "")}"); 1 } }
     }
 }

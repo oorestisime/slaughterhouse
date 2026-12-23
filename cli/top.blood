@@ -2,7 +2,7 @@
 /// `recent.blood` has its other view.
 namespace terminal_client
 
-pub struct TopOptions { every_ns: u64, values: bool, text: bool, once: bool, look: Look, recent: bool = false, filter: str = "" }
+pub struct TopOptions { every_ns: u64, values: bool, text: bool, once: bool, look: Look, recent: bool = false, filter: str = "", kill: bool = true }
 
 @derive(slaughter.Row)
 pub struct Process {
@@ -167,6 +167,7 @@ priv fn Top.look(mut t: Top, mut s: Session) needs { slaughter.Dial } {
             .Server { code, .. } if t.options.recent && code == 497 => "This user may not see finished queries. An admin can allow it with: GRANT SELECT ON system.query_log TO ${s.cfg.user}",
             .Server { code, .. } if t.options.recent && code == 60 => "This server keeps no log of finished queries, or has not begun it yet.",
             .Server { code, .. } if code == 497 => "This user may not see running queries. An admin can allow it with: GRANT SELECT ON system.processes TO ${s.cfg.user}",
+            _ if s.own_limit(e, "") != "" => "${s.own_limit(e, "")}, and this view takes more",
             _ => explain(e, ""),
         }
         return
@@ -416,7 +417,7 @@ pub fn Top.lines(t: Top, width: u64, height: u64) -> Vec<str> {
     }
     let past = t.options.recent
     let keys: Vec<(str, str)> = [("q", "quit"), ("tab", if past { "running now" } else { "recent queries" }), ("↑↓", "choose"), ("enter", if t.open { "back" } else { "details" })]
-    if text && !past && !(t.ended != "" && t.ended == t.chosen) { keys.push(("k", "kill")) }
+    if text && t.options.kill && !past && !(t.ended != "" && t.ended == t.chosen) { keys.push(("k", "kill")) }
     keys.push(("/", "filter"))
     if past { keys.push(("f", if t.filter.errors { "slow" } else if t.filter.slower is .Some(_) { "all" } else { "errors" })) }
     if past { keys.push(("w", "last ${window_text(t.recent.window)}")) }
@@ -527,6 +528,7 @@ pub fn run_top(mut s: Session, move o: TopOptions) needs { Shell, Screen } fails
     s.cfg.timeout_ms = 10_000
     s.cfg.connect_timeout_ms = 5_000
     s.reopen()?
+    o.kill = !s.guard.read_only
     let t = Top { title: "${visible(s.cfg.host, false)}  ClickHouse ${s.conn.server.major}.${s.conn.server.minor}", options: move o }
     t.recent.cloud = s.cfg.host.ends_with(".clickhouse.cloud")
     t.recent.wide = t.recent.cloud
@@ -680,6 +682,7 @@ priv fn Top.key(mut t: Top, code: u32, mods: u8, mut s: Session) -> bool needs {
             t.scroll = 0
             if t.open { t.chosen = t.list[at].id.clone() }
         }
+        'k' if !t.options.kill => { t.said = "${s.guard.name} is read-only, so it stops no queries"; t.said_until = std.sys.Clock.now() + 6_000_000_000 }
         // The server answers with the text of what it stops, so not with --no-text.
         'k' if t.options.text => if at < t.list.len() && !(t.open && t.find(t.chosen) is .None) && (t.ended == "" || t.list[at].id != t.ended) {
             let p = t.list[at]

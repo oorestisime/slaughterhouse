@@ -1,0 +1,85 @@
+namespace terminal_client
+
+/// What `read_connections` says is wrong with a file, or nothing.
+priv fn trouble(text: str) -> str {
+    try { let _ = read_connections(text)?; "" } catch { slaughter.Error.Usage(why) => why, _ => "another error" }
+}
+priv fn saved(keys: str) -> Saved fails { slaughter.Error } { read_connections("[prod]\n${keys}\n")?[0].clone() }
+
+priv fn runs(g: Guard, sql: str) -> bool { try { g.allow(sql)?; true } catch { _ => false } }
+priv fn takes(g: Guard, name: str) -> bool { try { g.check([(name.clone(), "0")])?; true } catch { _ => false } }
+
+test "a whole connection is read" {
+    let list = read_connections("# all of them\r\n[prod] # the big one\r\n  url = \"clickhouse://watcher@abc.clickhouse.cloud:9440/shop\" # where\r\npassword_command = \"op read \\\"op://a/b\\\" | tr -d '#'\"\r\nread_only=true\nmax_memory = \"2GB\"\nmax_time = \"5m\"\nmax_rows_read = 1_000_000_000\n\n[dev-1]\nhost = \"db.local:9001\"")?
+    assert list.len() == 2 && list[0].name == "prod" && list[1].name == "dev-1"
+    let cfg = slaughter.Config {}
+    list[0].fill(mut cfg)?
+    assert cfg.host == "abc.clickhouse.cloud" && cfg.port == 9440 && cfg.user == "watcher" && cfg.database == "shop" && cfg.password == ""
+    assert (list[0].text("password_command") ?? "") == "op read \"op://a/b\" | tr -d '#'"
+    let g = list[0].guard()?
+    assert g.read_only && g.label() == "prod (read-only) "
+    assert g.limits.map({ l => "${l.setting}=${l.value} ${l.text}" }) == ["max_memory_usage=2000000000 2 GB", "max_execution_time=300 5 min", "max_rows_to_read=1000000000 1,000,000,000 rows"]
+    list[1].fill(mut cfg)?
+    assert cfg.host == "db.local" && cfg.port == 9001 && cfg.user == "default" && cfg.database == "default"
+}
+
+test "text takes escapes" {
+    assert (saved("host = \"a\"\npassword = \"\\\"\\\\\\t\\u00e9\\U0001F600#=\"")?.text("password") ?? "") == "\"\\\t\u{e9}\u{1f600}#="
+    for bad in ["\"a", "\"a\\\"", "\"\\x\"", "\"\\u12\"", "\"\\ud800\"", "\"\\u00zz\"", "\"a\" b", "\"\"\"a\"\"\"", "'a'"] { assert trouble("[p]\nhost = \"h\"\npassword = ${bad}").starts_with("line 3: ") }
+}
+
+test "what is not understood is refused, with its line" {
+    for (line, why) in [
+        ("readonly = true", "there is no key readonly."), ("read_only = \"true\"", "read_only is true or false, without quotes"), ("read_only = 1", "read_only is true or false"),
+        ("read_only = True", "a value is"), ("read_only", "this is neither"), ("read_only =", "a value is"), ("read_only: true", "this is neither"), ("read_only = true false", "there is something after"),
+        ("host = \"b\"", "host is there twice"), ("max_rows_read = 0", "0 would be no limit"), ("max_rows_read = -1", "a value is"), ("max_rows_read = 1__0", "a value is"), ("max_rows_read = 1_", "a value is"),
+        ("max_rows_read = 010", "a value is"), ("max_rows_read = 1e9", "a value is"), ("max_rows_read = 99999999999999999999", "a value is"), ("max_rows_read = \"5\"", "max_rows_read is a number, without quotes"),
+        ("max_memory = \"0GB\"", "max_memory is a size"), ("max_memory = \"2\"", "max_memory is a size"), ("max_memory = \"2 bananas\"", "max_memory is a size"), ("max_memory = 2000", "max_memory takes text"), ("max_memory = \"99999999999TB\"", "max_memory is a size"), ("max_memory = \"\"", "max_memory is empty"),
+        ("max_time = \"0s\"", "max_time is a time"), ("max_time = \"30\"", "max_time is a time"), ("max_time = \"-1s\"", "max_time is a time"), ("max_time = \"1.5s\"", "max_time is a time"),
+        ("port = 0", "a port is"), ("port = 70000", "a port is"), ("[p]", "there is a [p] already"), ("[top]", "a connection cannot be called top"), ("[select]", "a connection cannot be called select"), ("[a b]", "the name of"), ("[]", "the name of"), ("[a", "a connection begins"), ("[a] b", "nothing goes after"),
+    ] { let got = trouble("[p]\nhost = \"a\"\n${line}"); assert got.starts_with("line 3: ${why}") }
+    assert trouble("read_only = true") == "line 1: the name of the connection comes first, as in [prod]"
+    assert trouble("\n[p]\nread_only = true") == "line 2: p needs a url or a host"
+}
+
+test "what is said twice is refused" {
+    let url = "url = \"clickhouse://me:hunter2@h:9000/db\""
+    for (line, why) in [("host = \"b\"", "the url says that already"), ("port = 1", "the url says that already"), ("user = \"b\"", "the url has a user"), ("database = \"b\"", "the url has a database"), ("password = \"b\"", "the url has a password"), ("password_command = \"b\"", "the url has a password")] {
+        assert trouble("[p]\n${url}\n${line}").starts_with("line 3: ${why}")
+    }
+    assert trouble("[p]\nhost = \"h\"\npassword = \"a\"\npassword_command = \"b\"").starts_with("line 4: there is a password already")
+    assert trouble("[p]\nhost = \"h:1\"\nport = 2").starts_with("line 3: the host has a port")
+    // A guardrail in the wrong place.
+    assert trouble("[p]\nurl = \"clickhouse://h?readonly=1\"").starts_with("line 2: after the ?")
+}
+
+test "errors hold no secrets" {
+    for text in ["[p]\nurl = \"https://me:hunter2@h\"", "[p]\nurl = \"hunter2\"", "[p]\nurl = \"clickhouse://me:hunter2@h:port\"", "[p]\nhost = \"clickhouse://me:hunter2@h\"", "[p]\nhost = \"h:hunter2\"", "[p]\npassword = \"hunter2",
+        "[p]\npassword = hunter2", "[p]\nhost = \"h\"\npassword = \"a\" hunter2", "[p]\nhost = \"h\"\nclickhouse://me:hunter2@h = \"a\"", "[hunter2@]", "[p]\nhunter2"] { let got = trouble(text); assert got.starts_with("line ") && !got.contains("hunter2") }
+}
+
+test "names that mean something else are not connections" {
+    for s in ["prod", "eu-1", "my_db", "Selected"] { assert may_be_name(s) }
+    for s in ["top", "schema", "connections", "SELECT", "show", "With", "", "SELECT 1", "a.b", "é", "a;"] { assert !may_be_name(s) }
+}
+
+test "a setting cannot go back to its default unseen" {
+    for s in ["SELECT 1 SETTINGS readonly = DEFAULT", "select 1 settings readonly=default", "SET `readonly`=\n\tDefault", "SELECT 1 SETTINGS readonly=/* x */DEFAULT", "SELECT 1 SETTINGS readonly= -- x\nDEFAULT", "SELECT 1 SETTINGS readonly=# x\nDEFAULT",
+        "SELECT 1 SETTINGS readonly\u{a0}=\u{a0}\u{2003}DEFAULT", "SELECT 1 SETTINGS a=1, readonly==DEFAULT", "SELECT $$a$$ ' $$a$$ SETTINGS readonly=DEFAULT -- '"] { assert resets_setting(s) }
+    for s in ["SELECT a = 1 FROM default.t SETTINGS max_threads = 2", "SELECT 1 WHERE x = 'default' SETTINGS a = 1", "SELECT * FROM default.t WHERE a = -1 LIMIT 1 OFFSET 2", "SHOW TABLES FROM default"] { assert !resets_setting(s) }
+}
+
+test "a read-only connection runs only what reads" {
+    let g = saved("host = \"h\"\nread_only = true")?.guard()?
+    for s in ["SELECT 1", " /* a */ with x as (select 1) select * from x", "(SELECT 1)", "SHOW TABLES", "SET param_a = 1", "USE shop", "EXPLAIN SELECT 1", "-- only a comment"] { assert runs(g, s) }
+    for s in ["INSERT INTO t VALUES (1)", "/* SELECT */ DROP TABLE t", "BACKUP TABLE t TO Disk('a', 'b')", "KILL QUERY WHERE 1", "\u{a0}KILL QUERY WHERE 1", "SET profile = 'loose'", "SET readonly = 1", "SELECT 1 SETTINGS readonly = DEFAULT"] { assert !runs(g, s) }
+    let open = saved("host = \"h\"\nmax_time = \"1s\"")?.guard()?
+    assert runs(open, "DROP TABLE t") && runs(open, "SET max_execution_time = 9") && !runs(open, "SET readonly = 1") && runs(Guard {}, "SET readonly = 1")
+}
+
+test "--set cannot undo a guardrail" {
+    let all = saved("host = \"h\"\nread_only = true\nmax_memory = \"1GB\"\nmax_time = \"1s\"\nmax_rows_read = 5")?.guard()?
+    let some = saved("host = \"h\"\nmax_time = \"1s\"")?.guard()?
+    for n in ["readonly", " READONLY", "max_memory_usage", "max_untracked_memory", "max_execution_time", "timeout_overflow_mode", "max_rows_to_read", "read_overflow_mode", "profile", "query"] { assert !takes(all, n) && takes(Guard {}, n) }
+    assert takes(all, "max_threads") && takes(some, "readonly") && takes(some, "max_memory_usage") && !takes(some, "max_execution_time") && !takes(some, "profile")
+}

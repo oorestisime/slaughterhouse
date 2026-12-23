@@ -18,6 +18,10 @@ pub linear struct Session {
     wrote: bool = false,
     /// The most rows of a compact result, if someone said.
     max_rows: Option<u64> = .None,
+    /// What the saved connection does not allow.
+    guard: Guard = Guard {},
+    /// The user's own `readonly` in ClickHouse. Known only if there is a guard.
+    level: u64 = 0,
 }
 
 /// Every setting this client knows to hold for `sql`; later ones win.
@@ -42,9 +46,12 @@ priv fn copy_config(c: slaughter.Config) -> slaughter.Config {
     }
 }
 
-pub fn Session.open(move cfg: slaughter.Config, move settings: Vec<(str, str)>, move params: Vec<(str, str)>) -> Session needs { slaughter.Dial } fails { slaughter.Error } {
+pub fn Session.open(move cfg: slaughter.Config, move settings: Vec<(str, str)>, move params: Vec<(str, str)>, move guard: Guard) -> Session needs { slaughter.Dial } fails { slaughter.Error } {
     let conn = slaughter.Conn.open(cfg)?
-    Session { conn: move conn, cfg: move cfg, settings: move settings, params: move params }
+    let s = Session { conn: move conn, cfg: move cfg, settings: move settings, params: move params, guard: move guard }
+    let bad: Option<slaughter.Error> = try { s.measure()?; .None } catch { e => .Some(e) }
+    if move bad is .Some(e) { s.close(); fail e }
+    s
 }
 
 pub fn Session.close(move s: Session) needs { slaughter.Sockets } {
@@ -59,6 +66,35 @@ pub fn Session.reopen(mut s: Session) needs { slaughter.Dial } fails { slaughter
     old.close()
     s.changed = []
     s.moved = false
+    s.measure()?
+}
+
+/// Finds out whether the user may be sent the guard's settings, as one that is readonly in ClickHouse
+/// may change none, or can change them back.
+priv fn Session.measure(mut s: Session) needs { slaughter.Dial } fails { slaughter.Error } {
+    let g = s.guard.clone()
+    if !g.read_only && g.limits.len() == 0 { return }
+    let found: Vec<Count> = try { s.conn.rows_with<Count>("SELECT toUInt64(getSetting('readonly')) AS n", slaughter.Options {})? } catch { e => {
+        if !s.cfg.json || !json_refused(e) { fail e }
+        s.cfg.json = false
+        return s.reopen()?
+    } }
+    if found.len() != 1 { fail .Protocol("cannot tell whether the user is readonly") }
+    s.level = found[0].n
+    if g.limits.len() == 0 || s.level == 0 || s.level == 2 && !g.read_only { return }
+    let names: Vec<str> = []
+    for l in g.limits { names.push(l.key.clone()) }
+    let why: str = if s.level == 2 { "lets any query change the limits of ${g.name}" } else { "does not let ${g.name} set limits" }
+    fail .Usage("the user ${visible(s.cfg.user, false)} has readonly = ${s.level} in ClickHouse, which ${why}. Set them on the user in ClickHouse, and take ${std.text.join(names, ", ")} out of ${g.file}")
+}
+
+/// The guard as settings. Without read_only, SQL may change a limit; with it, they always go along,
+/// whatever SET seemed to do.
+pub fn Session.guards(s: Session) -> Vec<slaughter.Pair> {
+    let out: Vec<slaughter.Pair> = []
+    for l in s.guard.limits { if s.guard.read_only || !s.changed.any({ x => x.0 == l.setting }) { out.push(slaughter.Pair { name: l.setting.clone(), value: l.value.clone() }) } }
+    if s.guard.read_only && s.level == 0 { out.push(slaughter.Pair { name: "readonly", value: "1" }) }
+    out
 }
 
 pub fn Session.options(s: Session, id: str) -> slaughter.Options {
@@ -68,6 +104,8 @@ pub fn Session.options(s: Session, id: str) -> slaughter.Options {
         if s.changed.any({ x => x.0 == name }) { continue }
         o.settings.push(slaughter.Pair { name: name.clone(), value: value.clone() })
     }
+    // Last, as the last one counts.
+    for p in s.guards() { o.settings.push(p.clone()) }
     for (name, value) in s.params { o.params.push(slaughter.Pair { name: name.clone(), value: value.clone() }) }
     o
 }
@@ -88,6 +126,7 @@ pub fn json_refused(e: slaughter.Error) -> bool {
 /// Starts a query. A `readonly` user may not change settings, not even the one for reading JSON
 /// columns, so then it goes again without.
 pub fn Session.query(mut s: Session, sql: str, mut b: slaughter.Block, mut w: Watch) -> bool needs { slaughter.Dial, std.sys.Stdio, std.sys.Signals, std.os.Libc } fails { slaughter.Error } {
+    s.guard.allow(sql)?
     if !s.conn.ready() { s.reopen()? }
     let refused: Option<slaughter.Error> = try {
         s.conn.query_with(sql, s.options(""))?
@@ -237,6 +276,46 @@ pub fn explain(e: slaughter.Error, sql: str) -> str {
             "${visible(m, true)} (code ${code})${where_}"
         }
     }
+}
+
+/// `prod stops queries at 2 GB`, if that is what stopped this one.
+pub fn Session.own_limit(s: Session, e: slaughter.Error, sql: str) -> str {
+    let (code, message): (u32, str) = match e { .Server { code, message, .. } => (code, message.clone()), _ => return "" }
+    let (setting, how): (str, str) = match code {
+        241 if message.contains("Query memory limit") || message.contains("(for query)") => ("max_memory_usage", "at"),
+        159 if message.contains("Timeout exceeded: elapsed") => ("max_execution_time", "after"),
+        158 if message.contains("max_rows_to_read") || message.contains("rows or bytes to read") => ("max_rows_to_read", "that read more than"),
+        _ => return "",
+    }
+    if !s.guard.read_only && (s.changed.any({ x => x.0 == setting }) || settings_in(sql).any({ x => x.0 == setting })) { return "" }
+    for l in s.guard.limits { if l.setting == setting { return "${s.guard.name} stops queries ${how} ${l.text}" } }
+    ""
+}
+
+/// What to do about an error, or nothing.
+priv fn Session.hint(s: Session, e: slaughter.Error, sql: str) -> str {
+    let (code, message): (u32, str) = match e { .Server { code, message, .. } => (code, message.clone()), _ => return "" }
+    if code == 164 && s.guard.read_only {
+        let own = message.contains("'readonly'") || s.guard.limits.any({ l => message.contains("'${l.setting}'") })
+        return "${s.guard.name} is read-only${if own { ", which keeps its limits as they are" } else if message.contains("Cannot modify") { ", so SQL cannot change settings. --set can" } else { "" }}"
+    }
+    let advice: str = match code {
+        241 if message.contains("(total)") => return "The whole server is short of memory, not only this query. Try again later",
+        241 if message.contains("User memory limit") || message.contains("(for user)") => return "This is the limit for all queries of the user together. Try again when fewer run",
+        241 => "Filter more rows, group by fewer values, or use uniq instead of uniqExact",
+        159 if message.contains("Timeout exceeded: elapsed") => "Filter more rows, or read fewer columns",
+        158 if message.contains("max_rows_to_read") || message.contains("rows or bytes to read") => "Filter by the columns that the table is ordered by, so that it reads less",
+        _ => return "",
+    }
+    if insert_of(sql) is .Some(_) { advice = "Insert fewer rows at a time" }
+    let own = s.own_limit(e, sql)
+    if own == "" { advice } else { "${own}. ${advice}" }
+}
+
+/// `explain`, and what to do about it.
+pub fn Session.why(s: Session, e: slaughter.Error, sql: str) -> str {
+    let hint = s.hint(e, sql)
+    if hint == "" { explain(e, sql) } else { "${explain(e, sql)}\n${hint}" }
 }
 
 /// The line of `sql` that `failed at position 12` is about, with a mark below the spot.
