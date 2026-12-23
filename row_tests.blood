@@ -96,3 +96,19 @@ test "columns: a value of the wrong width or kind is refused, even if the bytes 
     ok.push_u16(7u16)
     check_column(ok, 1u64)?
 }
+
+test "null flags reach every level below them" {
+    let c: Column = Column.new("a", "Nullable(Tuple(Nullable(Enum8('ok' = 1)), Array(Enum8('ok' = 1))))")?
+    for (null, inner_null, value, items) in [(true, false, 0u8, 2u64), (false, true, 0u8, 0u64), (false, false, 1u8, 1u64)] {
+        c.push_null_flag(null)
+        c.kids[0u64].kids[0u64].push_null_flag(inner_null)
+        c.kids[0u64].kids[0u64].kids[0u64].push_u8(value)
+        for _ in 0u64..items { c.kids[0u64].kids[1u64].kids[0u64].push_u8(value) }
+        c.kids[0u64].kids[1u64].end_row()
+        c.kids[0u64].rows = c.kids[0u64].rows + 1u64
+    }
+    check_column(c, 3u64)?
+    // The same hidden values in a row that is not null.
+    c.data.set(0u64, 0u8)
+    assert try { check_column(c, 3u64)?; false } catch { e => e is .Usage(_) }
+}

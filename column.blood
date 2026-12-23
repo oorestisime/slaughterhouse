@@ -179,9 +179,23 @@ priv fn check_column(c: Column, rows: u64) fails { Error } {
 /// they come. `nulls` has the flags of rows to skip, or nothing.
 priv fn check_values(c: Column, rows: u64, nulls: [u8]) fails { Error } {
     match c.ty.kind {
-        .Nullable => check_values(c.kids[0u64], rows, c.data.view_of())?,
+        .Nullable => {
+            if nulls.len() == 0u64 { return check_values(c.kids[0u64], rows, c.data.view_of())? }
+            let both: std.bytes.Bytes = std.bytes.Bytes.new()
+            for i in 0u64..rows { both.push_byte(if nulls[i] != 0u8 || c.is_null(i) { 1u8 } else { 0u8 }) }
+            check_values(c.kids[0u64], rows, both.view_of())?
+        }
         .Tuple => for k in c.kids { check_values(k, rows, nulls)? },
-        .Array => check_values(c.kids[0u64], c.kids[0u64].rows, [])?,
+        .Array => {
+            let items: std.bytes.Bytes = std.bytes.Bytes.new()
+            if nulls.len() > 0u64 {
+                for i in 0u64..rows {
+                    let (from, to) = c.range_at(i)
+                    for _ in from..to { items.push_byte(nulls[i]) }
+                }
+            }
+            check_values(c.kids[0u64], c.kids[0u64].rows, items.view_of())?
+        }
         .Fixed => {
             let known: Vec<bool> = []
             let most: Vec<u64> = []

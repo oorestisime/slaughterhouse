@@ -593,3 +593,28 @@ test "live: a null inside a value is not taken for a null" {
         c.exec("DROP TABLE live_twice")?
     }
 }
+
+test "live: values under a null are not checked" {
+    provide { std.sys.Host } {
+        let c: Conn = local(false)?
+        defer c.close()
+        let on: Options = Options { settings: [Pair { name: "allow_experimental_nullable_tuple_type", value: "1" }] }
+        // Row 0 is null at the top, row 1 inside, and row 2 not at all. The enums under nulls hold 0.
+        let e: str = "Enum8('ok' = 1)"
+        for (inner, hidden, shown) in [("Nullable(${e})", "NULL", "'ok'"), ("Array(${e})", "[]", "['ok', 'ok']"), ("Array(Nullable(${e}))", "[NULL, 'ok']", "['ok', NULL]")] {
+            let ty: str = "Nullable(Tuple(${inner}, UInt8))"
+            let from: Block = Block.new()
+            c.query_with("CREATE OR REPLACE TABLE live_under (i UInt8, v ${ty}) ENGINE = Memory", on)?
+            while c.next(mut from)? {}
+            c.exec("INSERT INTO live_under VALUES (0, NULL), (1, (${hidden}, 1)), (2, (${shown}, 2))")?
+            let rows: u64 = 0u64
+            c.query("SELECT * FROM live_under ORDER BY i")?
+            while c.next(mut from)? {
+                for col in from.columns { check_column(col, from.rows)? }
+                rows = rows + from.rows
+            }
+            assert rows == 3u64
+        }
+        c.exec("DROP TABLE live_under")?
+    }
+}
