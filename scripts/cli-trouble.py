@@ -2,7 +2,7 @@
 """Breaks things in a database of its own and checks that `slaughter top --trouble` finds each, says no more
 than it should, and is quiet about the rest. Usage: cli-trouble.py [PORT]
 The server needs a query_log, part_log, query_views_log and asynchronous_insert_log."""
-import atexit, os, subprocess, sys, time
+import atexit, os, socket, subprocess, sys, threading, time
 
 PORT = sys.argv[1] if len(sys.argv) > 1 else "9000"
 OURS = [os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + "/bin/slaughter", "--port", PORT]
@@ -23,7 +23,8 @@ def theirs(sql, ok=True):
     return r.stdout
 
 def trouble(*args, filter=D, code=0):
-    r = subprocess.run(OURS + ["top", "--trouble", "--once", "--filter", filter, *args], capture_output=True, text=True)
+    ours = [OURS[0]] if "--port" in args else OURS
+    r = subprocess.run(ours + ["top", "--trouble", "--once", "--filter", filter, *args], capture_output=True, text=True)
     check(f"exit code of {args}", r.returncode == code, r.stderr[:300])
     return r.stdout + r.stderr
 
@@ -34,7 +35,7 @@ if LOGS != "4":
     sys.exit("this server does not have all four logs")
 
 theirs(f"CREATE DATABASE {D}")
-atexit.register(lambda: theirs(f"DROP DATABASE IF EXISTS {D} SYNC; DROP USER IF EXISTS {D}_u", False))
+atexit.register(lambda: theirs(f"DROP DATABASE IF EXISTS {D} SYNC; DROP USER IF EXISTS {D}_u, {D}_q; DROP QUOTA IF EXISTS {D}_q", False))
 check("nothing is wrong yet", "Nothing like that is wrong" in trouble(), trouble())
 
 theirs(f"""
@@ -163,12 +164,17 @@ theirs(f"DROP VIEW {D}.v_fixed; CREATE MATERIALIZED VIEW {D}.v_fixed TO {D}.t AS
 insert("s_fixed", 1, 310); insert("s_rare", 1, 310); insert("s_some", 1, 5); insert("kept", 1, 3)
 
 # Async inserts: only those whose client was not told, and not once more for the view that is to blame.
-table("a_lost", "a_told", "a_ok", "s_late")
+table("a_lost", "a_told", "a_ok", "s_late", "a_both", "a_off", "a_rare", "a_quiet", "a_two")
 view("v_late", "s_late", "t")
 QUIET, WAITS = "async_insert = 1, wait_for_async_insert = 0", "async_insert = 1, wait_for_async_insert = 1"
 check("the client hears nothing", insert("a_lost", f"'{SECRET}'", 3, QUIET) == "")
 check("the client is told", insert("a_told", f"'{SECRET}'", 3, WAITS).count("DB::Exception") >= 3)
 insert("a_ok", 1, 3, QUIET); insert("s_lost", 7, 3, QUIET)
+insert("a_both", f"'{SECRET}'", 1, QUIET); insert("a_both", f"'{SECRET}'", 2, WAITS)
+# Those that are not in the query log, whether the client was told or not.
+check("told, and not logged", insert("a_off", f"'{SECRET}'", 3, WAITS + ", log_queries = 0").count("DB::Exception") >= 3)
+insert("a_rare", f"'{SECRET}'", 3, WAITS + ", log_queries_probability = 0"); insert("a_quiet", f"'{SECRET}'", 3, QUIET + ", log_queries_min_type = 'EXCEPTION_WHILE_PROCESSING'")
+insert("a_two", f"'{SECRET}'", 2, WAITS + ", log_queries = 0")
 # Each on its own, as those that wait together fail together, which is once for the view.
 for _ in range(3): insert("s_late", 7, 1, QUIET); time.sleep(1.5)
 time.sleep(18)
@@ -178,7 +184,10 @@ WANT = {"v_bad": "✗ fails on every insert, 3 times", "v_second": "✗ fails on
 for name, note in WANT.items(): check(name, any(f"{D}.{name} " in l and l[0] == note[0] and note[2:] in l for l in got), got)
 check("no other view", len(got) == len(WANT), got)
 got = rows("async")
-check("only what was lost", len(got) == 1 and f"{D}.a_lost " in got[0] and "3 inserts were lost in the last hour, the last with a parsing error" in got[0], got)
+UNSURE = "! 3 inserts failed in the last hour, the last with a parsing error; it is not known whether the client was told"
+WANT = {"a_lost": "✗ 3 inserts failed in the last hour, the last with a parsing error, and the client was not told", "a_both": "! 1 of 3 inserts failed in the last hour, the last with a parsing error, and the client was not told", "a_off": UNSURE, "a_rare": UNSURE, "a_quiet": UNSURE}
+for name, note in WANT.items(): check(name, any(f"{D}.{name} " in l and l[0] == note[0] and l.endswith(note[2:]) for l in got), got)
+check("no other async insert", len(got) == len(WANT), got)
 got = rows("merge")
 check("only the merge that still fails", len(got) == 1 and "✗ merge" in got[0] and f"{D}.m_bad " in got[0] and "the last with FUNCTION_THROW_IF_VALUE_IS_NON_ZERO" in got[0], got)
 check("a failing mutation is one line", len(rows("stuck")) == 1, rows("stuck"))
@@ -187,10 +196,35 @@ check("the logs keep values too", SECRET not in trouble() and SECRET in theirs(f
 # Who may read the logs, but not see the tables, is told what may be missing.
 if theirs(f"SELECT count() FROM system.users WHERE name = '{D}_u'").strip() == "1":
     out = trouble("--user", f"{D}_u", filter=f"{D} merge")
-    check("hidden tables", f"{D}.m_bad " in out and "(hidden from this user, or gone by now)" in out and "Some tables are hidden from this user" in out, out)
+    check("hidden tables", f"{D}.m_bad " in out and "(hidden from this user, or gone by now)" in out and "Some tables may be hidden from this user" in out, out)
     theirs(f"REVOKE SELECT ON system.part_log FROM {D}_u")
     out = trouble("--user", f"{D}_u", filter=f"{D} merge")
-    check("a hidden log", ".m_bad " not in out and "part_log" in out and "Nothing like that is wrong" in out, out)
+    check("a hidden log", ".m_bad " not in out and "part_log" in out and "Nothing like that is wrong in what could be checked." in out, out)
+    theirs(f"REVOKE SELECT ON system.query_log FROM {D}_u")
+    out = trouble("--user", f"{D}_u", filter=f"{D} async")
+    check("a hidden query log", "asynchronous_insert_log (for lack of query_log)" in out and "Nothing like that is wrong in what could be checked." in out, out)
+    # Nothing can be asked.
+    theirs(f"CREATE USER {D}_q IDENTIFIED WITH no_password; GRANT SELECT ON *.* TO {D}_q; CREATE QUOTA {D}_q FOR INTERVAL 1 YEAR MAX queries = 1 TO {D}_q")
+    subprocess.run(["clickhouse", "client", "--port", PORT, "--user", f"{D}_q", "-q", "SELECT 1; SELECT 2"], capture_output=True)
+    out = trouble("--user", f"{D}_q")
+    check("errors all the way", "Nothing like that is wrong in what could be checked." in out and all(f"{t} (" in " ".join(out.split()) for t in ("the targets of views", "mutations", "part_log", "query_views_log", "asynchronous_insert_log")), out)
+
+# If the server cannot say whether the user sees all tables, that is not a yes. A proxy spoils the question.
+def pump(a, b):
+    try:
+        while data := a.recv(65536): b.sendall(data.replace(b"CHECK GRANT SHOW", b"CHECK GRANX SHOW"))
+        b.shutdown(socket.SHUT_WR)
+    except OSError: pass
+def proxy(door):
+    while True:
+        a = door.accept()[0]
+        b = socket.create_connection(("127.0.0.1", int(PORT)))
+        for x, y in ((a, b), (b, a)): threading.Thread(target=pump, args=(x, y), daemon=True).start()
+door = socket.create_server(("127.0.0.1", 0))
+threading.Thread(target=proxy, args=(door,), daemon=True).start()
+check("nothing is hidden", "hidden" not in trouble(filter=f"{D} merge"), trouble(filter=f"{D} merge"))
+out = trouble("--port", str(door.getsockname()[1]), filter=f"{D} merge")
+check("an error is not a yes", "Some tables may be hidden from this user" in out and any(f"{D}.m_long " in l and "(hidden from this user, or gone by now)" in l for l in out.split("\n")), out)
 
 print(f"{failed} failed" if failed else "all good")
 sys.exit(1 if failed else 0)

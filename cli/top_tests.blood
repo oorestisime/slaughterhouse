@@ -200,7 +200,19 @@ test "trouble: worst first, and it says what it could not see" {
     assert t.lines(100, 24).any({ l => l.contains("Nothing is wrong.") })
     t.trouble.missing = [("part_log", "part_log")]
     assert t.lines(100, 24).any({ l => l.contains("Nothing is wrong in what could be checked.") }) && t.lines(100, 24).any({ l => l.contains("This server has no part_log, so it cannot tell of failing merges.") })
+    // With a filter it says so too, and on a small screen the notes are cut, not gone.
+    t.filter = Filter.of("merge")
+    assert t.lines(100, 24).any({ l => l.contains("Nothing like that is wrong in what could be checked.") })
+    t.filter = Filter {}
+    t.trouble.hidden = [("asynchronous_insert_log", "query_log")]
+    assert t.lines(100, 24).any({ l => l.contains("This user may not see asynchronous_insert_log (for lack of query_log).") })
+    let small = t.lines(40, 9)
+    assert small.len() <= 9 && small.any({ l => l.contains("Nothing is wrong in what") }) && small.any({ l => l.contains("This server has no part_log") })
+    t.trouble.hidden = []
     t.trouble.missing = []
+    t.trouble.sees = .Some(false)
+    assert t.lines(100, 24).any({ l => l.contains("Some tables may be hidden from this user") })
+    t.trouble.sees = .None
     t.trouble.take([ill(1, "disk", "a", 900.0), ill(2, "mutation", "b", 5.0), ill(2, "mutation", "c", 60.0)])
     assert t.trouble.list.map({ x => x.name.clone() }) == ["c", "b", "a"]
     t.trouble.hidden = [("mutations", "mutations"), ("disks", "disks")]
@@ -227,6 +239,10 @@ test "trouble: what the logs say" {
     let view = ill(2, "view", "a.v", 5.0)
     // The view has the same ID here, and is to blame.
     assert lost.told([view.clone()]) && !lost.told([lost.clone(), ill(2, "merge", "a.v", 5.0)]) && !view.told([view.clone()])
+    lost.note = "3 inserts failed in the last hour, the last with X; it is not known whether the client was told"
+    assert lost.advice().contains("the client may know or not") && !lost.advice().contains("were told that all went well")
+    lost.note = "3 inserts failed in the last hour, the last with X, and the client was not told"
+    assert lost.advice().contains("were told that all went well")
     lost.id = ""
     assert !lost.told([view.clone()])
     assert lost.lasts() == "1h+" && view.lasts() == "5.0s" && ill(1, "replica", "a", 3600.0).lasts() == "1h00m"

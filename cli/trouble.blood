@@ -23,7 +23,7 @@ pub struct Troubles {
     failed: Vec<str> = [],
     /// The same for tables that the server does not have, as with a log that is turned off.
     missing: Vec<(str, str)> = [],
-    /// Whether this user may see all tables, once that is known.
+    /// Whether this user may see all tables, once that is asked. An error is a no.
     sees: Option<bool> = .None,
     /// Whether some views do not show where they write to, and those whose target this user may not ask about.
     blind: bool = false,
@@ -77,12 +77,15 @@ priv fn views_sql(o: TopOptions, sees: bool) -> str {
     "${HOUR} SELECT toUInt8(if(broken, 2, 1)) AS level, 'view' AS what, view_name AS id, toValidUTF8(if(own.view != '', own.view, view_name)) AS name, concat(if(broken, concat('fails on every insert, ', toString(n), ' times'), concat('failed on ', toString(n), ' of ', toString(n + fine), ' inserts')), ' in the last hour, the last with ', toString(errorCodeToName(code)), ${if_not(there, sees)}) AS note, ${began("first_bad")} AS age, ${said("said", o)} AS message, '' AS query FROM (SELECT view_name, view_uuid, countIf(status = 'QueryFinish') AS fine, maxIf(event_time_microseconds, status = 'QueryFinish') AS last_fine, countIf(bad) AS n, minIf(event_time_microseconds, bad) AS first_bad, maxIf(event_time_microseconds, bad) AS last_bad, argMaxIf(exception_code, event_time_microseconds, bad) AS code, argMaxIf(exception, event_time_microseconds, bad) AS said, last_fine < first_bad AS broken FROM (SELECT view_uuid, view_name, status, event_time_microseconds, exception_code, exception, status IN ('ExceptionBeforeStart', 'ExceptionWhileProcessing') AND exception_code NOT IN (236, 394, 735) AND ${BLAMED} = view_name AS bad FROM system.query_views_log WHERE ${WITHIN} AND (view_name, view_uuid) GLOBAL IN (SELECT view_name, view_uuid FROM system.query_views_log WHERE ${WITHIN} AND status IN ('ExceptionBeforeStart', 'ExceptionWhileProcessing'))) GROUP BY view_name, view_uuid HAVING n >= 3 AND (broken OR n * 100 >= fine AND (last_fine < last_bad OR last_bad > until - 600))) AS v LEFT JOIN (SELECT concat(database, '.', name) AS view, arrayJoin([toString(uuid), view]) AS key FROM system.tables WHERE engine = 'MaterializedView') AS own ON own.key = if(empty(v.view_uuid), replaceAll(v.view_name, '`', ''), toString(v.view_uuid)) WHERE ${if_listed(there, sees)}"
 }
 
-/// Async inserts that were lost without a word: the insert itself went well for the client. Where it waits, the insert
-/// is in the query log with the error, 15 seconds later at most. Even one is lost data, but on a busy table a few in
-/// a million are somebody's typing errors.
+/// Async inserts that failed, unless the client was told. What the query log has for the insert itself decides: an error
+/// if the client waited, and got it; QueryFinish if it was answered before the rows were written. Without either nobody
+/// knows, as a user's settings can keep queries out of that log, or it is late. Then it takes three, and is never
+/// `broken`, but it is said, or a server that logs few queries would look fine. One that the client does not know of
+/// counts on its own, but on a busy table a few in a million are somebody's typing errors.
 priv fn async_sql(o: TopOptions, sees: bool) -> str {
     let there = "(d, t) IN (SELECT database, name FROM system.tables)"
-    "${HOUR} SELECT toUInt8(if(n >= 3 AND last_fine < first_bad, 2, 1)) AS level, 'async insert' AS what, if(length(causes) = 1, causes[1], '') AS id, toValidUTF8(concat(d, '.', t)) AS name, concat(toString(n), if(fine = 0, '', concat(' of ', toString(n + fine))), if(n + fine = 1, ' insert', ' inserts'), if(n = 1, ' was', ' were'), ' lost in the last hour, the last with ', multiIf(${error_sql("said")} != 'OK', ${error_sql("said")}, unread, 'a parsing error', 'an error'), ${if_not(there, sees)}) AS note, ${began("first_bad")} AS age, ${said("said", o)} AS message, '' AS query FROM (SELECT database AS d, table AS t, countIf(status = 'Ok') AS fine, maxIf(event_time_microseconds, status = 'Ok') AS last_fine, countIf(bad) AS n, minIf(event_time_microseconds, bad) AS first_bad, argMaxIf(exception, event_time_microseconds, bad) AS said, argMaxIf(status = 'ParsingError', event_time_microseconds, bad) AS unread, groupUniqArrayIf(2)(if(${BLAMED} != '', ${BLAMED}, extract(exception, 'Target table \\'(.+?)\\' of view')), bad) AS causes FROM (SELECT database, table, status, event_time_microseconds, exception, status != 'Ok' AND event_time <= until - 15 AND query_id GLOBAL NOT IN (SELECT query_id FROM system.query_log WHERE ${WITHIN} AND type IN ('ExceptionBeforeStart', 'ExceptionWhileProcessing')) AS bad FROM system.asynchronous_insert_log WHERE ${WITHIN} AND (database, table) GLOBAL IN (SELECT database, table FROM system.asynchronous_insert_log WHERE ${WITHIN} AND status != 'Ok')) GROUP BY d, t HAVING n > 0 AND (last_fine < first_bad OR n * 100 >= fine OR n >= 100)) WHERE ${if_listed(there, sees)}"
+    let failures = "FROM system.asynchronous_insert_log WHERE ${WITHIN} AND status != 'Ok'"
+    "${HOUR} SELECT toUInt8(if(quiet >= 3 AND last_fine < first, 2, 1)) AS level, 'async insert' AS what, if(length(causes) = 1, causes[1], '') AS id, toValidUTF8(concat(d, '.', t)) AS name, concat(toString(n), if(total = n, '', concat(' of ', toString(total))), if(total = 1, ' insert', ' inserts'), ' failed in the last hour, the last with ', multiIf(${error_sql("said")} != 'OK', ${error_sql("said")}, unread, 'a parsing error', 'an error'), multiIf(quiet = 0, '; it is not known whether the client was told', quiet = n, ', and the client was not told', concat(', and of ', toString(quiet), ' the client was not told')), ${if_not(there, sees)}) AS note, ${began("first")} AS age, ${said("said", o)} AS message, '' AS query FROM (SELECT database AS d, table AS t, count() AS total, countIf(status = 'Ok') AS fine, maxIf(at, status = 'Ok') AS last_fine, countIf(bad) AS n, countIf(bad AND answered) AS quiet, if(quiet > 0, minIf(at, bad AND answered), minIf(at, bad)) AS first, argMaxIf(exception, (answered, at), bad) AS said, argMaxIf(status = 'ParsingError', (answered, at), bad) AS unread, groupUniqArrayIf(2)(if(${BLAMED} != '', ${BLAMED}, extract(exception, 'Target table \\'(.+?)\\' of view')), bad) AS causes FROM (SELECT database, table, status, event_time_microseconds AS at, exception, status != 'Ok' AND greatest(event_time, flush_time) <= until - 15 AND query_id GLOBAL NOT IN (SELECT query_id FROM system.query_log WHERE ${WITHIN} AND type IN ('ExceptionBeforeStart', 'ExceptionWhileProcessing')) AS bad, query_id GLOBAL IN (SELECT query_id FROM system.query_log WHERE ${WITHIN} AND type = 'QueryFinish' AND query_id GLOBAL IN (SELECT query_id ${failures})) AS answered FROM system.asynchronous_insert_log WHERE ${WITHIN} AND (database, table) GLOBAL IN (SELECT database, table ${failures})) GROUP BY d, t HAVING quiet > 0 AND (last_fine < first OR quiet * 100 >= fine OR quiet >= 100) OR n >= 3 AND (last_fine < first OR n * 100 >= fine)) WHERE ${if_listed(there, sees)}"
 }
 
 /// A table to read, and what in it is trouble.
@@ -200,7 +203,7 @@ pub fn Troubles.look(mut t: Troubles, mut s: Session, o: TopOptions, f: Filter) 
 @derive(slaughter.Row)
 priv struct Named { name: str }
 
-/// Whether these async inserts were lost only because of a view that is in the list itself.
+/// Whether these async inserts failed only because of a view that is in the list itself.
 pub fn Trouble.told(x: Trouble, list: Vec<Trouble>) -> bool { x.what == "async insert" && x.id != "" && list.any({ y => y.what == "view" && y.id == x.id }) }
 
 /// The system table that a refusal names, as a check can read more than one.
@@ -269,18 +272,18 @@ pub fn Troubles.table(t: Troubles, o: TopOptions, f: Filter, user: str, width: u
         let head = Strip.new(width, color, "")
         head.put("${margin}  ${fit("WHAT", 12, false)}  ${fit("FOR", 6, true)}  ${fit("WHERE", names, false)}  PROBLEM", LABEL)
         out.push(head.end())
-    } else { out.push(paint(cut_to("${margin}${if f.text != "" { "Nothing like that is wrong." } else if t.blind || t.unseen.len() > 0 || t.sees == .Some(false) || t.hidden.len() + t.failed.len() + t.missing.len() > 0 { "Nothing is wrong in what could be checked." } else { "Nothing is wrong." }}", width), DIM, color)) }
+    } else { out.push(paint(cut_to("${margin}${if f.text != "" { "Nothing like that is wrong" } else { "Nothing is wrong" }}${if t.blind || t.unseen.len() > 0 || t.sees == .Some(false) || t.hidden.len() + t.failed.len() + t.missing.len() > 0 { " in what could be checked." } else { "." }}", width), DIM, color)) }
     // What was not checked goes at the end.
     let notes: Vec<str> = []
     if t.failed.len() > 0 { for l in wrap_plain("Could not check ${std.text.join(t.failed, ", ")}", width) { notes.push(l.clone()) } }
     if t.missing.len() > 0 {
-        let lost: Vec<str> = t.missing.map({ m => if m.0 == "part_log" { "failing merges" } else if m.0 == "query_views_log" { "failing views" } else { "lost async inserts" } })
-        for l in wrap_plain("This server has no ${std.text.join(t.missing.map({ m => m.1.clone() }), ", ")}, so it cannot tell of ${std.text.join(lost, ", ")}.", width) { notes.push(l.clone()) }
+        let kinds: Vec<str> = t.missing.map({ m => if m.0 == "part_log" { "failing merges" } else if m.0 == "query_views_log" { "failing views" } else { "failing async inserts" } })
+        for l in wrap_plain("This server has no ${std.text.join(t.missing.map({ m => m.1.clone() }), ", ")}, so it cannot tell of ${std.text.join(kinds, ", ")}.", width) { notes.push(l.clone()) }
     }
-    if t.sees == .Some(false) { for l in wrap_plain("Some tables are hidden from this user, and so may be what is wrong with them.", width) { notes.push(l.clone()) } }
+    if t.sees == .Some(false) { for l in wrap_plain("Some tables may be hidden from this user, and so may be what is wrong with them.", width) { notes.push(l.clone()) } }
     else if t.blind || t.unseen.len() > 0 { for l in wrap_plain("This user may not see where all views write to, so a target that is gone may not show.", width) { notes.push(l.clone()) } }
     if t.hidden.len() > 0 {
-        for l in wrap_plain("This user may not see ${std.text.join(t.hidden.map({ h => h.0.clone() }), ", ")}. An admin can allow it, for example with:", width) { notes.push(l.clone()) }
+        for l in wrap_plain("This user may not see ${std.text.join(t.hidden.map({ h => if h.0 == h.1 { h.0.clone() } else { "${h.0} (for lack of ${h.1})" } }), ", ")}. An admin can allow it, for example with:", width) { notes.push(l.clone()) }
         notes.push("  GRANT SELECT ON system.${t.hidden[0].1} TO ${name_text(user, false)}")
     }
     let rows: u64 = if room > notes.len() + 1 && notes.len() > 0 { room - notes.len() - 1 } else { room }
@@ -302,7 +305,9 @@ pub fn Troubles.table(t: Troubles, o: TopOptions, f: Filter, user: str, width: u
         l.put(if mine && width > used { fit(note, width - used, false) } else { note }, if x.level > 1 { FRESH } else { "" })
         out.push(l.end())
     }
-    if notes.len() > 0 && room > notes.len() + 1 { out.push(""); for n in notes { out.push(paint(cut_to(if o.once { visible(n.trim(), false) } else { visible(n, false) }, width), DIM, color)) } }
+    // On a small screen, those that fit.
+    let used = std.num.min<u64>(t.list.len(), rows)
+    if notes.len() > 0 && room > used + 1 { out.push(""); for i in 0..std.num.min<u64>(notes.len(), room - used - 1) { let n = notes[i]; out.push(paint(cut_to(if o.once { visible(n.trim(), false) } else { visible(n, false) }, width), DIM, color)) } }
 }
 
 /// What usually helps, for a person to decide and run.
@@ -320,7 +325,7 @@ pub fn Trouble.advice(x: Trouble) -> str {
         "refresh" => "The view keeps what it had before. After fixing the cause, run it at once with:\nSYSTEM REFRESH VIEW ${name}",
         "merge" => "It is tried again and again, and parts pile up meanwhile. If it runs out of memory, a lower max_bytes_to_merge_at_max_space_in_pool keeps the merges of this table smaller. Otherwise the cause is often a column's default, a TTL or a projection. system.part_log has each one.",
         "view" => if x.note.starts_with("its target") { "Create the target again. If nobody needs the view any more, this lets inserts through:\nDROP VIEW ${name}" } else { "Whoever inserts gets the error, and the rows can be in the source table without being here. Fix the view's query or its target; this changes the query in place:\nALTER TABLE ${name} MODIFY QUERY SELECT ..." },
-        "async insert" => "These rows are not in the table, and with wait_for_async_insert = 0 the client was not told. Fix what it sends, and set wait_for_async_insert = 1 for it to get such errors. system.asynchronous_insert_log has each one.",
+        "async insert" => if x.note.contains("not known") { "system.query_log does not have these inserts, so the client may know or not: with wait_for_async_insert = 1 it gets the error, with 0 it does not. system.asynchronous_insert_log has each one." } else { "Some clients were told that all went well, as with wait_for_async_insert = 0 the server answers before it writes. With 1 they get such errors. system.asynchronous_insert_log has each one." },
         _ => "Rows for other servers wait on this one's disk until they can be sent. system.distribution_queue has the last error.",
     }
 }
