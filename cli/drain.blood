@@ -646,7 +646,8 @@ pub fn shape_lines(list: Vec<Spent>, samples: Vec<Heaviest>, memory: bool, all: 
     let agents: u64 = 0
     let users: u64 = 4
     for x in list { agents = wider(agents, x.agent); users = wider(users, user_text(x.user)) }
-    users = std.num.min<u64>(users, 12)
+    // Whole when not on a screen: an agent or a script needs the name to look further.
+    if p.width > 0 && !p.agent { users = std.num.min<u64>(users, 12) }
     agents = agent_room(agents, if p.width > 0 { p.width } else { 200 })
     // The ID is long, so on a narrow screen it goes on a line of its own.
     let beside = p.width == 0 || p.width >= if memory { 150 } else { 180 }
