@@ -135,12 +135,13 @@ for name in ("m_bad", "m_fixed", "m_dropped", "m_cut"):
 check("a merge that fails", sorted(l.split()[3] for l in rows("merge")) == sorted(f"{D}.{n}" for n in ("m_bad", "m_fixed", "m_dropped", "m_cut")), rows("merge"))
 # One is mended, one goes, and of one the partition does.
 theirs(f"ALTER TABLE {D}.m_fixed MODIFY COLUMN c UInt8 DEFAULT 5; DROP TABLE {D}.m_dropped SYNC; ALTER TABLE {D}.m_cut DROP PARTITION 1")
-# Cancelled ones are not trouble.
-theirs(f"CREATE TABLE {D}.m_cancelled (a UInt64) ENGINE = MergeTree ORDER BY a; SYSTEM STOP MERGES {D}.m_cancelled; INSERT INTO {D}.m_cancelled SELECT number FROM numbers(4000000) SETTINGS max_insert_threads = 1; INSERT INTO {D}.m_cancelled SELECT number FROM numbers(4000000) SETTINGS max_insert_threads = 1")
+# Cancelled ones are not trouble. A merge has to work out the new column, and that takes it a second, so there is time to stop it.
+theirs(f"CREATE TABLE {D}.m_cancelled (a UInt64) ENGINE = MergeTree ORDER BY a; SYSTEM STOP MERGES {D}.m_cancelled; INSERT INTO {D}.m_cancelled SELECT number FROM numbers(50); INSERT INTO {D}.m_cancelled SELECT number FROM numbers(50); ALTER TABLE {D}.m_cancelled ADD COLUMN c UInt8 DEFAULT sleepEachRow(0.01)")
 for _ in range(20):
     theirs(f"SYSTEM START MERGES {D}.m_cancelled")
     p = subprocess.Popen(["clickhouse", "client", "--port", PORT, "-q", f"OPTIMIZE TABLE {D}.m_cancelled FINAL SETTINGS optimize_throw_if_noop = 0"], stderr=subprocess.DEVNULL)
-    time.sleep(0.12)
+    for _ in range(100):
+        if p.poll() is not None or int(theirs(f"SELECT count() FROM system.merges WHERE database = '{D}' AND table = 'm_cancelled'")): break
     theirs(f"SYSTEM STOP MERGES {D}.m_cancelled")
     p.wait()
     cancelled = int(theirs(f"SYSTEM FLUSH LOGS; SELECT count() FROM system.part_log WHERE database = '{D}' AND table = 'm_cancelled' AND error = 236"))

@@ -672,7 +672,7 @@ priv fn stored_sql() -> str {
 
 /// Each replica has system logs of its own, unlike the tables of a cloud service, which they share.
 priv fn stored_logs_sql(from: u64, to: u64) -> str {
-    "SELECT hostName() AS host, toValidUTF8(q.table) AS table, replaceRegexpOne(table, '_[0-9]+$', '') AS name, toFloat64(sum(q.bytes_on_disk)) AS bytes, toFloat64(sum(q.data_compressed_bytes)) AS packed, toFloat64(sum(q.data_uncompressed_bytes)) AS raw, toFloat64(sum(q.rows)) AS rows, max(q.max_date = toDate(0) OR q.max_date >= toDate(toDateTime(${from})) - 1 AND q.min_date <= toDate(toDateTime(${to})) + 1) AS near FROM @LOG WHERE q.active AND q.database = 'system' GROUP BY host, table ORDER BY bytes DESC"
+    "SELECT ${LOG_HOST} AS host, toValidUTF8(q.table) AS table, replaceRegexpOne(table, '_[0-9]+$', '') AS name, toFloat64(sum(q.bytes_on_disk)) AS bytes, toFloat64(sum(q.data_compressed_bytes)) AS packed, toFloat64(sum(q.data_uncompressed_bytes)) AS raw, toFloat64(sum(q.rows)) AS rows, max(q.max_date = toDate(0) OR q.max_date >= toDate(toDateTime(${from})) - 1 AND q.min_date <= toDate(toDateTime(${to})) + 1) AS near FROM @LOG WHERE q.active AND q.database = 'system' GROUP BY host, table ORDER BY bytes DESC"
 }
 
 priv fn quote_all(list: Vec<str>) -> str { std.text.join(list.map({ x => quote_text(x) }), ", ") }
@@ -955,7 +955,7 @@ pub fn run_drain(mut s: Session, w: Window, o: TopOptions, agent: bool) needs { 
     // What the machine had, which can change on ClickHouse Cloud: the limit if there is one, or else all of it.
     let size_log = Log.of("asynchronous_metric_log", 366 * DAY, cloud, stored)
     let sizes = size_log.read<Size>(mut s, "SELECT toString(q.hostname) AS host, toUInt64(intDiv(toUnixTimestamp(q.event_time), 3600)) AS hour, ${SIZE_SQL} FROM @LOG WHERE @WHEN AND ${SIZE_METRICS} GROUP BY host, hour ORDER BY hour", from, to, mut pace)?
-    if !sizes.any({ x => x.cpus > 0.0 }) { sizes = here<Size>(mut s, "SELECT toString(hostName()) AS host, toUInt64(0) AS hour, ${SIZE_SQL} FROM system.asynchronous_metrics AS q WHERE ${SIZE_METRICS}", "system.asynchronous_metrics", mut none, mut pace)? }
+    if !sizes.any({ x => x.cpus > 0.0 }) { sizes = here<Size>(mut s, "SELECT ${LOG_HOST} AS host, toUInt64(0) AS hour, ${SIZE_SQL} FROM system.asynchronous_metrics AS q WHERE ${SIZE_METRICS}", "system.asynchronous_metrics", mut none, mut pace)? }
 
     let query_log = Log.of("query_log", DAY, cloud, stored)
     query_log.grows = true
