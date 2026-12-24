@@ -16,7 +16,7 @@ pub struct Cli {
     @cli.Command(help: "encrypt; on by itself for port 9440 and ClickHouse Cloud") tls: bool,
     @cli.Command(last_wins: true, value_name: "FILE", help: "trust the certificates in this PEM file") ca: Option<str>,
     @cli.Command(short: "f", last_wins: true, value_name: "FORMAT", help: "table, vertical, csv, csvwithnames, tsv, tsvwithnames, json, jsonl, markdown, compact or null; in files also parquet, arrow, orc or avro") format: Option<str>,
-    @cli.Command(last_wins: true, value_name: "N", help: "with compact: at most this many rows, 0 for no limit [100]; with drain: this many queries and users") rows: Option<u64>,
+    @cli.Command(last_wins: true, value_name: "N", help: "with compact: at most this many rows, 0 for no limit [100]; with drain: this many queries and users, up to 500") rows: Option<u64>,
     @cli.Command(value_name: "NAME=VALUE", help: "a setting for every query") set: Vec<str>,
     @cli.Command(value_name: "NAME=VALUE", help: "fills {name:Type} in the SQL") param: Vec<str>,
     @cli.Command(help: "compress what goes over the network") compress: bool,

@@ -348,8 +348,14 @@ priv fn clean(what: str) -> str { "arrayMap(x -> toValidUTF8(toString(x)), ${wha
 /// ...: While executing AggregatingTransform` that hold no value of the query.
 priv const LIMIT_SQL: str = "if(toInt64(q.exception_code) = 241, [multiIf(position(q.exception, 'Query memory limit') > 0 OR position(q.exception, '(for query)') > 0, 'query', position(q.exception, 'User memory limit') > 0 OR position(q.exception, '(for user)') > 0, 'user', position(q.exception, '(total)') > 0, 'server', ''), extract(q.exception, 'would use ([0-9.]+ [KMGTPE]?i?B)'), extract(q.exception, 'maximum: ([0-9.]+ [KMGTPE]?i?B)'), extract(q.exception, 'While executing ([A-Za-z]+)'), extract(q.exception, 'OvercommitTracker decision: ([A-Za-z ,]+)'), extract(q.exception, 'current RSS: ([0-9.]+ [KMGTPE]?i?B)')], CAST([], 'Array(String)'))"
 
-/// Any program can send any name, so each is cut, and shown with `visible`. Work of the server's own has no address.
-priv const SENDER_SQL: str = "[multiIf(toInt8(q.interface) = 1, 'native protocol', toInt8(q.interface) = 2, 'HTTP', toInt8(q.interface) = 4, 'MySQL protocol', toInt8(q.interface) = 5, 'PostgreSQL protocol', ''), substringUTF8(toValidUTF8(toString(if(q.client_name != '', q.client_name, q.http_user_agent))), 1, 200), substringUTF8(toValidUTF8(toString(q.client_hostname)), 1, 100), replaceRegexpOne(toString(q.address), '^::ffff:', '')]"
+/// Any program can send any name and say more about itself, such as who runs it. So only words that look like a
+/// name and a version leave the server, and all of it with --values. An address can be of another type in an
+/// older table. Work of the server's own has none.
+priv fn sender_sql(o: TopOptions) -> str {
+    let all = "substringUTF8(toValidUTF8(toString(if(q.client_name != '', q.client_name, q.http_user_agent))), 1, 300)"
+    let program: str = if o.values { all.clone() } else { "arrayStringConcat(arrayFilter(x -> match(x, '^[A-Za-z0-9._+/-]{1,60}$'), splitByChar(' ', replaceRegexpAll(${all}, '[(][^)]*[)]?', ' '))), ' ')" }
+    "[multiIf(toInt8(q.interface) = 1, 'native protocol', toInt8(q.interface) = 2, 'HTTP', toInt8(q.interface) = 4, 'MySQL protocol', toInt8(q.interface) = 5, 'PostgreSQL protocol', ''), ${program}, substringUTF8(toValidUTF8(toString(q.client_hostname)), 1, 100), extract(toValidUTF8(toString(q.address)), '^(?:::ffff:)?([0-9a-fA-F:.]+)$'), if(${program} != ${all}, 'more', '')]"
+}
 
 /// One run, from the log or, if `running`, from the list of what runs now. Types can differ between the tables of
 /// a log, and `merge` then gives another one, so each is cast. What needs a column that is lacking stays empty.
@@ -361,7 +367,7 @@ pub fn body_sql(o: TopOptions, running: bool, lacks: Vec<str>) -> str {
         ("started", "toString(toDateTime64(q.query_start_time_microseconds, 3))", "toString(toDateTime64(fromUnixTimestamp64Micro(${began}), 3))"),
         ("start_us", "toInt64(toUnixTimestamp64Micro(q.query_start_time_microseconds))", began), ("end_us", "toInt64(toUnixTimestamp64Micro(q.event_time_microseconds))", "toInt64(toUnixTimestamp64Micro(now64(6)))"),
         ("age", "toFloat64(now64(6)) - toFloat64(q.query_start_time_microseconds)", "toFloat64(q.elapsed)"),
-        ("user", "toValidUTF8(toString(q.user))", "toValidUTF8(toString(q.user))"), ("agent", agent_sql(false), agent_sql(true)), ("sender", SENDER_SQL, SENDER_SQL), ("kind", "toString(q.query_kind)", "toString(q.query_kind)"),
+        ("user", "toValidUTF8(toString(q.user))", "toValidUTF8(toString(q.user))"), ("agent", agent_sql(false), agent_sql(true)), ("sender", sender_sql(o), sender_sql(o)), ("kind", "toString(q.query_kind)", "toString(q.query_kind)"),
         ("ms", "toFloat64(q.query_duration_ms)", "toFloat64(q.elapsed * 1000)"), ("read_rows", "toFloat64(q.read_rows)", "toFloat64(q.read_rows)"), ("read_bytes", "toFloat64(q.read_bytes)", "toFloat64(q.read_bytes)"),
         ("written_rows", "toFloat64(q.written_rows)", "toFloat64(q.written_rows)"), ("written_bytes", "toFloat64(q.written_bytes)", "toFloat64(q.written_bytes)"),
         ("result_rows", "toFloat64(q.result_rows)", "toFloat64(0)"), ("result_bytes", "toFloat64(q.result_bytes)", "toFloat64(0)"), ("memory", "toFloat64(q.memory_usage)", "toFloat64(q.peak_memory_usage)"),
@@ -1011,14 +1017,15 @@ pub fn Body.limits(b: Body) -> str {
 
 /// `ClickHouse client on db1 (10.0.0.3), native protocol`, or nothing for work of the server's own.
 pub fn Body.sent(b: Body) -> str {
-    if b.sender.len() != 4 { return "" }
+    if b.sender.len() != 5 { return "" }
     let (how, program, machine, address) = (visible(b.sender[0], false), visible(b.sender[1], false), visible(b.sender[2], false), visible(b.sender[3], false))
     if address == "::" || address == "0.0.0.0" { address = "" }
     if program == "" && machine == "" && address == "" { return "" }
     let out: str = if program == "" { "a program that gave no name" } else { program }
     if machine != "" { out = "${out} on ${machine}" }
     if address != "" { out = "${out}${if machine == "" { " at ${address}" } else { " (${address})" }}" }
-    if how != "" { "${out}, ${how}" } else { out }
+    if how != "" { out = "${out}, ${how}" }
+    if b.sender[4] != "" { "${out} (--values shows all that it says about itself)" } else { out }
 }
 
 /// Who ran it, for how long and how it ended.
@@ -1405,9 +1412,9 @@ pub fn Body.spent(b: Body, compared: bool) -> Vec<(str, str)> {
     out.push(("Marks", b.time_of("WaitMarksLoadMicroseconds", " loading marks")))
     out.push(("Keeper", b.time_of("ZooKeeperWaitMicroseconds", " waiting for Keeper, ${count_of(b.event("ZooKeeperTransactions"), "request")}")))
     let locks = b.event("ContextLockWaitMicroseconds") + b.event("PartsLockWaitMicroseconds") + b.event("SharedPartsLockWaitMicroseconds") + 1000.0 * (b.event("RWLockReadersWaitMilliseconds") + b.event("RWLockWritersWaitMilliseconds"))
-    if locks >= 1000.0 { out.push(("Locks", "${us_text(locks)} waiting for locks")) }
+    if locks >= 1000.0 { out.push(("Locks", "${us_text(locks)} waiting for locks${b.summed(locks)}")) }
     for i in 0..std.num.min<u64>(b.events.len(), b.counts.len()) {
-        if b.events[i].ends_with("ThrottlerSleepMicroseconds") && b.counts[i] >= 1000 { out.push(("Throttled", "${us_text(b.counts[i].to_f64())} held back (${visible(b.events[i], false)})")) }
+        if b.events[i].ends_with("ThrottlerSleepMicroseconds") && b.counts[i] >= 1000 { out.push(("Throttled", "${us_text(b.counts[i].to_f64())} held back (${visible(b.events[i], false)})${b.summed(b.counts[i].to_f64())}")) }
     }
     if b.event("DelayedInsertsMilliseconds") > 0.0 { out.push(("Delayed", "${ms_text(b.event("DelayedInsertsMilliseconds"))} held back, as the table had many parts")) }
     out.push(("Memory", b.time_of("MemoryOvercommitWaitTimeMicroseconds", " waiting for memory")))

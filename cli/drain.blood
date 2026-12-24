@@ -607,7 +607,7 @@ pub fn by_memory(list: Vec<Spent>, n: u64) -> Vec<Spent> {
     all.sort_by({ (a: Spent, b: Spent) -> std.Ordering => if a.starved != b.starved { b.starved.cmp(a.starved) } else if a.peak > b.peak { .Less } else if a.peak < b.peak { .Greater } else { b.runs.cmp(a.runs) } })
     let out: Vec<Spent> = []
     let rest: Vec<Spent> = []
-    for x in all { if x.starved > 0 && out.len() < 2 { out.push(x.clone()) } else { rest.push(x.clone()) } }
+    for x in all { if x.starved > 0 && out.len() < std.num.min<u64>(2, n) { out.push(x.clone()) } else { rest.push(x.clone()) } }
     rest.sort_by({ (a: Spent, b: Spent) -> std.Ordering => if a.peak > b.peak { .Less } else if a.peak < b.peak { .Greater } else { b.runs.cmp(a.runs) } })
     for x in rest { if out.len() < n { out.push(x.clone()) } }
     out.sort_by({ (a: Spent, b: Spent) -> std.Ordering => if a.peak > b.peak { .Less } else if a.peak < b.peak { .Greater } else { b.runs.cmp(a.runs) } })
@@ -917,12 +917,11 @@ priv const SIZE_METRICS: str = "q.metric IN ('CGroupMaxCPU', 'OSUserTime', 'OSSy
 priv const SIZE_SQL: str = "round(ifNotFinite(sumIf(q.value, q.metric IN ('OSUserTime', 'OSSystemTime', 'OSIdleTime')) / sumIf(q.value, q.metric IN ('OSUserTimeNormalized', 'OSSystemTimeNormalized', 'OSIdleTimeNormalized')), 0)) AS cores, avgIf(q.value, q.metric = 'CGroupMaxCPU' AND q.value > 0) AS quota, toFloat64(if(isFinite(quota) AND (quota < cores OR cores = 0), quota, cores)) AS cpus, maxIf(q.value, q.metric = 'OSMemoryTotal') AS whole, maxIf(q.value, q.metric = 'CGroupMemoryTotal') AS most, toFloat64(if(most > 0 AND (most < whole OR whole = 0), most, whole)) AS memory"
 
 /// Seconds that a server ran, by its rows: minutes that have one. Looking back from now, the first and the last
-/// minute are not whole, which matters if there are only a few. The last rows are not in the log yet.
-priv fn seconds_sql(w: Window, from: u64, to: u64) -> str {
+/// minute are not whole, which matters if there are only a few. So those count from the first row and to the last.
+priv fn seconds_sql(w: Window) -> str {
     let minutes = "toFloat64(uniqExact(intDiv(toUnixTimestamp(q.event_time), 60)) * 60)"
     if w.secs == 0 { return minutes }
-    let (first, last) = ("toInt64(toUnixTimestamp(min(q.event_time)))", "toInt64(toUnixTimestamp(max(q.event_time)))")
-    "greatest(1, ${minutes} - greatest(0, ${from} - intDiv(${first}, 60) * 60) - if(intDiv(${last}, 60) * 60 + 120 > ${to}, 59 - ${last} % 60, 0))"
+    "greatest(1, ${minutes} - toUnixTimestamp(min(q.event_time)) % 60 - (59 - toUnixTimestamp(max(q.event_time)) % 60))"
 }
 
 /// `most` is how many queries and users to list, if not as many as fit on a screen.
@@ -962,7 +961,7 @@ pub fn run_drain(mut s: Session, w: Window, o: TopOptions, agent: bool, most: Op
     // A row a second with all CPU that the server used, for queries and otherwise. Minutes with a row are those that it ran.
     // The counter is written once a second or less, so a second can have the CPU of others.
     let metric_log = Log.of("metric_log", 366 * DAY, cloud, stored)
-    let levels = metric_log.read<Level>(mut s, "SELECT ${hour}, sum(${counter}) / 1e6 AS cpu, toFloat64(${seconds_sql(w, from, to)}) AS secs, ${tally_sql(counter)} AS busy, ${tally_sql("q.CurrentMetric_MemoryTracking")} AS usual, toFloat64(greatest(0, max(q.CurrentMetric_MemoryTracking))) AS top FROM @LOG WHERE @WHEN GROUP BY host, hour", from, to, mut pace)?
+    let levels = metric_log.read<Level>(mut s, "SELECT ${hour}, sum(${counter}) / 1e6 AS cpu, toFloat64(${seconds_sql(w)}) AS secs, ${tally_sql(counter)} AS busy, ${tally_sql("q.CurrentMetric_MemoryTracking")} AS usual, toFloat64(greatest(0, max(q.CurrentMetric_MemoryTracking))) AS top FROM @LOG WHERE @WHEN GROUP BY host, hour", from, to, mut pace)?
     let metrics: Vec<Hour> = levels.map({ x => Hour { host: x.host.clone(), hour: x.hour, cpu: x.cpu, secs: x.secs, since: x.since, until: x.until } })
     // What the machine had, which can change on ClickHouse Cloud: the limit if there is one, or else all of it.
     let size_log = Log.of("asynchronous_metric_log", 366 * DAY, cloud, stored)

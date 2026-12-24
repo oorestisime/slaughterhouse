@@ -53,18 +53,18 @@ test "one table in full" {
     c.value = "'a'"
     c.bytes = 2048
     c.comment = "\x1b[31mred"
-    let lines = whole_table(t, [c.clone(), column("a b", "n.id", "Array(UInt8)")], [["'q'", "'r'"]], false)
+    let lines = whole_table(t, [c.clone(), column("a b", "n.id", "Array(UInt8)")], [["'q'", "'r'"]], .None, false)
     assert lines == ["shop.`a b`  ReplacingMergeTree(v)  3.0M rows, 1.5 KiB  -- two lines", "  sorted by (id, v); primary key (id); one partition per toYYYYMM(t)", "  `x y` String DEFAULT 'a'  2.0 KiB  e.g. 'q', 'r'  -- \\x1b[31mred", "  n.id Array(UInt8)"]
     t.sorted = ""
-    assert whole_table(t, [], [], false)[1].contains("no sort key")
+    assert whole_table(t, [], [], .None, false)[1].contains("no sort key")
 }
 
 test "where rows come from and go to" {
-    let d = whole_table(table("all", "Distributed", "CREATE TABLE shop.all (`a` UInt8) ENGINE = Distributed('main', 'shop', 'visits', rand())"), [], [], false)
+    let d = whole_table(table("all", "Distributed", "CREATE TABLE shop.all (`a` UInt8) ENGINE = Distributed('main', 'shop', 'visits', rand())"), [], [], .None, false)
     assert d == ["shop.all  Distributed", "  reads shop.visits on cluster main"]
     let k = table("cities", "Dictionary", "CREATE DICTIONARY shop.cities (`id` UInt64, `name` String) PRIMARY KEY id SOURCE(HTTP(URL 'x')) LAYOUT(FLAT())")
-    assert whole_table(k, [column("cities", "id", "UInt64"), column("cities", "name", "String")], [], false)[1] == "  keyed by id, as in dictGet('shop.cities', 'name', id)"
-    let m = whole_table(table("d", "MaterializedView", "CREATE MATERIALIZED VIEW shop.d (`day` Date) ENGINE = SharedSummingMergeTree('/x', '{replica}') ORDER BY day AS SELECT 1"), [], [], false)
+    assert whole_table(k, [column("cities", "id", "UInt64"), column("cities", "name", "String")], [], .None, false)[1] == "  keyed by id, as in dictGet('shop.cities', 'name', id)"
+    let m = whole_table(table("d", "MaterializedView", "CREATE MATERIALIZED VIEW shop.d (`day` Date) ENGINE = SharedSummingMergeTree('/x', '{replica}') ORDER BY day AS SELECT 1"), [], [], .None, false)
     assert m == ["shop.d  MaterializedView of SummingMergeTree", "  sorted by (day)"]
     assert no_examples(table("q", "Kafka", "")) != "" && no_examples(table("v", "View", "")) != "" && no_examples(table("t", "SharedMergeTree", "")) == ""
 }

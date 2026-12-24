@@ -153,7 +153,7 @@ test "the most CPU, and the most memory with what failed for it" {
     assert cpu.len() == 3 && cpu[0].hash == 19 && cpu[2].hash == 17
     let memory = by_memory(list, 3)
     assert memory.len() == 3 && memory[0].hash == 1 && memory[1].hash == 2 && memory[2].hash == 19
-    assert by_cpu([], 3).len() == 0 && by_memory([], 3).len() == 0
+    assert by_cpu([], 3).len() == 0 && by_memory([], 3).len() == 0 && by_memory(list, 1).len() == 1
 }
 
 test "queries that start the same are one" {
