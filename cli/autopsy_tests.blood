@@ -64,6 +64,7 @@ test "only what is known to do no work goes to EXPLAIN" {
         "SELECT a, count(), sumIf(b, c > 1), quantileExact(0.9)(d) FROM t WHERE toDate(at) >= today() - 7 AND a IN (1, 2) GROUP BY a", "WITH u AS (SELECT 1 AS a) SELECT toUInt64OrNull(a) FROM u",
         "SELECT arrayMap(x -> x + 1, a), arraySum(b), arraySort((x, y) -> y, a, b) FROM t", "SELECT CAST(a AS Decimal(18, 2)), b::DateTime64(3), INTERVAL (1) DAY FROM t", "SELECT uniqArrayIf(a, b), groupArrayMerge(c), argMaxOrNull(a, b) FROM t",
         "SELECT row_number() OVER (PARTITION BY a ORDER BY b) FROM t AS sleep WHERE a = 'sleep(3)'", "SELECT extract(DAY FROM at) FROM (SELECT at FROM t)", "SELECT a FROM t WHERE a IS NOT DISTINCT FROM 5",
+        "SELECT DISTINCT data FROM shop.events PREWHERE (user_id = _CAST(7, 'UInt64')) AND (at > toDateTime32('2026-01-01 00:00:00'))",
     ] { assert plan_risk(x) == "" }
     for x in [
         "SELECT sleep(3)", "SELECT SLEEP (3)", "SELECT `sleep`(3)", "SELECT \"sleep\"(3)", "SELECT arrayMap(sleep, [3])", "SELECT arrayMap((sleep), [3])", "SELECT a.* APPLY(sleep) FROM t AS a", "WITH x -> sleep(x) AS f SELECT f(3)",
