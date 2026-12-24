@@ -39,7 +39,7 @@ pub const DRAIN_HELP: str = "drain takes a time to look back, such as 90m, 24h o
 pub const DRAIN_ID: str = "slaughter-drain-"
 
 priv const DAY: u64 = 86_400
-// All of it is to fit on about one screen.
+// All of it is to fit on about one screen, unless --rows asks for more.
 priv const SHAPES: u64 = 8
 priv const HUNGRY: u64 = 6
 priv const USERS: u64 = 6
@@ -47,6 +47,8 @@ priv const TABLES: u64 = 8
 priv const COLUMNS: u64 = 4
 /// How many shapes to look at for each list, as some can turn out to be alike.
 priv const LOOKED_AT: u64 = 40
+/// The most that --rows can ask for: this many of each kind come from the server.
+pub const MOST_ROWS: u64 = 500
 
 /// When the window is by the server's clock, in seconds since 1970.
 @derive(slaughter.Row)
@@ -645,7 +647,7 @@ priv const ASKED: str = "if(q.query_kind = 'Select' OR q.query_kind IN ('Insert'
 /// too, so they count. A key that a set does not group by is 0. (`grouping()` would say so too, but fails over
 /// a cluster on 26.3.)
 pub fn spent_sql(cpu: str, names: Vec<str>) -> str {
-    "SELECT toUInt8(multiIf(hour > 0, 2, first > 0, 0, ended > 0, 3, 1)) AS kind, ${shape_sql()}, toUInt64(1) AS shapes, toString(q.hostname) AS host, toUInt64(intDiv(toUnixTimestamp(q.event_time), 3600)) AS hour, toUInt64(min(toUnixTimestamp(q.event_time))) AS since, toUInt64(max(toUnixTimestamp(q.event_time))) AS until, sum(${cpu}) / 1e6 AS cpu, if(kind = 0, count(), countIf(q.is_initial_query = 1)) AS runs, toFloat64(sum(q.query_duration_ms)) AS ms, toFloat64(if(kind = 0, sum(q.read_bytes), sumIf(q.read_bytes, q.is_initial_query = 1))) AS bytes, toFloat64(sum(q.read_rows)) AS rows, toFloat64(sum(q.result_rows)) AS result, max(${cpu}) / 1e6 AS most, toUInt64(argMax(toUnixTimestamp(q.event_time), ${cpu})) AS at, sumIf(${cpu}, q.query_kind = 'Optimize') / 1e6 AS merged, toFloat64(max(q.memory_usage)) AS peak, toUInt64(argMax(toUnixTimestamp(q.event_time), q.memory_usage)) AS peak_at, if(kind = 0, countIf(q.exception_code = 241), countIf(q.exception_code = 241 AND q.is_initial_query = 1)) AS starved, ${tally_sql("q.memory_usage")} AS memory, toUInt8(toInt8(q.type)) AS ended, q.query_kind AS verb, q.tables AS named, ${ASKED} AS asked, ${read_sql(names)} AS read FROM @LOG WHERE @WHEN AND ${DONE} GROUP BY GROUPING SETS ((hash, user, agent, first), (user, agent), (host, hour), (ended, verb, named, asked)) QUALIFY kind = 2 OR kind = 3 AND notEmpty(read) OR kind < 2 AND (${first_sql("kind", "cpu", 500)} OR ${first_sql("kind", "peak", 500)} OR ${first_sql("kind", "starved", 100)})"
+    "SELECT toUInt8(multiIf(hour > 0, 2, first > 0, 0, ended > 0, 3, 1)) AS kind, ${shape_sql()}, toUInt64(1) AS shapes, toString(q.hostname) AS host, toUInt64(intDiv(toUnixTimestamp(q.event_time), 3600)) AS hour, toUInt64(min(toUnixTimestamp(q.event_time))) AS since, toUInt64(max(toUnixTimestamp(q.event_time))) AS until, sum(${cpu}) / 1e6 AS cpu, if(kind = 0, count(), countIf(q.is_initial_query = 1)) AS runs, toFloat64(sum(q.query_duration_ms)) AS ms, toFloat64(if(kind = 0, sum(q.read_bytes), sumIf(q.read_bytes, q.is_initial_query = 1))) AS bytes, toFloat64(sum(q.read_rows)) AS rows, toFloat64(sum(q.result_rows)) AS result, max(${cpu}) / 1e6 AS most, toUInt64(argMax(toUnixTimestamp(q.event_time), ${cpu})) AS at, sumIf(${cpu}, q.query_kind = 'Optimize') / 1e6 AS merged, toFloat64(max(q.memory_usage)) AS peak, toUInt64(argMax(toUnixTimestamp(q.event_time), q.memory_usage)) AS peak_at, if(kind = 0, countIf(q.exception_code = 241), countIf(q.exception_code = 241 AND q.is_initial_query = 1)) AS starved, ${tally_sql("q.memory_usage")} AS memory, toUInt8(toInt8(q.type)) AS ended, q.query_kind AS verb, q.tables AS named, ${ASKED} AS asked, ${read_sql(names)} AS read FROM @LOG WHERE @WHEN AND ${DONE} GROUP BY GROUPING SETS ((hash, user, agent, first), (user, agent), (host, hour), (ended, verb, named, asked)) QUALIFY kind = 2 OR kind = 3 AND notEmpty(read) OR kind < 2 AND (${first_sql("kind", "cpu", MOST_ROWS)} OR ${first_sql("kind", "peak", MOST_ROWS)} OR ${first_sql("kind", "starved", 100)})"
 }
 
 /// The heaviest and the biggest run of each of these shapes. Text is read only here, as that of all queries
@@ -914,7 +916,17 @@ priv const SIZE_METRICS: str = "q.metric IN ('CGroupMaxCPU', 'OSUserTime', 'OSSy
 /// more than the machine has.
 priv const SIZE_SQL: str = "round(ifNotFinite(sumIf(q.value, q.metric IN ('OSUserTime', 'OSSystemTime', 'OSIdleTime')) / sumIf(q.value, q.metric IN ('OSUserTimeNormalized', 'OSSystemTimeNormalized', 'OSIdleTimeNormalized')), 0)) AS cores, avgIf(q.value, q.metric = 'CGroupMaxCPU' AND q.value > 0) AS quota, toFloat64(if(isFinite(quota) AND (quota < cores OR cores = 0), quota, cores)) AS cpus, maxIf(q.value, q.metric = 'OSMemoryTotal') AS whole, maxIf(q.value, q.metric = 'CGroupMemoryTotal') AS most, toFloat64(if(most > 0 AND (most < whole OR whole = 0), most, whole)) AS memory"
 
-pub fn run_drain(mut s: Session, w: Window, o: TopOptions, agent: bool) needs { Shell } fails { slaughter.Error } {
+/// Seconds that a server ran, by its rows: minutes that have one. Looking back from now, the first and the last
+/// minute are not whole, which matters if there are only a few. The last rows are not in the log yet.
+priv fn seconds_sql(w: Window, from: u64, to: u64) -> str {
+    let minutes = "toFloat64(uniqExact(intDiv(toUnixTimestamp(q.event_time), 60)) * 60)"
+    if w.secs == 0 { return minutes }
+    let (first, last) = ("toInt64(toUnixTimestamp(min(q.event_time)))", "toInt64(toUnixTimestamp(max(q.event_time)))")
+    "greatest(1, ${minutes} - greatest(0, ${from} - intDiv(${first}, 60) * 60) - if(intDiv(${last}, 60) * 60 + 120 > ${to}, 59 - ${last} % 60, 0))"
+}
+
+/// `most` is how many queries and users to list, if not as many as fit on a screen.
+pub fn run_drain(mut s: Session, w: Window, o: TopOptions, agent: bool, most: Option<u64>) needs { Shell } fails { slaughter.Error } {
     s.run = "${DRAIN_ID}${std.sys.Clock.now()}"
     // It reads no JSON, so it needs no setting that a `readonly` user may not change.
     s.cfg.json = false
@@ -950,7 +962,7 @@ pub fn run_drain(mut s: Session, w: Window, o: TopOptions, agent: bool) needs { 
     // A row a second with all CPU that the server used, for queries and otherwise. Minutes with a row are those that it ran.
     // The counter is written once a second or less, so a second can have the CPU of others.
     let metric_log = Log.of("metric_log", 366 * DAY, cloud, stored)
-    let levels = metric_log.read<Level>(mut s, "SELECT ${hour}, sum(${counter}) / 1e6 AS cpu, toFloat64(uniqExact(intDiv(toUnixTimestamp(q.event_time), 60)) * 60) AS secs, ${tally_sql(counter)} AS busy, ${tally_sql("q.CurrentMetric_MemoryTracking")} AS usual, toFloat64(greatest(0, max(q.CurrentMetric_MemoryTracking))) AS top FROM @LOG WHERE @WHEN GROUP BY host, hour", from, to, mut pace)?
+    let levels = metric_log.read<Level>(mut s, "SELECT ${hour}, sum(${counter}) / 1e6 AS cpu, toFloat64(${seconds_sql(w, from, to)}) AS secs, ${tally_sql(counter)} AS busy, ${tally_sql("q.CurrentMetric_MemoryTracking")} AS usual, toFloat64(greatest(0, max(q.CurrentMetric_MemoryTracking))) AS top FROM @LOG WHERE @WHEN GROUP BY host, hour", from, to, mut pace)?
     let metrics: Vec<Hour> = levels.map({ x => Hour { host: x.host.clone(), hour: x.hour, cpu: x.cpu, secs: x.secs, since: x.since, until: x.until } })
     // What the machine had, which can change on ClickHouse Cloud: the limit if there is one, or else all of it.
     let size_log = Log.of("asynchronous_metric_log", 366 * DAY, cloud, stored)
@@ -999,8 +1011,10 @@ pub fn run_drain(mut s: Session, w: Window, o: TopOptions, agent: bool) needs { 
 
     if hours.len() > 0 {
         let shapes = add_up(spent, 0)
-        let list = by_cpu(shapes, LOOKED_AT)
-        for x in by_memory(shapes, LOOKED_AT) { if !list.any({ y => shape_key(y.hash, y.first, y.user, y.agent) == shape_key(x.hash, x.first, x.user, x.agent) }) { list.push(x.clone()) } }
+        // Some of these turn out to be alike.
+        let look = std.num.min<u64>(MOST_ROWS, std.num.max<u64>(LOOKED_AT, (most ?? 0) * 3))
+        let list = by_cpu(shapes, look)
+        for x in by_memory(shapes, look) { if !list.any({ y => shape_key(y.hash, y.first, y.user, y.agent) == shape_key(x.hash, x.first, x.user, x.agent) }) { list.push(x.clone()) } }
         let first = to
         let last = from
         for x in list { first = std.num.min<u64>(first, std.num.min<u64>(x.at, x.peak_at)); last = std.num.max<u64>(last, std.num.max<u64>(x.at, x.peak_at)) }
@@ -1009,9 +1023,9 @@ pub fn run_drain(mut s: Session, w: Window, o: TopOptions, agent: bool) needs { 
         let missing: str = if list.any({ x => !samples.any({ y => y.hash == x.hash }) }) { "The text of ${if samples.len() == 0 { "these" } else { "some" }} queries could not be read${if text_log.why != "" { ": ${text_log.why}" } else { "" }}." } else { "" }
         pace.clear()
         // Without CPU times there is no telling which used the most.
-        if !whole.blind && !show(shape_lines(by_cpu(fold(list, samples, false), SHAPES), samples, false, used, unit, o, agent), [missing.clone()], false, o)? { return }
-        if !show(shape_lines(by_memory(fold(list, samples, true), HUNGRY), samples, true, used, unit, o, agent), [if whole.blind { missing } else { "" }], false, o)? { return }
-        if !show(user_lines(by_cpu(add_up(spent, 1), USERS), used, bytes, unit, o), [], false, o)? { return }
+        if !whole.blind && !show(shape_lines(by_cpu(fold(list, samples, false), most ?? SHAPES), samples, false, used, unit, o, agent), [missing.clone()], false, o)? { return }
+        if !show(shape_lines(by_memory(fold(list, samples, true), most ?? HUNGRY), samples, true, used, unit, o, agent), [if whole.blind { missing } else { "" }], false, o)? { return }
+        if !show(user_lines(by_cpu(add_up(spent, 1), most ?? USERS), used, bytes, unit, o), [], false, o)? { return }
     }
 
     if more.len() == 0 { more.push(parts.note(cloud, user)) }

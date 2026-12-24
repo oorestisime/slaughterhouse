@@ -1,7 +1,7 @@
 /// `slaughter`: queries, inserts and a live view of a ClickHouse server, from the terminal.
 namespace terminal_client
 
-pub const VERSION: str = "slaughter 0.8.0"
+pub const VERSION: str = "slaughter 0.8.1"
 
 /// A small ClickHouse client: runs SQL, opens a prompt without any, `slaughter schema` shows tables and columns, `slaughter diff` compares two servers, and `slaughter top` watches the server.
 @derive(cli.Command)
@@ -16,7 +16,7 @@ pub struct Cli {
     @cli.Command(help: "encrypt; on by itself for port 9440 and ClickHouse Cloud") tls: bool,
     @cli.Command(last_wins: true, value_name: "FILE", help: "trust the certificates in this PEM file") ca: Option<str>,
     @cli.Command(short: "f", last_wins: true, value_name: "FORMAT", help: "table, vertical, csv, csvwithnames, tsv, tsvwithnames, json, jsonl, markdown, compact or null; in files also parquet, arrow, orc or avro") format: Option<str>,
-    @cli.Command(last_wins: true, value_name: "N", help: "with compact: at most this many rows, 0 for no limit [100]") rows: Option<u64>,
+    @cli.Command(last_wins: true, value_name: "N", help: "with compact: at most this many rows, 0 for no limit [100]; with drain: this many queries and users") rows: Option<u64>,
     @cli.Command(value_name: "NAME=VALUE", help: "a setting for every query") set: Vec<str>,
     @cli.Command(value_name: "NAME=VALUE", help: "fills {name:Type} in the SQL") param: Vec<str>,
     @cli.Command(help: "compress what goes over the network") compress: bool,
@@ -206,9 +206,10 @@ priv fn work(move c: Cli, look: Look) -> u8 needs { Shell, Screen, std.sys.Signa
     if given == "drain" || given.starts_with("drain ") {
         let when: str = given[5..given.len()].clone()
         let window = Window.of(when) ?? fail .Usage(DRAIN_HELP)
+        if (c.rows ?? 1) == 0 || (c.rows ?? 1) > MOST_ROWS { fail .Usage("with drain, --rows takes 1 to ${MOST_ROWS}") }
         let s = start(c, saved, [], true)?
         defer s.close()
-        run_drain(mut s, window, TopOptions { every_ns: 0, values: c.values, text: !c.no_text, once: true, look }, agent_of(c)? != "")?
+        run_drain(mut s, window, TopOptions { every_ns: 0, values: c.values, text: !c.no_text, once: true, look }, agent_of(c)? != "", c.rows)?
         return 0
     }
     if given == "schema" || given.starts_with("schema ") {
@@ -256,7 +257,7 @@ priv fn work(move c: Cli, look: Look) -> u8 needs { Shell, Screen, std.sys.Signa
     0
 }
 
-priv const ROWS_HELP: str = "--rows is only for -f compact. For other formats, put LIMIT in the query"
+priv const ROWS_HELP: str = "--rows is only for -f compact and drain. For other formats, put LIMIT in the query"
 
 priv fn max_rows(c: Cli) -> Option<u64> { if c.rows is .Some(0) { .Some(std.u64.MAX) } else { c.rows } }
 

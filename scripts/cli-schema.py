@@ -61,11 +61,13 @@ CREATE ROW POLICY {USER} ON {FEW}.hidden USING s = 'y' TO {USER}; CREATE ROW POL
 
 V = f"{FEW}.visits"
 check(V, [f"{V}  MergeTree  1.0K rows, ", "  -- page views\n  sorted by (user_id, time); primary key (user_id); one partition per toYYYYMM(time); TTL time + ", "\n  city LowCardinality(String)", "-- by IP", "day Date MATERIALIZED toDate(time)",
-          "low String ALIAS lower(city)", "seconds Float32 DEFAULT 1", "raw String EPHEMERAL\n", "INDEX i seconds TYPE minmax GRANULARITY 2", "PROJECTION p (SELECT", f"{FEW}.daily_mv"], never=["e.g.", "\x1b"])
+          "low String ALIAS lower(city)", "seconds Float32 DEFAULT 1", "raw String EPHEMERAL\n", "INDEX i seconds TYPE minmax GRANULARITY 2", "PROJECTION p (SELECT", f"{FEW}.daily_mv"], never=["e.g.", "\x1b", "no skip"])
 check("visits", [f"{V}  MergeTree"], ["-d", FEW])
 check("--examples " + V, ["user_id UInt64", "e.g. 0, 1, 2", "e.g. 'Athens'", "low String ALIAS lower(city)  e.g. 'athens'"])
 check(f"--examples {FEW}.users", ["ReplacingMergeTree(updated)", "e.g. 'a@b.c'\n", "plan Enum8('free' = 1, 'pro' = 2)\n", "n Nullable(UInt8)\n", "e.g. ['x','it\\'s']", "e.g. (1,'b')", "e.g. {'k':'v'}", '{"a":', "longlon…"], never=["\x1b"])
 check(f"{FEW}.daily_mv", [f"writes to {FEW}.daily\n", "AS SELECT"])
+check(f"{FEW}.daily", ["\n  no skip indexes or projections"])
+check(f"{FEW}.daily_mv", ["writes to"], never=["no skip"])
 check(f"--examples {FEW}.daily_mv", [f"ask for {FEW}.daily"], code=1)
 check(f"--examples {FEW}.own", ["MaterializedView of SummingMergeTree  1 row", "sorted by (city)", "e.g. 1000"])
 check(f"{FEW}.recent", ["(id = UInt64)", "AS SELECT user_id"])

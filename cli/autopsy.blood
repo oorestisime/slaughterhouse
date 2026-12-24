@@ -65,7 +65,9 @@ pub struct Body {
     /// 1 has only begun, 2 finished, 3 failed before it began, 4 failed later.
     state: u8,
     id: str, initial: u8, parent: str,
-    started: str, start_us: i64, end_us: i64, age: f64, user: str, agent: str, kind: str, ms: f64,
+    started: str, start_us: i64, end_us: i64, age: f64, user: str, agent: str,
+    /// What sent it: how (`HTTP`), the program, its machine by the name that it gave, and the address it came from.
+    sender: Vec<str>, kind: str, ms: f64,
     read_rows: f64, read_bytes: f64, written_rows: f64, written_bytes: f64, result_rows: f64, result_bytes: f64, memory: f64,
     threads: u64, at_once: u64, database: str, shape: str,
     tables: Vec<str>, columns: Vec<str>, projections: Vec<str>, views: Vec<str>,
@@ -346,6 +348,9 @@ priv fn clean(what: str) -> str { "arrayMap(x -> toValidUTF8(toString(x)), ${wha
 /// ...: While executing AggregatingTransform` that hold no value of the query.
 priv const LIMIT_SQL: str = "if(toInt64(q.exception_code) = 241, [multiIf(position(q.exception, 'Query memory limit') > 0 OR position(q.exception, '(for query)') > 0, 'query', position(q.exception, 'User memory limit') > 0 OR position(q.exception, '(for user)') > 0, 'user', position(q.exception, '(total)') > 0, 'server', ''), extract(q.exception, 'would use ([0-9.]+ [KMGTPE]?i?B)'), extract(q.exception, 'maximum: ([0-9.]+ [KMGTPE]?i?B)'), extract(q.exception, 'While executing ([A-Za-z]+)'), extract(q.exception, 'OvercommitTracker decision: ([A-Za-z ,]+)'), extract(q.exception, 'current RSS: ([0-9.]+ [KMGTPE]?i?B)')], CAST([], 'Array(String)'))"
 
+/// Any program can send any name, so each is cut, and shown with `visible`. Work of the server's own has no address.
+priv const SENDER_SQL: str = "[multiIf(toInt8(q.interface) = 1, 'native protocol', toInt8(q.interface) = 2, 'HTTP', toInt8(q.interface) = 4, 'MySQL protocol', toInt8(q.interface) = 5, 'PostgreSQL protocol', ''), substringUTF8(toValidUTF8(toString(if(q.client_name != '', q.client_name, q.http_user_agent))), 1, 200), substringUTF8(toValidUTF8(toString(q.client_hostname)), 1, 100), replaceRegexpOne(toString(q.address), '^::ffff:', '')]"
+
 /// One run, from the log or, if `running`, from the list of what runs now. Types can differ between the tables of
 /// a log, and `merge` then gives another one, so each is cast. What needs a column that is lacking stays empty.
 pub fn body_sql(o: TopOptions, running: bool, lacks: Vec<str>) -> str {
@@ -356,7 +361,7 @@ pub fn body_sql(o: TopOptions, running: bool, lacks: Vec<str>) -> str {
         ("started", "toString(toDateTime64(q.query_start_time_microseconds, 3))", "toString(toDateTime64(fromUnixTimestamp64Micro(${began}), 3))"),
         ("start_us", "toInt64(toUnixTimestamp64Micro(q.query_start_time_microseconds))", began), ("end_us", "toInt64(toUnixTimestamp64Micro(q.event_time_microseconds))", "toInt64(toUnixTimestamp64Micro(now64(6)))"),
         ("age", "toFloat64(now64(6)) - toFloat64(q.query_start_time_microseconds)", "toFloat64(q.elapsed)"),
-        ("user", "toValidUTF8(toString(q.user))", "toValidUTF8(toString(q.user))"), ("agent", agent_sql(false), agent_sql(true)), ("kind", "toString(q.query_kind)", "toString(q.query_kind)"),
+        ("user", "toValidUTF8(toString(q.user))", "toValidUTF8(toString(q.user))"), ("agent", agent_sql(false), agent_sql(true)), ("sender", SENDER_SQL, SENDER_SQL), ("kind", "toString(q.query_kind)", "toString(q.query_kind)"),
         ("ms", "toFloat64(q.query_duration_ms)", "toFloat64(q.elapsed * 1000)"), ("read_rows", "toFloat64(q.read_rows)", "toFloat64(q.read_rows)"), ("read_bytes", "toFloat64(q.read_bytes)", "toFloat64(q.read_bytes)"),
         ("written_rows", "toFloat64(q.written_rows)", "toFloat64(q.written_rows)"), ("written_bytes", "toFloat64(q.written_bytes)", "toFloat64(q.written_bytes)"),
         ("result_rows", "toFloat64(q.result_rows)", "toFloat64(0)"), ("result_bytes", "toFloat64(q.result_bytes)", "toFloat64(0)"), ("memory", "toFloat64(q.memory_usage)", "toFloat64(q.peak_memory_usage)"),
@@ -386,7 +391,7 @@ priv fn with_columns(name: str, sql: str, lacks: Vec<str>) -> str {
         }
     }
     if ok { return sql.clone() }
-    if "tables columns projections views events settings settings_to functions limit".split(" ").any({ w => w == name }) { return "CAST([], 'Array(String)')" }
+    if "tables columns projections views events settings settings_to functions limit sender".split(" ").any({ w => w == name }) { return "CAST([], 'Array(String)')" }
     if "host version parent started user agent kind database shape cached error message text raw".split(" ").any({ w => w == name }) { return "''" }
     match name { "counts" => "CAST([], 'Array(UInt64)')", "initial" => "toUInt8(1)", "threads" | "at_once" | "times" => "toUInt64(0)", "state" => "toUInt8(1)", "start_us" | "end_us" => "toInt64(0)", _ => "toFloat64(0)" }
 }
@@ -1004,12 +1009,25 @@ pub fn Body.limits(b: Body) -> str {
     "${own}${if all > 0 { "; all queries of its user together had ${size_text(all.to_f64())} (max_memory_usage_for_user)" } else { "" }}"
 }
 
+/// `ClickHouse client on db1 (10.0.0.3), native protocol`, or nothing for work of the server's own.
+pub fn Body.sent(b: Body) -> str {
+    if b.sender.len() != 4 { return "" }
+    let (how, program, machine, address) = (visible(b.sender[0], false), visible(b.sender[1], false), visible(b.sender[2], false), visible(b.sender[3], false))
+    if address == "::" || address == "0.0.0.0" { address = "" }
+    if program == "" && machine == "" && address == "" { return "" }
+    let out: str = if program == "" { "a program that gave no name" } else { program }
+    if machine != "" { out = "${out} on ${machine}" }
+    if address != "" { out = "${out}${if machine == "" { " at ${address}" } else { " (${address})" }}" }
+    if how != "" { "${out}, ${how}" } else { out }
+}
+
 /// Who ran it, for how long and how it ended.
 priv fn Autopsy.run(a: Autopsy, s: Session, b: Body, m: Machine, around: Answer<Other>, asked: str, live: bool, log: Answer<Body>, now: Answer<Body>, mut r: Report) {
     r.head("QUERY ${visible(b.id, false)}")
     if b.id != asked { r.line("Asked for", "${visible(asked, false)}, which is a part of this one that ran for it", "") }
     r.line("Started", "${b.started} ${visible(a.here.zone, false)}, ${span_text(b.age)} ago${if b.host == "" { "" } else { ", on ${host_text(b.host)}" }}${if b.version == "" { "" } else { ", ClickHouse ${visible(b.version, false)}" }}", "")
     r.line("By", "${visible(b.user, false)}${if b.agent == "" { "" } else { ", agent ${visible(b.agent, false)}" }}", "")
+    if b.sent() != "" { r.line("Sent by", b.sent(), "") }
     if b.kind != "" { r.line("Kind", b.kind, "") }
     let over = b.state != 1
     if b.state == 2 { r.line("Ended", "finished", "") }
@@ -1102,7 +1120,7 @@ priv fn Autopsy.usual(mut a: Autopsy, mut s: Session, b: Body, over: bool, mut r
             let of: str = if c.runs < good { " (the last ${count_text(c.runs.to_f64())})" } else { "" }
             r.line("CPU", "${this_run(over, us_text(b.cpu()))}usually ${us_text(c.cpu)}${of}", "")
             for (name, mine, usual) in [("Wait CPU", b.event("OSCPUWaitMicroseconds"), c.waited), ("Planning", b.planned(), c.planned)] {
-                if mine >= 1000.0 || usual >= 1000.0 { r.line(name, "${if over { "this run ${if name == "Planning" { "" } else { "waited " }}${us_text(mine)}${if name == "Planning" { "" } else { " for a CPU" }}, " } else { "" }}usually ${us_text(usual)}", "") }
+                if mine >= 1000.0 || usual >= 1000.0 { r.line(name, "${if over { "this run ${if name == "Planning" { "" } else { "waited " }}${us_text(mine)}${if name == "Planning" { "" } else { " for a CPU${b.summed(mine)}" }}, " } else { "" }}usually ${us_text(usual)}", "") }
             }
             if b.fetched() > 0.0 || c.fetched > 0.0 { r.line("Uncached", "${if over { "this run got ${size_text(b.fetched())} from object storage, " } else { "from object storage " }}usually ${size_text(c.fetched)}", "") }
             return true
@@ -1362,7 +1380,9 @@ priv fn plan_text(mut conn: slaughter.Conn, sql: str, o: slaughter.Options) -> s
 priv struct Plain { explain: str }
 
 /// A time that ClickHouse counted, or nothing if it is under a millisecond.
-priv fn Body.time_of(b: Body, name: str, more: str) -> str { let us = b.event(name); if us < 1000.0 { "" } else { "${us_text(us)}${more}" } }
+priv fn Body.time_of(b: Body, name: str, more: str) -> str { let us = b.event(name); if us < 1000.0 { "" } else { "${us_text(us)}${more}${b.summed(us)}" } }
+/// What to add to a time that is longer than the run took, as many threads can wait at once.
+priv fn Body.summed(b: Body, us: f64) -> str { if us <= b.ms * 1000.0 { "" } else if b.threads > 1 { " (summed over its ${b.threads} threads)" } else { " (summed over its threads)" } }
 priv fn Body.size_of(b: Body, name: str) -> str { let n = b.event(name); if n == 0.0 { "" } else { ", ${size_text(n)}" } }
 
 /// Where the time went, as far as ClickHouse counts it. What is under a millisecond is left out, and so is what

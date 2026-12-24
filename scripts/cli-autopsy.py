@@ -112,7 +112,7 @@ theirs("SYSTEM FLUSH LOGS")
 logs = theirs("SELECT name FROM system.tables WHERE database = 'system' AND name LIKE '%_log'").split()
 
 out = autopsy("scan")
-has("scan", out, r"Ended +finished", r"Took ", r"Others +4 runs of the same shape in the [^,]*before it", r"this run .*usually", r"CPU +this run .*usually", r"Chosen +(\d+) of \1 parts", rf"{D}.visits: MergeTree, 1\.0M rows, .*sorted by \(user_id, day\); one partition per toYYYYMM\(day\); columns read: .*city",
+has("scan", out, r"Sent by +ClickHouse client on \S+ \([0-9a-f.:]+\), native protocol\n", r"Ended +finished", r"Took ", r"Others +4 runs of the same shape in the [^,]*before it", r"this run .*usually", r"CPU +this run .*usually", r"Chosen +(\d+) of \1 parts", rf"{D}.visits: MergeTree, 1\.0M rows, .*sorted by \(user_id, day\); one partition per toYYYYMM\(day\); columns read: .*city",
     r"primary key not used: (\d+) of \1 granules", r"max_threads=2", rf"FROM {D}.visits WHERE city != \?", r"Goes back +to 20\d\d-", r"MEANWHILE", r"NOT CHECKED", r"text for a value")
 out = autopsy("key")
 has("key", out, r"primary key \(user_id, day\): \d+ of \d+ granules", r"\(user_id in \[\?, \?\]\)", r"index by_email \(bloom_filter")
@@ -218,7 +218,7 @@ for i in range(3): made(f"usual{i}", (i + 10) * 1_000_000, "'OSCPUWaitMicrosecon
 made("cloud", 0, "'OSCPUWaitMicroseconds', 41000000, 'CachedReadBufferReadFromSourceBytes', 1288490188, 'QueryPlanOptimizeMicroseconds', 90000, 'ExternalJoinWritePart', 130", ", mapUpdate(Settings, CAST(map('max_memory_usage', '0'), 'Map(LowCardinality(String), String)')) AS Settings")
 made("big", 1_500_000, "'OSCPUVirtualTimeMicroseconds', 7000000", ", 13000000000 AS memory_usage, cityHash64('big') AS normalized_query_hash")
 out = autopsy("cloud")
-has("a server in the cloud", out, r"on c-x-server-86abbyt-0(,|\n)", r"MEANWHILE ON c-x-server-86abbyt-0\n", r"3 runs of the same shape in the 7 days before it|which is as far as the query log goes", r"this run waited 41\.\ds for a CPU, usually 8\.3s", r"Planning +this run \d+ms, usually", r"Uncached +this run got 1\.2 GiB from object storage, usually 3\.0 MiB",
+has("a server in the cloud", out, r"on c-x-server-86abbyt-0(,|\n)", r"MEANWHILE ON c-x-server-86abbyt-0\n", r"3 runs of the same shape in the 7 days before it|which is as far as the query log goes", r"this run waited 41\.\ds for a CPU \(summed over its (?:\d+ )?threads\), usually 8\.3s", r"Planning +this run \d+ms, usually", r"Uncached +this run got 1\.2 GiB from object storage, usually 3\.0 MiB",
     r"JOIN: 130 files opened to write to, and nothing was written", r"it had no limit of its own \(max_memory_usage 0\)", rf"Before +{D}-big of default ended 1\.\ds before the run began, with 12\.1 GiB at its peak")
 check("no long name", "svc.cluster" not in out, out)
 # That server does not answer now, so nobody knows what still runs there.

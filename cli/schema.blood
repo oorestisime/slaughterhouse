@@ -306,7 +306,10 @@ pub fn whole_table(t: TableInfo, cols: Vec<ColumnInfo>, examples: Vec<Vec<str>>,
     let out: Vec<str> = ["${t.title(t.full_name(), color)}${note(t.comment, 1000, color)}"]
     for l in t.layout(cols, 1000, color) { out.push(l.clone()) }
     for i in 0..cols.len() { out.push(cols[i].line(if i < examples.len() { examples[i] } else { [] }, 1000, color)) }
-    for x in extras(t.made) { out.push("  ${cut_to(visible(x, false), 1000)}") }
+    let more = extras(t.made)
+    for x in more { out.push("  ${cut_to(visible(x, false), 1000)}") }
+    // Said, as nothing at all could also mean that it was not looked at.
+    if more.len() == 0 && t.engine.ends_with("MergeTree") && clause(t.made, "ENGINE") != "" { out.push("  no skip indexes or projections") }
     if t.feeds.len() > 0 { out.push("  inserts also go to ${visible(std.text.join(t.feeds, ", "), false)}") }
     let params = view_params(t.query)
     if params != "" { out.push("  call it with values: ${t.full_name()}(${visible(params, false)})") }

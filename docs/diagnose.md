@@ -13,7 +13,7 @@ Both only read. They show facts next to what is usual, and the conclusion is you
 
 <div align="center"><img src="drain.png" alt="slaughter drain: CPU and memory of the last minutes, and the queries that took most of the CPU, with runs, average time and data read." width="860"></div>
 
-`drain 90m`, `drain 12h` and `drain 7d` look back that long. `drain 2026-12-10` is that day and `drain 2026-12-07 2026-12-11` all days from the first to the last, by the server's clock.
+`drain 90m`, `drain 12h` and `drain 7d` look back that long. `drain 2026-12-10` is that day and `drain 2026-12-07 2026-12-11` all days from the first to the last, by the server's clock. `drain --rows 40` lists 40 queries and users instead of the first few.
 
 <details>
 <summary>A whole page, as text</summary>
@@ -131,7 +131,16 @@ NOT CHECKED
 
 </details>
 
-IDs are in `drain`, and in `system.query_log`. It works with `GRANT SELECT ON system.query_log`; with `SELECT ON system.*`, `READ ON REMOTE` and `SELECT` on the tables it sees everything.
+`drain` gives the ID of the heaviest run of each query. All others are in the query log. An upgrade of ClickHouse renames that to `query_log_1` and so on, and each server of a cluster has its own, so this finds the most:
+
+```sql
+SELECT event_time, query_id, query_duration_ms
+FROM clusterAllReplicas('default', merge('system', '^query_log(_[0-9]+)?$'))   -- on a single server: merge('system', '^query_log(_[0-9]+)?$')
+WHERE event_date = '2026-12-09' AND type = 'QueryFinish' AND user = 'grafana'
+ORDER BY query_duration_ms DESC LIMIT 20
+```
+
+`autopsy` works with `GRANT SELECT ON system.query_log`; with `SELECT ON system.*`, `READ ON REMOTE` and `SELECT` on the tables it sees everything.
 
 <details>
 <summary>How to read it</summary>
