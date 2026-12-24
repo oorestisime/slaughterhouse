@@ -301,7 +301,8 @@ pub fn ColumnInfo.line(c: ColumnInfo, examples: Vec<str>, most: u64, color: bool
     "${l}${note(c.comment, most, color)}"
 }
 
-/// Everything about one table. `made` are the skip indexes that ClickHouse made by itself, if that could be found out.
+/// Everything about one table. `made` are the skip indexes that
+/// are not in its CREATE statement, if that could be found out: ClickHouse made them, or the user may not see the statement.
 pub fn whole_table(t: TableInfo, cols: Vec<ColumnInfo>, examples: Vec<Vec<str>>, made: Option<Vec<str>>, color: bool) -> Vec<str> {
     let out: Vec<str> = ["${t.title(t.full_name(), color)}${note(t.comment, 1000, color)}"]
     for l in t.layout(cols, 1000, color) { out.push(l.clone()) }
@@ -309,7 +310,7 @@ pub fn whole_table(t: TableInfo, cols: Vec<ColumnInfo>, examples: Vec<Vec<str>>,
     let more = extras(t.made)
     for x in more { out.push("  ${cut_to(visible(x, false), 1000)}") }
     if made is .Some(list) {
-        for x in list { out.push("  INDEX ${cut_to(visible(x, false), 1000)}, made by ClickHouse itself") }
+        for x in list { out.push("  INDEX ${cut_to(visible(x, false), 1000)}${if clause(t.made, "ENGINE") != "" { ", made by ClickHouse itself" } else { "" }}") }
         // Said, as nothing at all could also mean that it was not looked at.
         if more.len() + list.len() == 0 && t.engine.ends_with("MergeTree") && clause(t.made, "ENGINE") != "" { out.push("  no skip indexes or projections") }
     }
@@ -478,7 +479,7 @@ pub fn run_schema(mut s: Session, what: str, examples: bool, look: Look, asked: 
         if t.engine.ends_with("MergeTree") {
             let own = items(t.made)
             try {
-                made = .Some(ask<Name>(mut s, "SELECT toValidUTF8(concat(i.name, ' ', i.expr, ' TYPE ', replaceOne(i.type_full, '()', ''))) AS what, toUInt64(0) AS n FROM system.data_skipping_indices AS i WHERE ${one.sql("i.database", "i.table")} ORDER BY i.name", one.options(s))?.map({ x => x.what.clone() }).filter({ x => {
+                made = .Some(ask<Name>(mut s, "SELECT toValidUTF8(concat(i.name, ' ', i.expr, ' TYPE ', replaceOne(i.type_full, '()', ''))) AS what, toUInt64(0) AS n FROM system.data_skipping_indices AS i WHERE i.database = {schema_d:String} AND i.table = {schema_n:String} ORDER BY i.name", one.options(s))?.map({ x => x.what.clone() }).filter({ x => {
                     let name: str = x[0..find(x, " ", 0) ?? x.len()].clone()
                     !own.any({ o => o.starts_with("INDEX ${name} ") || o.starts_with("INDEX `${name}") })
                 } }))

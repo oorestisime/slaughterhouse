@@ -68,7 +68,10 @@ check(f"--examples {FEW}.users", ["ReplacingMergeTree(updated)", "e.g. 'a@b.c'\n
 check(f"{FEW}.daily_mv", [f"writes to {FEW}.daily\n", "AS SELECT"])
 theirs(f"CREATE TABLE {FEW}.auto (a UInt32, `b c` UInt32, INDEX own a TYPE minmax) ENGINE = MergeTree ORDER BY a SETTINGS add_minmax_index_for_numeric_columns = 1")
 check(f"{FEW}.auto", ["\n  INDEX own a TYPE minmax", "`b c` TYPE minmax, made by ClickHouse itself"], never=["no skip", "INDEX own a TYPE minmax, made"])
-theirs(f"DROP TABLE {FEW}.auto SYNC")
+# A table in another database that is written the same.
+theirs(f"CREATE TABLE {MANY}.`{FEW}.daily` (z UInt8, INDEX other z TYPE minmax) ENGINE = MergeTree ORDER BY z")
+check(f"{FEW}.daily", ["no skip indexes"], ["-d", MANY], never=["INDEX"])
+theirs(f"DROP TABLE {FEW}.auto SYNC; DROP TABLE {MANY}.`{FEW}.daily` SYNC")
 check(f"{FEW}.daily", ["\n  no skip indexes or projections"])
 check(f"{FEW}.daily_mv", ["writes to"], never=["no skip"])
 check(f"--examples {FEW}.daily_mv", [f"ask for {FEW}.daily"], code=1)

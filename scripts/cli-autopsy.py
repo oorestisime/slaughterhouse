@@ -206,7 +206,7 @@ check("only reads", theirs("SELECT DISTINCT query_kind FROM system.query_log WHE
 
 # An older table of the log, with a column less, another type and another list of kinds.
 theirs(f"""CREATE TABLE system.{OLD} ENGINE = MergeTree PARTITION BY toYYYYMM(event_date) ORDER BY (event_date, event_time) AS
-SELECT * EXCEPT (peak_threads_usage, type, exception_code, user) REPLACE (concat(query_id, '-old') AS query_id, event_date - 20 AS event_date, event_time - 20 * 86400 AS event_time, event_time_microseconds - INTERVAL 20 DAY AS event_time_microseconds, query_start_time_microseconds - INTERVAL 20 DAY AS query_start_time_microseconds, toFixedString(unhex('20010DB8000000000000000000FF00FE'), 16) AS address),
+SELECT * EXCEPT (peak_threads_usage, type, exception_code, user) REPLACE (concat(query_id, '-old') AS query_id, event_date - 20 AS event_date, event_time - 20 * 86400 AS event_time, event_time_microseconds - INTERVAL 20 DAY AS event_time_microseconds, query_start_time_microseconds - INTERVAL 20 DAY AS query_start_time_microseconds, toFixedString(unhex('31323334353637383930313233343536'), 16) AS address),
 CAST(toInt8(type), 'Enum8(\\'QueryStart\\' = 1, \\'QueryFinish\\' = 2, \\'ExceptionBeforeStart\\' = 3, \\'Other\\' = 4)') AS type, toInt64(exception_code) AS exception_code, toString(user) AS user
 FROM (SELECT * FROM system.query_log WHERE query_id = '{D}-scan')""")
 # What a server at home does not do: wait long for a CPU, read from object storage, have a long name.
@@ -217,15 +217,15 @@ event_time_microseconds - toIntervalMicrosecond({ago_us}) AS event_time_microsec
 for i in range(3): made(f"usual{i}", (i + 10) * 1_000_000, "'OSCPUWaitMicroseconds', 8300000, 'CachedReadBufferReadFromSourceBytes', 3145728, 'QueryPlanOptimizeMicroseconds', 5000")
 made("cloud", 0, "'OSCPUWaitMicroseconds', 41000000, 'CachedReadBufferReadFromSourceBytes', 1288490188, 'QueryPlanOptimizeMicroseconds', 90000, 'ExternalJoinWritePart', 130", ", mapUpdate(Settings, CAST(map('max_memory_usage', '0'), 'Map(LowCardinality(String), String)')) AS Settings")
 made("big", 1_500_000, "'OSCPUVirtualTimeMicroseconds', 7000000", ", 13000000000 AS memory_usage, cityHash64('big') AS normalized_query_hash")
-made("named", 0, "'ContextLockWaitMicroseconds', 60000000", f", '' AS client_name, 'demo/1.0 (someone@example.com; {SECRET}) lib-x/2 {SECRET}@example.com' AS http_user_agent, 2 AS interface, '\x1b[31mbox' AS client_hostname")
+made("named", 0, "'ContextLockWaitMicroseconds', 60000000", f", '' AS client_name, 'demo/1.0 (someone@example.com (x64) {SECRET} (a (b) c) ) lib-x/2 {SECRET}@example.com (cut {SECRET}' AS http_user_agent, 2 AS interface, '\x1b[31mbox' AS client_hostname")
 out = autopsy("named")
 has("what a program says about itself", out, r"Sent by +demo/1\.0 lib-x/2 on \\x1b\[31mbox, HTTP \(--values shows all that it says about itself\)", r"1m00s waiting for locks \(summed over")
 check("the rest of it stays on the server", SECRET not in out and "example.com" not in out, out)
-check("unless it is asked for", f"({'someone@example.com'}; {SECRET})" in autopsy("named", "--values"))
+check("unless it is asked for", f"(someone@example.com (x64) {SECRET} " in autopsy("named", "--values"))
 where = "merge('system', '^query_log(_[0-9]+)?$') WHERE toInt8(type) = 2"
 check("the query for IDs in the docs", all(where.split(" WHERE ")[0] in open(f).read().replace("\\$", "$") and "toInt8(type) = 2" in open(f).read() for f in ("docs/diagnose.md", "cli/skill/slaughter/SKILL.md")) and theirs(f"SELECT count() FROM {where} AND query_id = '{D}-cloud'").strip() == "1")
 out = autopsy("cloud")
-has("a server in the cloud", out, r"on c-x-server-86abbyt-0(,|\n)", r"MEANWHILE ON c-x-server-86abbyt-0\n", r"3 runs of the same shape in the 7 days before it|which is as far as the query log goes", r"this run waited 41\.\ds for a CPU \(summed over its (?:\d+ )?threads\), usually 8\.3s", r"Planning +this run \d+ms, usually", r"Uncached +this run got 1\.2 GiB from object storage, usually 3\.0 MiB",
+has("a server in the cloud", out, r"on c-x-server-86abbyt-0(,|\n)", r"MEANWHILE ON c-x-server-86abbyt-0\n", r"Sent by +ClickHouse client on \S+, native protocol\n", r"3 runs of the same shape in the 7 days before it|which is as far as the query log goes", r"this run waited 41\.\ds for a CPU \(summed over its (?:\d+ )?threads\), usually 8\.3s", r"Planning +this run \d+ms, usually", r"Uncached +this run got 1\.2 GiB from object storage, usually 3\.0 MiB",
     r"JOIN: 130 files opened to write to, and nothing was written", r"it had no limit of its own \(max_memory_usage 0\)", rf"Before +{D}-big of default ended 1\.\ds before the run began, with 12\.1 GiB at its peak")
 check("no long name", "svc.cluster" not in out, out)
 # That server does not answer now, so nobody knows what still runs there.
