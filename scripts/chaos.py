@@ -3,6 +3,9 @@ Usage: chaos.py ROWS SEED. Needs the test server and scripts/build.sh."""
 import os, random, signal, socket, subprocess, sys, threading, time
 rows, seed = int(sys.argv[1]), sys.argv[2]
 rnd, cuts, live, stop = random.Random(seed), {"any": 0, "before the answer": 0}, True, False
+# How long things break. load.blood has 60 seconds after its last row, and it needs some of them in peace: rows
+# that a server never lets it store are lost, and rightly so.
+TROUBLE = 30
 first = threading.Event()   # set when the loader has connected
 
 def pump(a, b, answers):
@@ -29,9 +32,12 @@ def proxy():
 def sql(q): return subprocess.run(["clickhouse", "client", "--port", "19000", "-q", q], capture_output=True, text=True, check=True).stdout.strip()
 
 def killer():
+    global live
+    end = time.time() + TROUBLE
     while not stop:
-        time.sleep(rnd.uniform(3, 5))
+        time.sleep(rnd.uniform(3, 4.5))
         if stop: return
+        if time.time() > end: live = False; return
         os.kill(int(open(".tmp/ch/pid").read()), signal.SIGKILL); time.sleep(rnd.uniform(.5, 2))
         subprocess.run(["scripts/server.sh", "start"], check=True); kills.append(1)
 
@@ -49,5 +55,6 @@ for name, window in (("chaos_dedup", 10000), ("chaos_plain", 0)):
     total, unique, right = map(int, sql(f"SELECT count(), uniqExact(id), countIf(body = concat('row ', toString(intDiv(id, 8)))) FROM {name}").split())
     print(f"{name}: {rows} pushed, {rows - unique} missing, {total - unique} twice; {len(kills)} server kills, cuts {cuts}", flush=True)
     bad += code != 0 or unique != rows or right != total or (window > 0 and total != unique)
+    if not kills or not sum(cuts.values()): bad += 1; print("nothing broke, so this showed nothing", flush=True)
     sql(f"DROP TABLE {name}")
 sys.exit(bad > 0)

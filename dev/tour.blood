@@ -1,4 +1,5 @@
 /// A tour of the client: `blood run dev.tour.main -- PORT`, against a server on localhost.
+/// Its table is a temporary one, that only this connection sees. A table of yours with that name is safe.
 namespace dev.tour
 
 @derive(slaughter.Row)
@@ -37,11 +38,11 @@ priv fn tour(port: u16) needs { slaughter.Dial, std.sys.Stdio } fails { slaughte
     defer p.close()
     let l: slaughter.Lease = p.acquire()?
     defer p.release(move l)
-    l.conn.exec("CREATE OR REPLACE TABLE visits (id UInt64, page LowCardinality(String), seconds Nullable(Float64), tags Array(String)) ENGINE = Memory")?
+    l.conn.exec("CREATE TEMPORARY TABLE visits (id UInt64, page LowCardinality(String), seconds Nullable(Float64), tags Array(String)) ENGINE = Memory")?
     insert(mut l.conn)?
     read_structs(mut l.conn)?
     read_blocks(mut l.conn)?
-    l.conn.exec("DROP TABLE visits")?
+    l.conn.exec("DROP TEMPORARY TABLE visits")?
 }
 
 pub fn main() -> u8 {
