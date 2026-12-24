@@ -934,6 +934,7 @@ pub fn run_drain(mut s: Session, w: Window, o: TopOptions, agent: bool) needs { 
 
     // Which tables there are comes first, as it says which logs to read, and what to look for in them.
     let more: Vec<str> = []
+    if s.calm.unknown != "" { more.push("Could not find out which limits this user's queries have (${s.calm.unknown}), so slaughter set none on time and memory for its own.") }
     if s.calm.cuts.len() > 0 { more.push("A limit may have cut an answer short without a word, as this user has ${std.text.join(s.calm.cuts, ", ")} and may not change that.") }
     let parts = Log { name: "parts", level: if cloud { 1 } else { 3 }, renamed: false, step: 366 * DAY }
     let stored = parts.read<StoredLog>(mut s, stored_logs_sql(from, to), from, to, mut pace)?

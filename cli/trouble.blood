@@ -159,8 +159,9 @@ priv fn Troubles.aims(mut t: Troubles, mut s: Session, mut list: Vec<Trouble>) n
 /// Asks the server once. What this user may not see does not keep the rest from showing.
 pub fn Troubles.look(mut t: Troubles, mut s: Session, o: TopOptions, f: Filter) needs { slaughter.Dial } fails { slaughter.Error } {
     let list: Vec<Trouble> = []
-    if !t.asked { s.careful()?; t.asked = true }
+    if !t.asked { s.careful()?; t.asked = s.calm.unknown == "" }
     t.failed = s.calm.cuts.map({ x => "whether a limit cut an answer short without a word (${x})" })
+    if s.calm.unknown != "" { t.failed.push("which limits this user's queries have, so those of this view have none on time and memory (${s.calm.unknown})") }
     // A log begins with its first row, so it may be there by now. This does not fail if it is not.
     if t.missing.len() > 0 {
         let names = std.text.join(t.missing.map({ m => quote_text(m.1) }), ", ")

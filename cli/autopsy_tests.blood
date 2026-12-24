@@ -64,6 +64,7 @@ test "only what is known to do no work goes to EXPLAIN" {
         "SELECT a, count(), sumIf(b, c > 1), quantileExact(0.9)(d) FROM t WHERE toDate(at) >= today() - 7 AND a IN (1, 2) GROUP BY a", "WITH u AS (SELECT 1 AS a) SELECT toUInt64OrNull(a) FROM u",
         "SELECT arrayMap(x -> x + 1, a), arraySum(b), arraySort((x, y) -> y, a, b) FROM t", "SELECT CAST(a AS Decimal(18, 2)), b::DateTime64(3), INTERVAL (1) DAY FROM t", "SELECT uniqArrayIf(a, b), groupArrayMerge(c), argMaxOrNull(a, b) FROM t",
         "SELECT row_number() OVER (PARTITION BY a ORDER BY b) FROM t AS sleep WHERE a = 'sleep(3)'", "SELECT extract(DAY FROM at) FROM (SELECT at FROM t)", "SELECT a FROM t WHERE a IS NOT DISTINCT FROM 5",
+        "SELECT DISTINCT data FROM shop.events PREWHERE (user_id = _CAST(7, 'UInt64')) AND (at > toDateTime32('2026-01-01 00:00:00'))",
     ] { assert plan_risk(x) == "" }
     for x in [
         "SELECT sleep(3)", "SELECT SLEEP (3)", "SELECT `sleep`(3)", "SELECT \"sleep\"(3)", "SELECT arrayMap(sleep, [3])", "SELECT arrayMap((sleep), [3])", "SELECT a.* APPLY(sleep) FROM t AS a", "WITH x -> sleep(x) AS f SELECT f(3)",
@@ -195,4 +196,23 @@ test "when a run is in the logs" {
     // Its client took 70 seconds to fetch a result that was ready at once, and only then its steps were written.
     assert written_by(1_000_000_000, 1_000_073_000, 70_068.0) == 1130
     assert written_by(1_000_000_000, 1_005_000_000, 5_000.0) == 1065
+}
+
+test "a lower limit is never cut to none" {
+    assert stricter(5.0, 0.8) == 0.8 && stricter(5.0, 0.0) == 5.0 && stricter(5.0, 60.0) == 5.0 && stricter(1.0e6, 1.0) == 1.0
+    // As it goes to the server.
+    assert "${stricter(5.0, 0.8)}" == "0.8"
+}
+
+test "nothing found, or not all of it looked at" {
+    let log: Answer<Body> = Answer { place: "the query log" }
+    let oldest: Answer<Oldest> = Answer { place: "the query log", rows: [Oldest { host: "a", since: "2026-01-01 00:00:00", age: 864_000.0 }] }
+    assert not_found(log, "x", oldest, []).starts_with("the query log has no query x. It goes back to 2026-01-01 00:00:00 (10d00h ago) on a. There can be gaps")
+    let some = short_of(log, ["the query log of 1 day ago: TOO_MANY_ROWS"])
+    assert !some.whole() && some.within() == "the part of the query log that could be read"
+    let said = not_found(some, "x", oldest, ["whether it still runs: TOO_MANY_ROWS"])
+    assert said.starts_with("the part of the query log that could be read has no query x, and it may be in the rest. Not searched: the query log of 1 day ago: TOO_MANY_ROWS.")
+    assert said.contains("\nNot checked: whether it still runs")
+    let none: Answer<Body> = Answer { place: "the query log", read: false, short: ["the query log of today: TOO_MANY_ROWS"] }
+    assert !none.whole() && not_found(none, "x", oldest, []).starts_with("cannot tell if the query log has the query x, as none of it could be searched: ")
 }
