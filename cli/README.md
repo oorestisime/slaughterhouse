@@ -221,25 +221,29 @@ mkdir -p ~/.claude/skills && cp -r cli/skill/slaughter ~/.claude/skills/
 ```
 $ slaughter prod autopsy 7c1e0a52-9d0e-4c57-8b1d-6f1a2b3c4d5e
 QUERY 7c1e0a52-9d0e-4c57-8b1d-6f1a2b3c4d5e
-  Ended     finished
-  Took      34ms, with 93ms of CPU time, so 2.7 CPUs on average
-  Memory    14.1 MiB at its peak; max_memory_usage 14.3 MiB, max_memory_usage_for_user not set
+  Ended      finished
+  Took       3.4s, with 2.1s of CPU time, so 0.60 CPUs on average
+  Memory     6.2 MiB at its peak; it had no limit of its own (max_memory_usage not set)
+  Machine    ClickHouse used 2.0 of 2 cores on average during the run; up for 9m10s when it began; 30.4 GiB of RAM
 
 USUAL RUNS
-  Time      this run 34ms, usually 10ms (median), 95% within 11ms; 0 of 3 took as long or longer
+  Others     212 runs of the same shape in the day before it, none failed
+  Time       this run 3.4s, usually 511ms (median), 95% within 514ms; 0 of 212 took as long or longer
+  Wait CPU   this run waited 11.3s for a CPU, usually <1ms
 
-MEMORY
-  Spilled   GROUP BY: 4.2 MiB went to disk in 264 files, 1.7 MiB compressed
+BIGGEST STEPS
+  Times      are sums over threads and include waiting for a CPU. These are the slowest, and those that keep rows in memory
+    Join, FillingRightJoinSide of shop.users ×3: 4ms, 50.0K rows in each (391 KiB)
 
-WHAT IT READ
-  Indexes   by EXPLAIN on the tables as they are now, 5m12s after it began
-    shop.visits: primary key not used: 368 of 368 granules in 5 of 5 parts
+MEANWHILE ON home
+  Queries    2 others overlapped it
+  By user    grafana 2 queries (CPU 4.2s)
 ...
 NOT CHECKED
     queries and merges that went on for more than an hour after it
 ```
 
-There is more: the tables and their keys, the biggest steps, where the time went, how full the server's memory was, what else ran at that time, and the settings. "Usual" is the 7 days before the run. What could not be seen is always listed at the end.
+There is more: the tables and their keys, what a view reads, where the time went, how full the server's memory was and the settings. "Usual" is the day before the run, or the 7 days if that has fewer than 50 runs; CPU, waits and data from object storage are from the last 50 of them. What could not be seen is always listed at the end.
 
 It looks through the query log of all replicas, also in the tables that ClickHouse set aside when it was upgraded. Values stay hidden without `--values`, as in `top`, and `--agent` makes it shorter. It only reads, and never runs the query again. If `EXPLAIN` would run a part of it, as with `WHERE id = (SELECT ...)`, it leaves that out and says so.
 

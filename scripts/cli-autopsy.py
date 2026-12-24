@@ -48,6 +48,9 @@ INSERT INTO {D}.visits SELECT number % 50000, toDate('2026-01-01') + number % 90
 CREATE TABLE {D}.`od.d na'me` (`a b` UInt64) ENGINE = MergeTree ORDER BY `a b`;
 INSERT INTO {D}.`od.d na'me` VALUES (1);
 CREATE VIEW {D}.careful AS SELECT * FROM {D}.visits WHERE user_id = (SELECT max(user_id) FROM {D}.visits);
+CREATE TABLE {D}.users (id UInt64, name String) ENGINE = MergeTree ORDER BY id;
+INSERT INTO {D}.users SELECT number, toString(number) FROM numbers(1000);
+CREATE VIEW {D}.known AS SELECT id FROM {D}.users WHERE name != '{SECRET}';
 CREATE USER {D}_log SETTINGS readonly = 1; GRANT SELECT ON system.query_log TO {D}_log;
 CREATE USER {D}_none SETTINGS readonly = 1;
 CREATE USER {D}_all SETTINGS readonly = 1; GRANT SELECT ON *.* TO {D}_all; GRANT READ ON REMOTE TO {D}_all""")
@@ -68,6 +71,7 @@ run("insert", f"INSERT INTO {D}.visits SELECT number, '2026-01-01', '{SECRET}', 
 subprocess.run(OURS + [f"SELEC '{SECRET}' FROM {D}"], capture_output=True)
 run("scalar", f"SELECT count() FROM {D}.visits WHERE user_id = (SELECT max(user_id) FROM {D}.visits WHERE city = '{SECRET}')")
 run("view", f"SELECT count() FROM {D}.careful")
+run("again", f"WITH u AS (SELECT id FROM {D}.known) SELECT count() FROM {D}.visits AS v JOIN u AS a ON v.user_id = a.id JOIN u AS b ON v.user_id = b.id JOIN u AS c ON v.user_id = c.id")
 run("from", f"SELECT count() FROM (SELECT * FROM {D}.visits WHERE user_id = 5) SETTINGS max_threads = 2")
 run("odd", f"SELECT `a b` FROM `od.d na'me` WHERE `a b` = 1", "--database", D)
 run("comment", f"/* {SECRET} */ SELECT 1 -- {SECRET}\n, '{SECRET}' AS x")
@@ -80,14 +84,14 @@ theirs("SYSTEM FLUSH LOGS")
 logs = theirs("SELECT name FROM system.tables WHERE database = 'system' AND name LIKE '%_log'").split()
 
 out = autopsy("scan")
-has("scan", out, r"Ended +finished", r"Took ", r"Others +4 runs of the same shape", r"this run .*usually", r"Chosen +(\d+) of \1 parts", rf"{D}.visits: MergeTree, 1\.0M rows, .*sorted by \(user_id, day\); one partition per toYYYYMM\(day\); columns read: .*city",
-    r"primary key not used: (\d+) of \1 granules", r"max_threads=3", rf"FROM {D}.visits WHERE city != \?", r"Goes back +to 20\d\d-", r"MEANWHILE", r"NOT CHECKED", r"add up|log_comment")
+has("scan", out, r"Ended +finished", r"Took ", r"Others +4 runs of the same shape in the [^,]*before it", r"this run .*usually", r"CPU +this run .*usually", r"Chosen +(\d+) of \1 parts", rf"{D}.visits: MergeTree, 1\.0M rows, .*sorted by \(user_id, day\); one partition per toYYYYMM\(day\); columns read: .*city",
+    r"primary key not used: (\d+) of \1 granules", r"max_threads=3", rf"FROM {D}.visits WHERE city != \?", r"Goes back +to 20\d\d-", r"MEANWHILE", r"NOT CHECKED", r"text for a value")
 out = autopsy("key")
 has("key", out, r"primary key \(user_id, day\): \d+ of \d+ granules", r"\(user_id in \[\?, \?\]\)", r"index by_email \(bloom_filter")
 check("values with --values", SECRET in autopsy("key", "--values") and "user_id in [7, 7]" in autopsy("key", "--values"))
 for name, step in [("group", "Aggregating"), ("join", "Join|Aggregating")]:
     out = autopsy(name)
-    has(name, out, r"failed with MEMORY_LIMIT_EXCEEDED", r"Hit +the limit for one query: would use [\d.]+ MiB, the limit was 38.15 MiB", r"max_memory_usage 38.1 MiB", r"Spilled")
+    has(name, out, r"failed with MEMORY_LIMIT_EXCEEDED", r"Hit +the limit for one query: would use [\d.]+ MiB, the limit was 38.15 MiB", r"its own limit was 38.1 MiB \(max_memory_usage\)", r"Spilled")
     if "processors_profile_log" in logs: has(name, out, rf"({step}).*rows? in|has nothing for this run")
 has("spill", autopsy("spill"), r"Spilled +GROUP BY: .* went to disk", r"max_bytes_before_external_group_by 4.8 MiB")
 has("user", autopsy("user"), r"the limit for all queries of the user together")
@@ -101,14 +105,20 @@ for name in ["scalar", "view"]:
     has(name, autopsy(name), r"EXPLAIN\): it has a subquery that EXPLAIN would run for real")
 has("from", autopsy("from"), r"without the SETTINGS of the query", r"primary key \(user_id\)")
 has("odd", autopsy("odd"), r"`od.d na'me`: MergeTree, 1 row", r"columns read: `a b`", r"by EXPLAIN")
+out = autopsy("again")
+has("the same thing three times", out, rf"{D}.known: View: SELECT id FROM {D}.users WHERE name != \?", rf"{D}.users ×3: primary key")
+if "processors_profile_log" in logs: has("the same step three times", out, rf"FillingRightJoinSide of {D}.users ×3: .* rows in each|has nothing for this run", r"include waiting for a CPU|has nothing for this run")
+if "metric_log" in logs: has("the machine", out, r"ClickHouse used [<\d.]+ of \d+ cores|busy the server was.*has nothing", r"up for .* when it began|had been up.*has nothing")
 for name in ["comment", "param"]: autopsy(name)
 out = autopsy(evil, whole=True)
 check("an odd ID", "\x1b" not in out and r"\x1b[31m" in out and "finished" in out, repr(out))
+for _ in range(2): theirs("SELECT sleep(0.2)", "--user", f"{D}_none")
 has("still running", autopsy("going"), r"still running", r"have not ended yet")
 theirs(f"KILL QUERY WHERE query_id = '{D}-going' SYNC FORMAT Null")
 going.wait()
 theirs("SYSTEM FLUSH LOGS")
-has("killed", autopsy("going"), r"failed with QUERY_WAS_CANCELLED")
+out = autopsy("going")
+has("killed", out, r"failed with QUERY_WAS_CANCELLED", r"\d+ others overlapped it", rf"By user .*{D}_none 2 queries \(CPU ")
 out = autopsy(f"{D}-scan", "--no-text", whole=True)
 check("--no-text", "WHERE city" not in out and "--no-text leaves" in out, out)
 
@@ -122,8 +132,21 @@ theirs(f"""CREATE TABLE system.{OLD} ENGINE = MergeTree PARTITION BY toYYYYMM(ev
 SELECT * EXCEPT (peak_threads_usage, type, exception_code, user) REPLACE (concat(query_id, '-old') AS query_id, event_date - 20 AS event_date, event_time - 20 * 86400 AS event_time, event_time_microseconds - INTERVAL 20 DAY AS event_time_microseconds, query_start_time_microseconds - INTERVAL 20 DAY AS query_start_time_microseconds),
 CAST(toInt8(type), 'Enum8(\\'QueryStart\\' = 1, \\'QueryFinish\\' = 2, \\'ExceptionBeforeStart\\' = 3, \\'Other\\' = 4)') AS type, toInt64(exception_code) AS exception_code, toString(user) AS user
 FROM (SELECT * FROM system.query_log WHERE query_id = '{D}-scan')""")
+# What a server at home does not do: wait long for a CPU, read from object storage, have a long name.
+CLOUD = "c-x-server-86abbyt-0.c-x-server-headless.ns-x.svc.cluster.local"
+def made(name, ago_us, events, more=""):
+    theirs(f"""INSERT INTO system.{OLD} SELECT * REPLACE ('{CLOUD}' AS hostname, '{D}-{name}' AS query_id, '{D}-{name}' AS initial_query_id, event_time - intDiv({ago_us}, 1000000) AS event_time, toDate(event_time - intDiv({ago_us}, 1000000)) AS event_date,
+event_time_microseconds - toIntervalMicrosecond({ago_us}) AS event_time_microseconds, query_start_time_microseconds - toIntervalMicrosecond({ago_us}) AS query_start_time_microseconds, mapUpdate(ProfileEvents, CAST(map({events}), 'Map(LowCardinality(String), UInt64)')) AS ProfileEvents{more}) FROM (SELECT * FROM system.{OLD} WHERE query_id = '{D}-scan-old' AND toInt8(type) = 2)""")
+for i in range(3): made(f"usual{i}", (i + 10) * 1_000_000, "'OSCPUWaitMicroseconds', 8300000, 'CachedReadBufferReadFromSourceBytes', 3145728, 'QueryPlanOptimizeMicroseconds', 5000")
+made("cloud", 0, "'OSCPUWaitMicroseconds', 41000000, 'CachedReadBufferReadFromSourceBytes', 1288490188, 'QueryPlanOptimizeMicroseconds', 90000, 'ExternalJoinWritePart', 130", ", mapUpdate(Settings, CAST(map('max_memory_usage', '0'), 'Map(LowCardinality(String), String)')) AS Settings")
+made("big", 1_500_000, "'OSCPUVirtualTimeMicroseconds', 7000000", ", 13000000000 AS memory_usage, cityHash64('big') AS normalized_query_hash")
+out = autopsy("cloud")
+has("a server in the cloud", out, r"on c-x-server-86abbyt-0(,|\n)", r"MEANWHILE ON c-x-server-86abbyt-0\n", r"3 runs of the same shape in the 7 days before it|which is as far as the log goes", r"this run waited 41\.\ds for a CPU, usually 8\.3s", r"Planning +this run \d+ms, usually", r"Uncached +this run got 1\.2 GiB from object storage, usually 3\.0 MiB",
+    r"JOIN: 130 files opened to write to, and nothing was written", r"it had no limit of its own \(max_memory_usage 0\)", rf"Before +{D}-big of default ended 1\.\ds before the run began, with 12\.1 GiB at its peak")
+check("no long name", "svc.cluster" not in out, out)
+theirs(f"ALTER TABLE system.{OLD} DELETE WHERE query_id != '{D}-scan-old' SETTINGS mutations_sync = 2")
 out = autopsy("scan-old")
-has("an older table", out, r"20d\d\dh ago", r"Ended +finished", r"primary key not used", r"after it began", r"Goes back +to")
+has("an older table", out, r"20d\d\dh ago", r"Ended +finished", r"primary key not used", r"as they are now, 20d", r"Goes back +to")
 theirs(f"ALTER TABLE system.{OLD} DELETE WHERE toInt8(type) != 1 SETTINGS mutations_sync = 2")
 has("no end", autopsy("scan-old"), r"the log has its start and no end", r"started again since", r"how it ended, and its time, memory and rows")
 
