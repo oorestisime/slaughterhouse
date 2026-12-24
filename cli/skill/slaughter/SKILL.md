@@ -67,9 +67,18 @@ slaughter prod --agent claude top --once --recent          # the last minute, by
 slaughter prod --agent claude top --once --recent --filter ">1s"
 slaughter prod --agent claude top --once --recent --filter agent:claude    # your own
 slaughter prod --agent claude drain 7d                     # what used the CPU, memory and disks; or a day, or two days
+slaughter prod --agent claude --rows 40 drain 7d           # 40 queries instead of the first 8
 slaughter prod --agent claude autopsy QUERY_ID             # one run: why it was slow, failed or took so much memory
 ```
 
-`autopsy` gives facts, and the conclusion is yours. Compare the run with its usual runs before you blame the text of the query: often it only waited for a CPU, or the server had just started and read from cold storage. It lists what it could not check. `drain` shows the ID of the heaviest run of each kind of query, and all IDs are in `system.query_log`.
+`autopsy` gives facts, and the conclusion is yours. Compare the run with its usual runs before you blame the text of the query: often it only waited for a CPU, or the server had just started and read from cold storage. It lists what it could not check. `drain` shows the ID of the heaviest run of each kind of query, which can be an odd one: look up a usual run too.
+
+To find other IDs, `system.query_log` alone is often not enough. An upgrade renames it to `query_log_1` and so on, and each server of a cluster has its own. This reads all of them, also on ClickHouse Cloud; on a single server leave out `clusterAllReplicas`:
+
+```sh
+slaughter prod --agent claude "SELECT event_time, query_id, query_duration_ms FROM clusterAllReplicas('default', merge('system', '^query_log(_[0-9]+)?\$')) WHERE event_date = '2026-12-09' AND toInt8(type) = 2 AND user = 'grafana' ORDER BY query_duration_ms DESC LIMIT 20"
+```
+
+Always give an `event_date`, as these logs are big. 2 is a run that finished, 3 and 4 are those that failed; compare the number, as the words fail if two of these logs differ. A log can have gaps: old rows expire, and settings can keep queries out.
 
 Values in these queries are hidden on purpose, so leave `--values` out unless the person asks for it.

@@ -115,6 +115,11 @@ for name, want in [("hot", "yes"), ("cold", "not in 48h"), ("fed", "yes"), ("`it
 if line(tables, f"{D}.hot"): check("the biggest column", re.search(rf"MiB +99% +1\.0x  name of {D}\.hot  String", tables), tables)
 check("one day", "Of these 24h the logs have only, for each server on average: queries nothing." in drain("2020-03-11"), drain("2020-03-11"))
 check("nobody took turns on the first day", "28% of 2 servers with 4 CPUs each, 55.2 CPU-hours" in drain("2020-03-10"), drain("2020-03-10")[:600])
+one = drain("2020-03-10", "2020-03-12", "--rows", "1").split("\n\n")[2:5]
+check("one of each with --rows 1", [len(re.findall(r"^.*(?:GiB|MiB|KiB| B) .*$", x, re.M)) for x in one] == [1, 1, 1] and "all other queries" in one[0], one)
+more = drain("2020-03-10", "2020-03-12", "--rows", "500").split("\n\n")[2]
+check("more with --rows 500", more.count("\n") >= cpu.count("\n") and "all other queries" not in more, more)
+for n in ("0", "501"): check(f"refuses --rows {n}", "takes 1 to 500" in drain("2020-03-10", "--rows", n, code=1))
 out = drain("2015-01-01")
 check("nothing", "The logs have nothing from that time." in out or "queries nothing" in out, out)
 for args in (["5x"], ["0h"], ["h"], ["1h", "2h"], ["2020-02-30"], ["2020-13-01"], ["2020-03-12", "2020-03-10"], ["9999999d"], ["-1h"], ["now"], ["2020-03-10", "2020-03-11", "2020-03-12"]):
