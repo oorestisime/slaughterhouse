@@ -1,14 +1,15 @@
 name: test
 on:
-  push:
+  push: { branches: ["**"] }
   pull_request:
+  workflow_call:   # release.yml, which publishes the files that these jobs tested
   workflow_dispatch:
   schedule: [{ cron: "0 6 * * 1" }]   # Mondays, to catch new Blood releases
 permissions: { contents: read }
 jobs:
   test:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    runs-on: ${{ matrix.os || 'ubuntu-24.04' }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -17,7 +18,11 @@ jobs:
           - { blood: "0.0.20", clickhouse: 26.8.73.10-lts }
           - { blood: "0.0.20", clickhouse: 26.12.4.14-stable }
           - { blood: latest, clickhouse: 26.12.4.14-stable }
-    name: Blood ${{ matrix.blood }}, ClickHouse ${{ matrix.clickhouse }}
+          # `file` is what a release publishes. The checks of the client run on that very file.
+          - { blood: "0.0.20", clickhouse: 26.12.4.14-stable, file: slaughter-linux-x86_64, target: x86_64-unknown-linux-musl }
+          - { blood: "0.0.20", clickhouse: 26.12.4.14-stable, file: slaughter-linux-arm64, target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
+          - { blood: "0.0.20", clickhouse: 26.12.4.14-stable, file: slaughter-macos-arm64, os: macos-15 }
+    name: Blood ${{ matrix.blood }}, ClickHouse ${{ matrix.clickhouse }}${{ matrix.file && format(', {0}', matrix.file) }}
     # A new Blood may break us before we are ready for it. That should show, not block.
     continue-on-error: ${{ matrix.blood == 'latest' }}
     env: { BLOOD: "${{ matrix.blood }}", CLICKHOUSE: "${{ matrix.clickhouse }}" }
@@ -30,16 +35,28 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Install ClickHouse
         run: |
-          mkdir -p "$HOME/ch" && curl -fsSL "https://github.com/ClickHouse/ClickHouse/releases/download/v$CLICKHOUSE/clickhouse-common-static-${CLICKHOUSE%-*}-amd64.tgz" |
-            tar xz -C "$HOME/ch" --strip-components=3 --wildcards '*/usr/bin/clickhouse'
+          mkdir -p "$HOME/ch"; from="https://github.com/ClickHouse/ClickHouse/releases/download/v$CLICKHOUSE"
+          case "$(uname -sm)" in
+            Darwin*) curl -fsSL "$from/clickhouse-macos-aarch64" -o "$HOME/ch/clickhouse" && chmod +x "$HOME/ch/clickhouse" ;;
+            *) curl -fsSL "$from/clickhouse-common-static-${CLICKHOUSE%-*}-$(dpkg --print-architecture).tgz" |
+              tar xz -C "$HOME/ch" --strip-components=3 --wildcards '*/usr/bin/clickhouse' ;;
+          esac
           echo "$HOME/ch" >> "$GITHUB_PATH"
       - if: matrix.blood == 'latest'
         run: |
           sed -i 's/, toolchain: "[^"]*"//' workspace.blood && blood pkg update
       - run: blood --version && blood pkg fetch && blood check
-      - run: sed -i "s/<log_queries>0/<log_queries>1/" scripts/server.xml && scripts/server.sh start
+      - run: perl -pi -e 's/<log_queries>0/<log_queries>1/' scripts/server.xml && scripts/server.sh start
       - run: blood test
       - run: scripts/build.sh && g++ -O2 bench/tape.cc -o bin/tape -lpthread
+      - name: Build the file of the release
+        if: matrix.file
+        env: { FILE: "${{ matrix.file }}", TARGET: "${{ matrix.target }}" }
+        run: |
+          if [ -n "$TARGET" ]; then sudo apt-get update -q && sudo apt-get install -qy musl-dev lld; fi
+          blood build terminal_client.main ${TARGET:+--target "$TARGET"} -o "bin/$FILE"
+          cp "bin/$FILE" bin/slaughter && file bin/slaughter && ls -l bin/slaughter
+          if [ -z "$TARGET" ]; then otool -L bin/slaughter; otool -l bin/slaughter | grep -A4 LC_BUILD_VERSION; codesign -dv bin/slaughter; fi
       - run: scripts/conformance.sh
       - run: python3 scripts/fuzz.py 2000 "$GITHUB_RUN_NUMBER"
       - run: python3 scripts/chaos.py 2000000 "$GITHUB_RUN_NUMBER"
@@ -54,5 +71,8 @@ jobs:
       - run: python3 scripts/cli-compact.py 19000
       - run: python3 scripts/cli-labels.py 19000 18123
       - run: bin/slaughter --port 19000 top --once
+      - if: matrix.file
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: "${{ matrix.file }}", path: "bin/${{ matrix.file }}", if-no-files-found: error }
       - if: failure()
         run: tail -c 5000 .tmp/ch/err.log || true
