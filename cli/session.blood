@@ -54,6 +54,10 @@ pub struct Calm {
 @derive(slaughter.Row)
 priv struct InForce { level: u64, seconds: f64, memory: f64, bytes: f64, modes: Vec<str> }
 
+/// The name of a server as the `hostname` column of its logs has it, in SQL. `hostName()` can be only the first part
+/// of that: `box` and not `box.example.com`.
+pub const LOG_HOST: str = "toString(FQDN())"
+
 /// Every setting this client knows to hold for `sql`; later ones win.
 pub fn Session.effective(s: Session, sql: str) -> Vec<(str, str)> {
     let out = s.settings.clone()

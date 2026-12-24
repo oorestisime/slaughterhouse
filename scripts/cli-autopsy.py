@@ -218,6 +218,9 @@ out = autopsy("cloud")
 has("a server in the cloud", out, r"on c-x-server-86abbyt-0(,|\n)", r"MEANWHILE ON c-x-server-86abbyt-0\n", r"3 runs of the same shape in the 7 days before it|which is as far as the query log goes", r"this run waited 41\.\ds for a CPU, usually 8\.3s", r"Planning +this run \d+ms, usually", r"Uncached +this run got 1\.2 GiB from object storage, usually 3\.0 MiB",
     r"JOIN: 130 files opened to write to, and nothing was written", r"it had no limit of its own \(max_memory_usage 0\)", rf"Before +{D}-big of default ended 1\.\ds before the run began, with 12\.1 GiB at its peak")
 check("no long name", "svc.cluster" not in out, out)
+# That server does not answer now, so nobody knows what still runs there.
+has("a server that is gone", out, r"queries that ran then and still do: c-x-server-86abbyt-0 is not among the servers that answer now", r"merges that went on then and still do: c-x-server-86abbyt-0 is not among")
+check("nothing said of a server that is gone", "still runs" not in out.split("NOT CHECKED")[0] and "still goes on" not in out.split("NOT CHECKED")[0], out)
 theirs(f"ALTER TABLE system.{OLD} DELETE WHERE query_id != '{D}-scan-old' SETTINGS mutations_sync = 2")
 out = autopsy("scan-old")
 has("an older table", out, r"20d\d\dh ago", r"Ended +finished", r"primary key not used", r"as they are now, 20d", r"Goes back +to")
@@ -260,7 +263,11 @@ theirs(f"INSERT INTO system.{OLD} SELECT * REPLACE ('{D}-part' AS query_id, 0 AS
 out = autopsy("part", *few)
 has("a part of one of a day that is too much", out, r"part of, \S+-yesterday: (the part of the query log that could be read|what could be read, which is nothing of the query log,) does not have it", r"the query log of 1 day ago: TOO_MANY_ROWS")
 # Last, as ClickHouse remembers where it found something, and then it reads less.
-has("one of yesterday", autopsy("yesterday"), r"Ended +finished")
+out = autopsy("yesterday")
+has("one of yesterday", out, r"Ended +finished", r"up for|its log begins", r"none that had begun by its end still runs|Still on")
+check("one name for one server", len(set(re.findall(r" ago\) on ([^,;\s]+)", out))) == 1, out)
+# Times are the same whatever type a table has for them.
+for name, page in shown: check(f"no microseconds for {name}", not re.search(r"\d\d:\d\d:\d\d\.\d{4,}", page), page)
 theirs(f"DROP TABLE system.{OLD}2 SYNC; ALTER TABLE system.{OLD} DELETE WHERE query_id = '{D}-part' SETTINGS mutations_sync = 2")
 # If it cannot find out which limits hold, it says so and leaves EXPLAIN out. Here something between the two changes
 # the name of a setting to one that does not exist.

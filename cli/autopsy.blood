@@ -82,7 +82,11 @@ pub struct Body {
 }
 
 @derive(slaughter.Row)
-priv struct Here { day: str, days: u64, zone: str, host: str, version_known: u8 }
+priv struct Here { day: str, days: u64, zone: str, host: str, skips: u8, version_known: u8 }
+
+/// How many servers a cluster has, how many answered, and whether the one at hand is one of them.
+@derive(slaughter.Row)
+priv struct Lost { want: u64, got: u64, mine: u64 }
 
 @derive(slaughter.Row)
 priv struct Server { host: str, up: f64 }
@@ -196,6 +200,8 @@ pub struct RunLog {
     others: bool = true,
     /// The server at hand.
     here: str = "",
+    /// Servers that no answer has anything of, or "".
+    lost: str = "",
     pace: Pace = Pace { on: false, since: 0 },
 }
 
@@ -206,6 +212,7 @@ priv fn RunLog.short(l: RunLog, s: Session) -> Vec<str> {
     let (first, last): (str, str) = if l.errors.len() > 0 { (l.errors[0].clone(), l.errors[l.errors.len() - 1].clone()) } else { ("not asked", "not asked") }
     if l.others && !l.wide() { out.push(if main { "other servers: asking all replicas failed with ${first}, so this is only from ${host_text(l.here)}" } else { "system.${l.name} of other servers: ${first}" }) }
     if !l.whole() { out.push("${if main { "older tables of the log, such as system.query_log_0" } else { "older tables of system.${l.name}" }}: ${last}") }
+    if l.others && l.wide() && l.lost != "" { out.push(l.lost.clone()) }
     if l.hidden != "" { out.push(l.hidden.clone()) }
     for x in s.cut_gaps() { out.push(x.clone()) }
     out
@@ -344,7 +351,7 @@ priv const LIMIT_SQL: str = "if(toInt64(q.exception_code) = 241, [multiIf(positi
 pub fn body_sql(o: TopOptions, running: bool, lacks: Vec<str>) -> str {
     let began = "toInt64((toFloat64(now64(6)) - q.elapsed) * 1000000)"
     let list: Vec<(str, str, str)> = [
-        ("host", "toValidUTF8(toString(q.hostname))", "hostName()"), ("version", "toString(q.clickhouse_version)", "version()"), ("state", "toUInt8(toInt8(q.type))", "toUInt8(1)"),
+        ("host", "toValidUTF8(toString(q.hostname))", LOG_HOST), ("version", "toString(q.clickhouse_version)", "version()"), ("state", "toUInt8(toInt8(q.type))", "toUInt8(1)"),
         ("id", "toValidUTF8(q.query_id)", "toValidUTF8(q.query_id)"), ("initial", "toUInt8(q.is_initial_query)", "toUInt8(q.is_initial_query)"), ("parent", "q.initial_query_id", "q.initial_query_id"),
         ("started", "toString(toDateTime64(q.query_start_time_microseconds, 3))", "toString(toDateTime64(fromUnixTimestamp64Micro(${began}), 3))"),
         ("start_us", "toInt64(toUnixTimestamp64Micro(q.query_start_time_microseconds))", began), ("end_us", "toInt64(toUnixTimestamp64Micro(q.event_time_microseconds))", "toInt64(toUnixTimestamp64Micro(now64(6)))"),
@@ -755,7 +762,7 @@ priv fn Autopsy.hidden(mut a: Autopsy, mut s: Session, log: str) -> str needs { 
 /// Finds out which table has which days, so that later queries can leave out the others.
 priv fn Autopsy.look(mut a: Autopsy, mut s: Session) needs { Shell } fails { slaughter.Error } {
     let parts = RunLog { name: "parts", older: false }
-    a.held = try { parts.ask<Held>(mut s, "SELECT hostName() AS host, toFloat64(max(uptime())) AS up, toString(q.table) AS name, toUInt64(toUInt16(min(q.min_date))) AS first, toUInt64(toUInt16(max(q.max_date))) AS last FROM @log AS q WHERE q.database = 'system' AND q.active AND match(q.table, '^(query|metric|asynchronous_metric|processors_profile|part)_log(_[0-9]+)?$') GROUP BY host, name ORDER BY host, name", [])?.rows } catch { e => { if !(e is .Server { .. }) { fail e }; [] } }
+    a.held = try { parts.ask<Held>(mut s, "SELECT ${LOG_HOST} AS host, toFloat64(max(uptime())) AS up, toString(q.table) AS name, toUInt64(toUInt16(min(q.min_date))) AS first, toUInt64(toUInt16(max(q.max_date))) AS last FROM @log AS q WHERE q.database = 'system' AND q.active AND match(q.table, '^(query|metric|asynchronous_metric|processors_profile|part)_log(_[0-9]+)?$') GROUP BY host, name ORDER BY host, name", [])?.rows } catch { e => { if !(e is .Server { .. }) { fail e }; [] } }
     // From one server only, or without the days.
     if !parts.wide() || a.held.any({ x => x.first == 0 }) { a.held = [] }
 }
@@ -787,7 +794,7 @@ pub fn oldest_in(held: Vec<Held>, log: str, host: str) -> (Vec<str>, u64) {
 
 /// Another log, for between two times on the server of the run.
 priv fn Autopsy.open(mut a: Autopsy, mut s: Session, name: str, from: i64, to: i64, host: str) -> RunLog needs { Shell } fails { slaughter.Error } {
-    RunLog { name: name.clone(), step: a.log.step, errors: a.log.errors.clone(), only: tables_with(a.held, name, from, to), hidden: a.hidden(mut s, name)?, others: host == "" || host != a.here.host, pace: a.log.pace.clone() }
+    RunLog { name: name.clone(), step: a.log.step, errors: a.log.errors.clone(), only: tables_with(a.held, name, from, to), hidden: a.hidden(mut s, name)?, others: host == "" || host != a.here.host, lost: a.log.lost.clone(), pace: a.log.pace.clone() }
 }
 
 /// Has `a.log` ready for between two times.
@@ -804,13 +811,37 @@ priv fn Autopsy.seek(mut a: Autopsy, mut s: Session, id: str, from: u64, to: u64
     a.log.body(mut s, a.o, false, "WHERE ${days} AND q.query_id = {autopsy_id:String} ${LAST_RUN}", [pair("autopsy_id", id)])?
 }
 
+/// The servers that answer now, by the names that their logs have. Nothing if that cannot be seen.
+priv fn Autopsy.answering(a: Autopsy, mut s: Session, more: str) -> Vec<Server> needs { Shell } fails { slaughter.Error } {
+    let one = RunLog { name: "one", older: false, step: if a.log.wide() { 0 } else { 1 } }
+    try { one.ask<Server>(mut s, "SELECT ${LOG_HOST} AS host, toFloat64(max(uptime())) AS up FROM @log GROUP BY host ORDER BY host, ${more}", [])?.rows } catch { e => { if !(e is .Server { .. }) { fail e }; [] } }
+}
+
+/// Servers of the cluster whose logs are not in any answer. With skip_unavailable_shards, ClickHouse leaves out a
+/// server that does not answer without a word. And the cluster may not have the server at hand.
+priv fn Autopsy.lost(a: Autopsy, mut s: Session) -> str needs { Shell } fails { slaughter.Error } {
+    if !a.log.wide() { return "" }
+    let count: str = if a.here.skips == 0 { "toUInt64(0)" } else { "toUInt64(ifNull((SELECT count() FROM system.clusters WHERE cluster = 'default'), 0))" }
+    let there: Vec<Lost> = try { s.conn.rows_with<Lost>("SELECT ${count} AS want, count() AS got, countIf(${LOG_HOST} = {autopsy_host:String}) AS mine FROM clusterAllReplicas('default', system.one)", with_param(s.own(), pair("autopsy_host", a.here.host)))? } catch { e => {
+        if !(e is .Server { .. }) { fail e }
+        if !s.conn.ready() { s.reopen()? }
+        return "whether all servers answered: ${why_not(e)}"
+    } }
+    for x in there {
+        if x.mine == 0 { return "the log of this server, ${host_text(a.here.host)}: the cluster 'default' does not have it, and only its servers were asked" }
+        if a.here.skips != 0 && x.got < x.want { return "the log of ${x.want - x.got} of the ${x.want} servers of the cluster 'default', which did not answer" }
+    }
+    ""
+}
+
+priv fn with_param(o: slaughter.Options, p: slaughter.Pair) -> slaughter.Options { let out = o.clone(); out.params.push(p.clone()); out }
+
 /// Finds the oldest entry of each server. The log is in the order of time, so that is quick.
 priv fn Autopsy.reach(mut a: Autopsy, mut s: Session) needs { Shell } fails { slaughter.Error } {
     let more: Vec<str> = []
     for x in a.held { if !a.servers.any({ y => y.host == x.host }) { a.servers.push(Server { host: x.host.clone(), up: x.up }) } }
     if a.servers.len() == 0 {
-        let one = RunLog { name: "one", older: false, step: if a.log.wide() { 0 } else { 1 } }
-        a.servers = try { one.ask<Server>(mut s, "SELECT hostName() AS host, toFloat64(max(uptime())) AS up FROM @log GROUP BY host ORDER BY host LIMIT 20", [])?.rows } catch { e => { if !(e is .Server { .. }) { fail e }; [] } }
+        a.servers = a.answering(mut s, "1 LIMIT 20")?
         if a.servers.len() == 20 { more.push("how far back the log goes on more than 20 servers") }
     }
     let each: Vec<str> = []
@@ -823,11 +854,11 @@ priv fn Autopsy.reach(mut a: Autopsy, mut s: Session) needs { Shell } fails { sl
         if tables.len() > 0 { day = "q.event_date <= toDate(${first})" }
         for x in tables { if !a.log.only.any({ y => y == x }) { a.log.only.push(x.clone()) } }
         params.push(pair("autopsy_host${i}", host))
-        each.push("(SELECT hostName() AS host, toString(q.event_time) AS since, toFloat64(now()) - toFloat64(q.event_time) AS age FROM @log AS q WHERE ${day} AND hostName() = {autopsy_host${i}:String} ORDER BY q.event_date, q.event_time LIMIT 1)")
+        each.push("(SELECT ${LOG_HOST} AS host, toString(toDateTime(q.event_time)) AS since, toFloat64(now()) - toFloat64(q.event_time) AS age FROM @log AS q WHERE ${day} AND ${LOG_HOST} = {autopsy_host${i}:String} ORDER BY q.event_date, q.event_time LIMIT 1)")
     }
     // With merge, a server that has none of the tables is an error.
     if a.log.only.len() > 0 && !a.log.only.any({ y => y == "query_log" }) { a.log.only.push("query_log") }
-    if each.len() == 0 { each.push("SELECT '' AS host, toString(q.event_time) AS since, toFloat64(now()) - toFloat64(q.event_time) AS age FROM @log AS q ORDER BY q.event_date, q.event_time LIMIT 1") }
+    if each.len() == 0 { each.push("SELECT '' AS host, toString(toDateTime(q.event_time)) AS since, toFloat64(now()) - toFloat64(q.event_time) AS age FROM @log AS q ORDER BY q.event_date, q.event_time LIMIT 1") }
     a.oldest = try { a.log.ask<Oldest>(mut s, std.text.join(each, " UNION ALL "), params)? } catch { e => {
         if !(e is .Server { .. }) { fail e }
         Answer { place: a.log.place(), read: false, short: ["how far back the log goes: ${why_not(e)}"] }
@@ -938,7 +969,7 @@ priv fn Autopsy.machine(mut a: Autopsy, mut s: Session, b: Body, mut r: Report) 
         // In the run, from its first full second on, as what is there before may still be that of another query.
         let in_it = "${at} >= ${(from + 1) * 1_000_000} AND ${at} <= ${b.end_us}"
         // Each look has the CPU time since the one before, so the first one only says when to begin.
-        let found = one.sure<Fill>(mut s, "SELECT countIf(${in_it}) AS n, toFloat64(argMinIf(q.CurrentMetric_MemoryTracking, ${at}, ${in_it})) AS first, toFloat64(maxIf(q.CurrentMetric_MemoryTracking, ${in_it})) AS most, toString(argMaxIf(q.event_time, q.CurrentMetric_MemoryTracking, ${in_it})) AS at, count() AS looks, toFloat64(max(q.CurrentMetric_MemoryTracking)) AS near, if(count() < 2, 0, toFloat64(sum(q.ProfileEvent_OSCPUVirtualTimeMicroseconds) - argMin(q.ProfileEvent_OSCPUVirtualTimeMicroseconds, ${at})) / greatest(1, max(${at}) - min(${at}))) AS cores FROM @log AS q WHERE ${ended_in(from, to + 1)} AND q.hostname = {autopsy_host:String}", params, { v => v.len() == 0 || v[0].looks == 0 })?
+        let found = one.sure<Fill>(mut s, "SELECT countIf(${in_it}) AS n, toFloat64(argMinIf(q.CurrentMetric_MemoryTracking, ${at}, ${in_it})) AS first, toFloat64(maxIf(q.CurrentMetric_MemoryTracking, ${in_it})) AS most, toString(argMaxIf(toDateTime(q.event_time), q.CurrentMetric_MemoryTracking, ${in_it})) AS at, count() AS looks, toFloat64(max(q.CurrentMetric_MemoryTracking)) AS near, if(count() < 2, 0, toFloat64(sum(q.ProfileEvent_OSCPUVirtualTimeMicroseconds) - argMin(q.ProfileEvent_OSCPUVirtualTimeMicroseconds, ${at})) / greatest(1, max(${at}) - min(${at}))) AS cores FROM @log AS q WHERE ${ended_in(from, to + 1)} AND q.hostname = {autopsy_host:String}", params, { v => v.len() == 0 || v[0].looks == 0 })?
         let place = r.within(found)
         for x in found.rows {
             if x.looks == 0 { r.gap("how busy the server was and how full its memory: ${place} has nothing from that time") } else { m.fill = .Some(x.clone()) }
@@ -1537,7 +1568,7 @@ priv fn Autopsy.meanwhile(mut a: Autopsy, mut s: Session, b: Body, around: Answe
     // servers can differ more.
     let doubt: i64 = if b.host == a.here.host { 100_000 } else { 1_000_000 }
     let give: str = if b.host == a.here.host { "0.1s" } else { "1s" }
-    let since = "toInt64((toFloat64(now64(6)) - toFloat64(q.elapsed)) * 1000000) <= ${b.end_us + doubt}${if b.host == "" { "" } else { " AND hostName() = {autopsy_host:String}" }}"
+    let since = "toInt64((toFloat64(now64(6)) - toFloat64(q.elapsed)) * 1000000) <= ${b.end_us + doubt}${if b.host == "" { "" } else { " AND ${LOG_HOST} = {autopsy_host:String}" }}"
     let going = a.now<Going>(mut s, "processes", "SELECT toUInt64(count() OVER ()) AS n, toValidUTF8(q.query_id) AS id, toValidUTF8(toString(q.user)) AS user, ${agent_sql(true)} AS agent, toFloat64(q.elapsed) * 1000 AS ms, toFloat64(q.ProfileEvents['OSCPUVirtualTimeMicroseconds']) AS cpu, toFloat64(q.peak_memory_usage) AS memory FROM @log AS q WHERE ${since} AND q.query_id != {autopsy_id:String} AND q.initial_query_id != {autopsy_id:String} AND NOT startsWith(q.initial_query_id, '${AUTOPSY_ID}') ORDER BY memory DESC LIMIT 3", params, b, "queries that ran then and still do", mut r)?
     let still: str = if going.whole() && going.rows.len() == 0 { ", and none that had begun by its end still runs" } else { "" }
     let some: Vec<(str, Other)> = []
@@ -1596,10 +1627,12 @@ priv fn Autopsy.meanwhile(mut a: Autopsy, mut s: Session, b: Body, around: Answe
 
 /// What goes on now on the server of the run.
 priv fn Autopsy.now<T: slaughter.Row + std.Clone>(a: Autopsy, mut s: Session, table: str, sql: str, params: Vec<slaughter.Pair>, b: Body, what: str, mut r: Report) -> Answer<T> needs { Shell } fails { slaughter.Error } {
-    let l = RunLog { name: table.clone(), older: false, others: b.host == "" || b.host != a.here.host, step: if a.log.wide() { 0 } else { 1 }, errors: a.log.errors.clone() }
+    let l = RunLog { name: table.clone(), older: false, others: b.host == "" || b.host != a.here.host, step: if a.log.wide() { 0 } else { 1 }, errors: a.log.errors.clone(), lost: a.log.lost.clone() }
     let bad = ""
     let found: Answer<T> = try { l.ask<T>(mut s, sql, params)? } catch { e => { if !(e is .Server { .. }) { fail e }; bad = why_not(e); Answer { place: l.place(), read: false } } }
     if bad == "" && !l.wide() && b.host != "" && b.host != a.here.host { bad = "they are on another server" }
+    // An empty answer says nothing about a server that did not give one, or that has another name by now.
+    if bad == "" && b.host != "" && !a.answering(mut s, "1")?.any({ x => x.host == b.host }) { bad = "${host_text(b.host)} is not among the servers that answer now" }
     if bad != "" { found = Answer { place: l.place(), read: false, short: ["${what}: ${bad}"] } }
     let _ = r.within(found)
     found
@@ -1679,7 +1712,7 @@ pub fn run_autopsy(mut s: Session, asked: str, move o: TopOptions, short: bool) 
     let look = o.look
     let r = Report { width: look.width, color: look.color, short }
     s.careful()?
-    let here = s.conn.rows_with<Here>("SELECT toString(today()) AS day, toUInt64(toUInt16(today())) AS days, timezone() AS zone, hostName() AS host, toUInt8(ifNull((SELECT count() FROM system.columns WHERE database = 'system' AND table = 'query_log' AND name = 'clickhouse_version'), 0) > 0) AS version_known", s.own())?
+    let here = s.conn.rows_with<Here>("SELECT toString(today()) AS day, toUInt64(toUInt16(today())) AS days, timezone() AS zone, ${LOG_HOST} AS host, toUInt8(getSetting('skip_unavailable_shards')) AS skips, toUInt8(ifNull((SELECT count() FROM system.columns WHERE database = 'system' AND table = 'query_log' AND name = 'clickhouse_version'), 0) > 0) AS version_known", s.own())?
     if here.len() != 1 { fail .Protocol("the server does not say what day it is") }
     let a = Autopsy { o: move o, here: here[0].clone() }
     a.log.here = a.here.host.clone()
@@ -1697,7 +1730,7 @@ pub fn run_autopsy(mut s: Session, asked: str, move o: TopOptions, short: bool) 
         if is_limit(e) { today.push("the query log of today: ${error_name(e)}") } else { blind = why_not(e) }
         Answer { place: a.log.place(), read: false, short: today.clone() }
     } }
-    if blind == "" { a.reach(mut s)?; a.log.hidden = a.hidden(mut s, "query_log")?; if a.log.hidden != "" { log.short.push(a.log.hidden.clone()); a.oldest.short.push(a.log.hidden.clone()) } }
+    if blind == "" { a.log.lost = a.lost(mut s)?; a.reach(mut s)?; a.log.hidden = a.hidden(mut s, "query_log")?; if a.log.lost != "" { log.short.push(a.log.lost.clone()) }; if a.log.hidden != "" { log.short.push(a.log.hidden.clone()); a.oldest.short.push(a.log.hidden.clone()) } }
     // It may be too new for the log, or still at it.
     let now: Answer<Body> = if log.rows.len() == 0 || log.rows[0].state == 1 { a.running(mut s, asked, mut r)? } else { Answer { place: "system.processes" } }
     if log.rows.len() == 0 && now.rows.len() == 0 {
