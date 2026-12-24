@@ -1,0 +1,218 @@
+namespace terminal_client
+
+priv fn server_error(code: u32, message: str) -> slaughter.Error { slaughter.Error.Server { code, name: "DB::Exception", message: message.clone() } }
+priv fn stage_of(name: str, us: f64, rows: f64) -> Stage { Stage { step: "", about: "", name: name.clone(), us, rows_in: rows, rows_out: 0.0, bytes_in: 0.0, bytes_out: 0.0 } }
+priv fn said_of(node: str) -> str { let c = chosen_in("[{\"Plan\": {\"Node Type\": \"Limit\", \"Plans\": [{${node}}]}}]") ?? []; if c.len() == 1 { c[0].text() } else { "?" } }
+priv fn cut_text(x: str) -> str { match bare_query(x) { .Some((sql, set)) => "${sql}|${set}", .None => "none" } }
+
+test "a query with work to do before it is planned" {
+    for x in [
+        "SELECT 1 WHERE a = (SELECT max(b) FROM t)", "SELECT (SELECT 1)", "SELECT a FROM t WHERE a IN (SELECT b FROM u)", "SELECT a FROM t WHERE a IN u", "SELECT a FROM t WHERE a NOT IN (shop.u)",
+        "SELECT a FROM t WHERE a GLOBAL IN (SELECT 1)", "SELECT a FROM t WHERE in(a, (SELECT 1))", "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u)", "WITH (SELECT max(a) FROM t) AS m SELECT m",
+        "WITH u AS (SELECT 1) SELECT a FROM t WHERE a IN u", "SELECT a FROM t WHERE a = ((SELECT 1))", "SELECT 'not closed", "SELECT a FROM t WHERE a in (`u`)",
+    ] { assert runs_early(x) }
+    for x in [
+        "SELECT a FROM t WHERE a = 1", "SELECT a FROM (SELECT a FROM t)", "SELECT a FROM t JOIN (SELECT b FROM u) AS u ON a = b", "SELECT a FROM t WHERE a IN (1, 2) AND b IN ('SELECT', 'x')",
+        "SELECT a FROM t WHERE a IN [1, 2]", "WITH u AS (SELECT 1 AS a) SELECT a FROM u", "SELECT 1 UNION ALL (SELECT 2)", "SELECT '(SELECT 1)' -- (SELECT 2)", "SELECT max(a) FROM t WHERE a IN (1, NULL)",
+    ] { assert !runs_early(x) }
+}
+
+test "the end of a query that says how to send it goes" {
+    assert cut_text("SELECT 1") == "SELECT 1|false" && cut_text("SELECT 1 FORMAT JSON;") == "SELECT 1|false"
+    assert cut_text("SELECT 1 SETTINGS a = 1, b = 2 FORMAT Null") == "SELECT 1|true" && cut_text("SELECT 1 FORMAT Null SETTINGS a = 1") == "SELECT 1|true"
+    assert cut_text("SELECT 1 INTO OUTFILE 'x' FORMAT CSV") == "SELECT 1|false"
+    // These are names or a text.
+    assert cut_text("SELECT format, settings FROM t") == "SELECT format, settings FROM t|false" && cut_text("SELECT 'SETTINGS a = 1'") == "SELECT 'SETTINGS a = 1'|false"
+    assert cut_text("SELECT a FROM (SELECT 1 AS a SETTINGS b = 1)") == "SELECT a FROM (SELECT 1 AS a SETTINGS b = 1)|false"
+    assert cut_text("SELECT 1 SETTINGS a = 1 UNION ALL SELECT 2") == "none"
+}
+
+test "conditions lose their values and nothing else" {
+    assert bare_condition("(user_id in [7, 7])") == "(user_id in [?, ?])"
+    assert bare_condition("(day in [20000, +Inf))") == "(day in [?, +Inf))" && bare_condition("(day in (-Inf, 20000])") == "(day in (-Inf, ?])"
+    assert bare_condition("(name in ['a, b]', 'c'])") == "(name in [?, ?])" && bare_condition("(name in 12-element set)") == "(name in 12-element set)"
+    assert bare_condition("and((a in [1, 1]), (b in ['x', 'y']))") == "and((a in [?, ?]), (b in [?, ?]))"
+}
+
+test "what EXPLAIN says of each table" {
+    let json = "[{\"Plan\": {\"Node Type\": \"Expression\", \"Plans\": [{\"Node Type\": \"ReadFromMergeTree\", \"Description\": \"shop.t\", \"Indexes\": [{\"Type\": \"PrimaryKey\", \"Keys\": [\"a\", \"b\"], \"Condition\": \"(a in [7, 7])\", \"Initial Parts\": 5, \"Selected Parts\": 2, \"Initial Granules\": 90, \"Selected Granules\": 3}, {\"Type\": \"Skip\", \"Name\": \"i\", \"Description\": \"minmax GRANULARITY 1\", \"Initial Parts\": 2, \"Selected Parts\": 1, \"Initial Granules\": 3, \"Selected Granules\": 1}]}, {\"Node Type\": \"ReadFromRemote\"}]}}]"
+    let list = chosen_in(json) ?? []
+    assert list.len() == 2 && list[0].what == "shop.t" && list[1].what == "ReadFromRemote" && list[1].text() == "EXPLAIN says nothing about its indexes"
+    assert list[0].indexes[0].line(false) == "primary key (a, b): 3 of 90 granules in 2 of 5 parts, where (a in [?, ?])"
+    assert list[0].indexes[0].line(true).ends_with("where (a in [7, 7])")
+    assert list[0].indexes[1].line(false) == "index i (minmax GRANULARITY 1): 1 of 3 granules in 1 of 2 parts"
+    assert Index { condition: "true", ..list[0].indexes[0].clone() }.line(false) == "primary key not used: 3 of 90 granules in 2 of 5 parts"
+    assert chosen_in("not json") is .None && chosen_in("[]") is .None && chosen_in("[{\"Plan\": {}}]") is .None
+    // What nobody knows is not the same as no table.
+    assert said_of("\"Node Type\": \"ReadFromSystemOne\"") == "" && said_of("\"Node Type\": \"ReadNothing\"") == ""
+    assert said_of("\"Node Type\": \"ReadFromPreparedSource\", \"Description\": \"Optimized trivial count\"").starts_with("the answer is known") && said_of("\"Node Type\": \"ReadFromPreparedSource\"").starts_with("EXPLAIN says nothing")
+    assert said_of("\"Node Type\": \"SomethingNew\"").contains("is not known") && said_of("\"No Type\": 1") == "?"
+}
+
+test "the keys of tables and indexes lose their values" {
+    assert bare_key("concat(k, 'secret'), `od d`, toStartOfInterval(at, toIntervalHour(6))") == "concat(k, ?), `od d`, toStartOfInterval(at, toIntervalHour(?))"
+    let x = Index { kind: "Skip", name: "i", about: "bloom_filter(0.01) GRANULARITY 4", keys: [], condition: "", parts: 1, of_parts: 1, marks: 1, of_marks: 1 }
+    assert x.line(false).contains("(bloom_filter(0.01) GRANULARITY 4)")
+    let y = Index { about: "text(tokenizer = ngrams(3), preprocessor = replaceAll(k, 'secret', ''))", ..x.clone() }
+    assert y.line(true).contains("secret") && !y.line(false).contains("secret")
+    let z = Index { kind: "PrimaryKey", keys: ["concat(k, 'secret')"], ..x.clone() }
+    assert z.line(true).contains("secret") && z.line(false).contains("(concat(k, ?))")
+}
+
+test "only what is known to do no work goes to EXPLAIN" {
+    for x in [
+        "SELECT a, count(), sumIf(b, c > 1), quantileExact(0.9)(d) FROM t WHERE toDate(at) >= today() - 7 AND a IN (1, 2) GROUP BY a", "WITH u AS (SELECT 1 AS a) SELECT toUInt64OrNull(a) FROM u",
+        "SELECT arrayMap(x -> x + 1, a), arraySum(b), arraySort((x, y) -> y, a, b) FROM t", "SELECT CAST(a AS Decimal(18, 2)), b::DateTime64(3), INTERVAL (1) DAY FROM t", "SELECT uniqArrayIf(a, b), groupArrayMerge(c), argMaxOrNull(a, b) FROM t",
+        "SELECT row_number() OVER (PARTITION BY a ORDER BY b) FROM t AS sleep WHERE a = 'sleep(3)'", "SELECT extract(DAY FROM at) FROM (SELECT at FROM t)", "SELECT a FROM t WHERE a IS NOT DISTINCT FROM 5",
+        "SELECT DISTINCT data FROM shop.events PREWHERE (user_id = _CAST(7, 'UInt64')) AND (at > toDateTime32('2026-01-01 00:00:00'))",
+    ] { assert plan_risk(x) == "" }
+    for x in [
+        "SELECT sleep(3)", "SELECT SLEEP (3)", "SELECT `sleep`(3)", "SELECT \"sleep\"(3)", "SELECT arrayMap(sleep, [3])", "SELECT arrayMap((sleep), [3])", "SELECT a.* APPLY(sleep) FROM t AS a", "WITH x -> sleep(x) AS f SELECT f(3)",
+        "SELECT * FROM url('http://x', CSV)", "SELECT * FROM t, remote('x', y)", "SELECT 1 FROM t JOIN s3('x') USING a", "SELECT * FROM cluster('c', t)", "SELECT * FROM numbers(5)", "SELECT * FROM format(CSV, '1')",
+        "SELECT dictGet('d', 'a', 1)", "SELECT dictGetOrDefault('d', 'a', 1, 2)", "SELECT joinGet('j', 'a', 1)", "SELECT file('x')", "SELECT hasColumnInTable('x', 'y', 't', 'c')", "SELECT someoneMade(1)", "SELECT throwIf(1)",
+        "SELECT length(range(100000000))", "SELECT repeat('x', 1000000000)", "SELECT arrayReduce('sum', [1])", "SELECT getSetting('x')",
+        "SELECT a FROM (SELECT a FROM t SETTINGS max_execution_time = 0)", "SELECT a FROM t WHERE b = {b:String}",
+        "SELECT extract(DAY FROM (SELECT max(a) FROM t))", "SELECT substring('abc' FROM (SELECT 2))", "SELECT 1 IS DISTINCT FROM (SELECT max(a) FROM t)", "SELECT a FROM t ARRAY JOIN (SELECT [1]) AS x", "SELECT trim(BOTH 'x' FROM ((SELECT 'x')))",
+    ] { assert plan_risk(x) != "" }
+}
+
+test "all of a log, then less and less of it" {
+    let l = RunLog { name: "query_log" }
+    assert l.sources() == ["clusterAllReplicas('default', merge('system', '^query_log(_[0-9]+)?$'))", "clusterAllReplicas('default', system.query_log)", "merge('system', '^query_log(_[0-9]+)?$')", "system.query_log"]
+    assert l.wide() && l.whole()
+    l.step = 1
+    assert l.wide() && !l.whole()
+    l.step = 2
+    assert !l.wide() && l.whole()
+    l.step = 3
+    assert !l.wide() && !l.whole()
+}
+
+test "an error is only its name, and may be a column that is not there" {
+    assert error_name(server_error(159, "Timeout (SWORDFISH)")) == "TIMEOUT_EXCEEDED" && error_name(server_error(395, "x: (SWORDFISH)")) == "error 395"
+    assert lacking(server_error(47, "DB::Exception: Identifier 'q.views' cannot be resolved from table with name q")) == "views"
+    assert lacking(server_error(47, "something else")) == "" && lacking(server_error(60, "Identifier 'q.views' cannot")) == ""
+    let o = TopOptions { every_ns: 0, values: false, text: true, once: true, look: Look { tty: true, color: false, width: 0 } }
+    let sql = body_sql(o, false, ["views", "query_cache_usage", "thread_ids"])
+    assert !sql.contains("q.views") && sql.contains("CAST([], 'Array(String)') AS views") && sql.contains("'' AS cached") && sql.contains("toUInt64(0) AS threads") && sql.contains("q.query_kind")
+}
+
+test "steps worth showing" {
+    let list: Vec<Stage> = [stage_of("A", 9000.0, 1.0), stage_of("B", 8000.0, 1.0), stage_of("C", 7000.0, 1.0), stage_of("D", 6000.0, 1.0), stage_of("E", 500.0, 1.0), stage_of("F", 400.0, 1.0), stage_of("FillingRightJoinSide", 300.0, 5.0), stage_of("AggregatingTransform", 200.0, 0.0)]
+    let names: Vec<str> = main_stages(folded(list, [])).map({ x => x.first.name.clone() })
+    assert names == ["A", "B", "C", "D", "FillingRightJoinSide"]
+}
+
+priv fn step_of(step: str, name: str, about: str, us: f64, rows: f64, id: u64, next: u64) -> Stage { Stage { step: step.clone(), about: about.clone(), name: name.clone(), us, rows_in: rows, rows_out: 0.0, bytes_in: 1024.0, bytes_out: 0.0, ids: [id], next: [next] } }
+
+test "steps that do the same are one, with the tables that their rows come from" {
+    // Two reads of u and one of t go into joins, and those into one more step.
+    let list: Vec<Stage> = [
+        step_of("ReadFromMergeTree", "Read(pool: x)", "shop.t", 9000.0, 0.0, 1, 7), step_of("Join", "FillingRightJoinSide", "", 5000.0, 50.0, 4, 7), step_of("Join", "FillingRightJoinSide", "", 6000.0, 50.0, 5, 7),
+        step_of("ReadFromMergeTree", "Read(pool: x)", "shop.u", 1000.0, 0.0, 2, 4), step_of("ReadFromMergeTree", "Read(pool: x)", "shop.u", 1000.0, 0.0, 3, 5), step_of("Join", "JoiningTransform", "secret", 100.0, 7.0, 7, 99), step_of("ReadFromMergeTree", "Read", "secret", 1.0, 0.0, 8, 7),
+    ]
+    let lines: Vec<str> = folded(list, ["shop.t", "shop.u"]).map({ x => x.line() })
+    assert lines[0] == "Join, FillingRightJoinSide of shop.u ×2: 11ms, 50 rows in each (1.0 KiB)"
+    assert lines[1] == "ReadFromMergeTree, Read of shop.t: 9ms" && lines[2] == "ReadFromMergeTree, Read of shop.u ×2: 2ms"
+    assert lines[3].starts_with("Join, JoiningTransform of shop.t, shop.u: ") && !lines.any({ x => x.contains("secret") })
+    // With other numbers of rows it is their sum.
+    let other: Vec<Stage> = [step_of("Join", "J", "", 1000.0, 50.0, 1, 9), step_of("Join", "J", "", 1000.0, 50.0, 2, 9), step_of("Join", "J", "", 1000.0, 20.0, 3, 9)]
+    assert folded(other, [])[0].line() == "Join, J ×3: 3ms, 120 rows in (3.0 KiB)"
+}
+
+test "only the tables that have the days" {
+    let held: Vec<Held> = [Held { host: "a", up: 1.0, name: "query_log", first: 100, last: 101 }, Held { host: "a", up: 1.0, name: "query_log_1", first: 80, last: 100 }, Held { host: "b", up: 1.0, name: "query_log_1", first: 60, last: 70 }, Held { host: "a", up: 1.0, name: "query_log_2", first: 50, last: 80 }, Held { host: "a", up: 1.0, name: "part_log_1", first: 1, last: 101 }]
+    assert tables_with(held, "query_log", 100 * ONE_DAY, 101 * ONE_DAY) == ["query_log", "query_log_1"]
+    assert tables_with(held, "query_log", 90 * ONE_DAY, 91 * ONE_DAY) == ["query_log", "query_log_1"]
+    assert tables_with(held, "query_log", 55 * ONE_DAY, 56 * ONE_DAY) == ["query_log", "query_log_2"]
+    // A log that nothing is known of has to be asked as a whole.
+    assert tables_with(held, "metric_log", 0, ONE_DAY) == []
+    assert RunLog { name: "query_log", only: ["query_log"] }.sources()[0] == "clusterAllReplicas('default', system.query_log)"
+    assert RunLog { name: "query_log", only: ["query_log", "query_log_1"] }.sources()[0] == "clusterAllReplicas('default', merge('system', '^(query_log|query_log_1)$'))"
+}
+
+test "what a view reads" {
+    assert reads_of("SELECT * FROM shop.users FINAL WHERE x = 1") == ["shop.users FINAL"]
+    assert reads_of("WITH u AS (SELECT 1 FROM shop.`a b` AS x FINAL) SELECT * FROM u LEFT JOIN shop.t AS t ON u.a = t.a ARRAY JOIN t.list AS l") == ["shop.`a b` FINAL", "shop.t"]
+    assert reads_of("SELECT 1 FROM shop.a, shop.b AS b FINAL WHERE 'FROM shop.c' = '' AND x IN (SELECT y FROM numbers(3))") == ["shop.a", "shop.b FINAL"]
+}
+
+test "names of servers, and labels that fill their column" {
+    assert host_text("c-x-server-86abbyt-0.c-x-server-headless.ns-x.svc.cluster.local") == "c-x-server-86abbyt-0" && host_text("127.0.0.1") == "127.0.0.1" && host_text("home") == "home"
+    let r = Report { width: 0, color: false, short: false }
+    r.line("Projection", "default", "")
+    assert r.out[0] == "  Projection default"
+}
+
+/// The days are of December 2026, or of November if less than 1.
+priv fn day_of(d: i64) -> u64 { (20788 + d).to_u64() }
+priv fn held_of(host: str, log: str, list: Vec<(str, i64, i64)>) -> Vec<Held> { list.map({ x => Held { host: host.clone(), up: 1.0, name: "${log}${x.0}", first: day_of(x.1), last: day_of(x.2) } }) }
+
+priv fn real_layout(log: str) -> Vec<Held> {
+    // As it is on a real service. Two tables with the same days come from two machines before this one.
+    let held = held_of("a", log, [("_10", -13, -7), ("_11", -13, -7), ("_9", -7, -7), ("_8", -7, 3), ("_6", 3, 8), ("_7", 3, 8), ("_4", 8, 10), ("_5", 8, 10), ("_3", 10, 11), ("_2", 15, 21), ("_1", 21, 23), ("", 23, 24)])
+    for x in held_of("b", log, [("_9", -7, -7), ("_8", -7, 3), ("_7", 10, 11), ("_6", 11, 15), ("_5", 11, 15), ("_3", 15, 15), ("_4", 15, 15), ("_2", 15, 21), ("_1", 21, 23), ("", 23, 24)]) { held.push(x.clone()) }
+    held
+}
+
+test "each server numbers its tables in its own way" {
+    for log in ["query_log", "processors_profile_log", "metric_log", "asynchronous_metric_log", "part_log"] {
+        let held = real_layout(log)
+        // Another log and another order change nothing.
+        for x in held_of("a", "text_log", [("_4", 1, 1), ("", 1, 1)]) { held.push(x.clone()) }
+        for x in held { if x.name.starts_with(log) { for day in x.first..x.last + 1 { for hour in [0i64, 11, 23] {
+            let at = day.to_i64() * ONE_DAY + hour * 3600
+            let names = tables_with(held, log, at - 5, at + 60)
+            // Whatever server has a table with this day, it is one of them, and so is the one written to now.
+            assert names.any({ y => y == x.name }) && names.any({ y => y == log }) && !names.any({ y => y.starts_with("text_log") })
+        } } } }
+        // The run of the 9th: 4 and 5 of a, even though those of b have other days, and not all there is.
+        let at = day_of(9).to_i64() * ONE_DAY + 36_000
+        let names = tables_with(held, log, at, at + 60)
+        for x in ["", "_4", "_5"] { assert names.any({ y => y == "${log}${x}" }) }
+        assert !names.any({ y => y == "${log}_2" || y == "${log}_9" || y == "${log}_10" })
+        // Both of those that begin on its first day, as either can have the oldest entry.
+        assert oldest_in(held, log, "a") == (["${log}_10", "${log}_11"], day_of(-13)) && oldest_in(held, log, "b") == (["${log}_9", "${log}_8"], day_of(-7)) && oldest_in(held, log, "c").0.len() == 0
+    }
+}
+
+test "tables that say too little of their days" {
+    // Only one table, and its newest rows are not stored yet.
+    let one = held_of("a", "query_log", [("", 1, 2)])
+    assert tables_with(one, "query_log", day_of(9).to_i64() * ONE_DAY, day_of(9).to_i64() * ONE_DAY + 60) == ["query_log"]
+    // One of the servers has only just begun and stored nothing.
+    let held = held_of("a", "query_log", [("_1", 1, 8), ("", 8, 9)])
+    assert tables_with(held, "query_log", day_of(5).to_i64() * ONE_DAY, day_of(5).to_i64() * ONE_DAY) == ["query_log", "query_log_1"]
+    // Nothing is known, or not even of the one that is written to: all of them.
+    assert tables_with([], "query_log", 0, 1) == [] && tables_with(held_of("a", "query_log", [("_1", 1, 8)]), "query_log", 0, 1) == []
+}
+
+test "the names of tables in the log" {
+    assert name_parts("shop.visits") == ("shop", "visits") && name_parts("shop.`a.b`") == ("shop", "a.b")
+    assert name_parts("`odd db`.`a.b\\`c`") == ("odd db", "a.b`c") && name_parts("`x\\\\`.t") == ("x\\", "t") && name_parts("alone") == ("", "alone")
+}
+
+test "when a run is in the logs" {
+    // Its client took 70 seconds to fetch a result that was ready at once, and only then its steps were written.
+    assert written_by(1_000_000_000, 1_000_073_000, 70_068.0) == 1130
+    assert written_by(1_000_000_000, 1_005_000_000, 5_000.0) == 1065
+}
+
+test "a lower limit is never cut to none" {
+    assert stricter(5.0, 0.8) == 0.8 && stricter(5.0, 0.0) == 5.0 && stricter(5.0, 60.0) == 5.0 && stricter(1.0e6, 1.0) == 1.0
+    // As it goes to the server.
+    assert "${stricter(5.0, 0.8)}" == "0.8"
+}
+
+test "nothing found, or not all of it looked at" {
+    let log: Answer<Body> = Answer { place: "the query log" }
+    let oldest: Answer<Oldest> = Answer { place: "the query log", rows: [Oldest { host: "a", since: "2026-01-01 00:00:00", age: 864_000.0 }] }
+    assert not_found(log, "x", oldest, []).starts_with("the query log has no query x. It goes back to 2026-01-01 00:00:00 (10d00h ago) on a. There can be gaps")
+    let some = short_of(log, ["the query log of 1 day ago: TOO_MANY_ROWS"])
+    assert !some.whole() && some.within() == "the part of the query log that could be read"
+    let said = not_found(some, "x", oldest, ["whether it still runs: TOO_MANY_ROWS"])
+    assert said.starts_with("the part of the query log that could be read has no query x, and it may be in the rest. Not searched: the query log of 1 day ago: TOO_MANY_ROWS.")
+    assert said.contains("\nNot checked: whether it still runs")
+    let none: Answer<Body> = Answer { place: "the query log", read: false, short: ["the query log of today: TOO_MANY_ROWS"] }
+    assert !none.whole() && not_found(none, "x", oldest, []).starts_with("cannot tell if the query log has the query x, as none of it could be searched: ")
+}

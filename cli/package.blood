@@ -1,7 +1,7 @@
 /// `slaughter`, the ClickHouse client for the terminal. Not part of the library.
 Package {
     name: "terminal_client"
-    version: "0.7.0"
+    version: "0.8.0"
     entry: "terminal_client.main"
     caps: [.Net, .Clock, .Random, .Fs, .Env, .Stdio, .Tty, .Process]
     deps: [

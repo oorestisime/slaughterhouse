@@ -44,7 +44,7 @@ jobs:
         run: |
           sed -i 's/, toolchain: "[^"]*"//' workspace.blood && blood pkg update
       - run: blood --version && blood pkg fetch && blood check
-      - run: perl -pi -e 's/<log_queries>0/<log_queries>1/' scripts/server.xml && scripts/server.sh start
+      - run: perl -pi -e 's/<log_queries>0/<log_queries>1/; s/<!--CI|CI-->//g' scripts/server.xml && scripts/server.sh start
       - run: blood test
       - run: scripts/build.sh && g++ -O2 bench/tape.cc -o bin/tape -lpthread
       - name: Build the file of the release
@@ -68,6 +68,8 @@ jobs:
       - run: python3 scripts/cli-schema.py 19000
       - run: python3 scripts/cli-diff.py 19000
       - run: python3 scripts/cli-trouble.py 19000
+      - run: python3 scripts/cli-drain.py 19000
+      - run: python3 scripts/cli-autopsy.py 19000
       - run: python3 scripts/cli-compact.py 19000
       - run: python3 scripts/cli-labels.py 19000 18123
       - run: bin/slaughter --port 19000 top --once

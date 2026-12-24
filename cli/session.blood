@@ -27,7 +27,36 @@ pub linear struct Session {
     guard: Guard = Guard {},
     /// The user's own `readonly` in ClickHouse. Known only if there is a guard.
     level: u64 = 0,
+    /// What `own` sends along, once `careful` has found out what the server takes.
+    calm: Calm = Calm {},
 }
+
+/// The limits for what this client asks for itself, such as in `drain`: nobody would look for the cause of a slow
+/// server there. The largest query known took 500 MiB, and 20 seconds on a small server with cold storage.
+priv const CALM_SECONDS: f64 = 60.0
+priv const CALM_MEMORY: f64 = 1.0e9
+/// With these at `break`, a limit cuts an answer short without a word, and it looks like a whole one.
+priv const OVERFLOW_MODES: [str; 10] = ["timeout_overflow_mode", "timeout_overflow_mode_leaf", "read_overflow_mode", "read_overflow_mode_leaf", "result_overflow_mode", "group_by_overflow_mode", "sort_overflow_mode", "distinct_overflow_mode", "set_overflow_mode", "join_overflow_mode"]
+
+pub struct Calm {
+    settings: Vec<slaughter.Pair> = [],
+    /// What of `readonly` this client did not set itself.
+    level: u64 = 0,
+    /// The limits that hold with them, or 0 for none.
+    seconds: f64 = 0.0, memory: f64 = 0.0, bytes: f64 = 0.0,
+    /// Settings that can cut an answer short and that this user may not change.
+    cuts: Vec<str> = [],
+    /// Why nobody knows what holds, if finding that out failed. Then there are no limits on time and memory from here,
+    /// as they could be looser than what the user has.
+    unknown: str = "",
+}
+
+@derive(slaughter.Row)
+priv struct InForce { level: u64, seconds: f64, memory: f64, bytes: f64, modes: Vec<str> }
+
+/// The name of a server as the `hostname` column of its logs has it, in SQL. `hostName()` can be only the first part
+/// of that: `box` and not `box.example.com`.
+pub const LOG_HOST: str = "toString(FQDN())"
 
 /// Every setting this client knows to hold for `sql`; later ones win.
 pub fn Session.effective(s: Session, sql: str) -> Vec<(str, str)> {
@@ -113,7 +142,65 @@ pub const TOP_ID: str = "slaughter-top-"
 /// The options for a query of `top` itself.
 pub fn Session.own(mut s: Session) -> slaughter.Options {
     s.asked += 1
-    s.options("${s.run}-${s.asked}")
+    let o = s.options("${s.run}-${s.asked}")
+    for p in s.calm.settings { o.settings.push(p.clone()) }
+    o
+}
+
+/// Has `own` send limits on time and memory and `readonly = 1` from now on. A stricter limit of the connection or the
+/// user stays, and what the server refuses is left out, as some users may change no settings. Users with
+/// `readonly = 2` keep that, as nobody can change it.
+pub fn Session.careful(mut s: Session) needs { slaughter.Dial } fails { slaughter.Error } {
+    s.calm = Calm {}
+    let modes: Vec<str> = []
+    for m in OVERFLOW_MODES { modes.push("toString(getSetting('${m}'))") }
+    let why = ""
+    let found: Vec<InForce> = try { s.conn.rows_with<InForce>("SELECT toUInt64(getSetting('readonly')) AS level, toFloat64(getSetting('max_execution_time')) AS seconds, toFloat64(getSetting('max_memory_usage')) AS memory, toFloat64(getSetting('max_bytes_to_read')) AS bytes, [${std.text.join(modes, ", ")}] AS modes", s.own())? } catch { e => { match e { .Server { name, .. } => why = visible(name, false), _ => fail e }; [] } }
+    if !s.conn.ready() { s.reopen()? }
+    if found.len() != 1 {
+        // These two can only make it stricter, whatever holds.
+        let c = Calm { unknown: if why == "" { "no answer" } else { why } }
+        for m in OVERFLOW_MODES { let one = slaughter.Pair { name: m.clone(), value: "throw" }; if s.takes([one.clone()])? { c.settings.push(one) } else { c.cuts.push("an unknown ${m}") } }
+        let read = slaughter.Pair { name: "readonly", value: "1" }
+        if s.takes([read.clone()])? { c.settings.push(read) }
+        s.calm = move c
+        return
+    }
+    let now = found[0].clone()
+    // The connection may send it too, and it holds only once all of the settings are there.
+    let level: u64 = if s.guard.read_only { s.level } else if s.effective("").any({ x => x.0 == "readonly" }) { 0 } else { now.level }
+    let c = Calm { level, seconds: now.seconds, memory: now.memory, bytes: now.bytes }
+    let want: Vec<slaughter.Pair> = []
+    for i in 0..now.modes.len() { if now.modes[i] != "throw" { c.cuts.push("${OVERFLOW_MODES[i]} = ${now.modes[i]}"); want.push(slaughter.Pair { name: OVERFLOW_MODES[i], value: "throw" }) } }
+    if now.seconds == 0.0 || now.seconds > CALM_SECONDS { want.push(slaughter.Pair { name: "max_execution_time", value: "${CALM_SECONDS.to_u64()}" }) }
+    if now.memory == 0.0 || now.memory > CALM_MEMORY { want.push(slaughter.Pair { name: "max_memory_usage", value: "${CALM_MEMORY.to_u64()}" }) }
+    if now.level == 0 { want.push(slaughter.Pair { name: "readonly", value: "1" }) }
+    // With readonly = 1 the server takes none, and every refusal goes into its log.
+    if level != 1 && want.len() > 0 {
+        if s.takes(want)? { c.settings = want.clone() } else { for w in want { if s.takes([w.clone()])? { c.settings.push(w.clone()) } } }
+    }
+    for w in c.settings {
+        if w.name == "max_execution_time" { c.seconds = CALM_SECONDS } else if w.name == "max_memory_usage" { c.memory = CALM_MEMORY } else { c.cuts = c.cuts.filter({ x => !x.starts_with("${w.name} = ") }) }
+    }
+    s.calm = move c
+}
+
+/// Whether the server lets this user send these settings.
+priv fn Session.takes(mut s: Session, list: Vec<slaughter.Pair>) -> bool needs { slaughter.Dial } fails { slaughter.Error } {
+    let o = s.own()
+    for p in list { o.settings.push(p.clone()) }
+    let bad: Option<slaughter.Error> = try { let _ = s.conn.rows_with<Count>("SELECT toUInt64(1) AS n", o)?; .None } catch { e => .Some(e) }
+    if !s.conn.ready() { s.reopen()? }
+    let .Some(e) = move bad else { return true }
+    // UNKNOWN_SETTING, READONLY and SETTING_CONSTRAINT_VIOLATION. Another error says nothing about the settings.
+    match e { .Server { code, .. } => code != 115 && code != 164 && code != 452, _ => fail e }
+}
+
+/// `slaughter stops its own queries after 60s`, if that is what stopped one of them.
+pub fn Session.calm_limit(s: Session, e: slaughter.Error) -> str {
+    let (code, message): (u32, str) = match e { .Server { code, message, .. } => (code, message.clone()), _ => return "" }
+    let (setting, how): (str, str) = if code == 159 { ("max_execution_time", "after ${CALM_SECONDS.to_u64()}s") } else if code == 241 && (message.contains("Query memory limit") || message.contains("(for query)")) { ("max_memory_usage", "at ${size_text(CALM_MEMORY)}") } else { return "" }
+    if s.calm.settings.any({ p => p.name == setting }) { "slaughter stops its own queries ${how}" } else { "" }
 }
 
 pub fn Session.options(s: Session, id: str) -> slaughter.Options {

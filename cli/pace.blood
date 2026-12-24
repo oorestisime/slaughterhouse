@@ -1,0 +1,12 @@
+namespace terminal_client
+
+/// Says on stderr what it is doing, once it has taken more than two seconds.
+pub struct Pace { on: bool, since: u64, drawn: bool = false }
+
+pub fn Pace.draw(mut p: Pace, what: str, done: f64) needs { std.sys.Clock, std.sys.Stdio } {
+    if !p.on || std.sys.Clock.now() - p.since < 2_000_000_000 { return }
+    p.drawn = true
+    std.sys.Stdio.write_err_bytes("\r\x1b[K${paint("Reading ${what}${if done > 0.0 { ", ${percent_text(done)}" } else { "" }}", DIM, true)}") ?? ()
+}
+
+pub fn Pace.clear(mut p: Pace) needs { std.sys.Stdio } { if p.drawn { p.drawn = false; std.sys.Stdio.write_err_bytes("\r\x1b[K") ?? () } }

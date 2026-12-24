@@ -214,6 +214,45 @@ A [skill](skill/slaughter/SKILL.md) teaches it the rest. For Claude Code:
 mkdir -p ~/.claude/skills && cp -r cli/skill/slaughter ~/.claude/skills/
 ```
 
+## Why was that query slow?
+
+`slaughter autopsy QUERY_ID` puts what ClickHouse knows about one run on a page: why it was slow, took so much memory or failed is for you, or your AI agent, to conclude. It prints facts, not advice.
+
+```
+$ slaughter prod autopsy 7c1e0a52-9d0e-4c57-8b1d-6f1a2b3c4d5e
+QUERY 7c1e0a52-9d0e-4c57-8b1d-6f1a2b3c4d5e
+  Ended      finished
+  Took       3.4s, with 2.1s of CPU time, so 0.60 CPUs on average
+  Memory     6.2 MiB at its peak; its own limit was 9.3 GiB (max_memory_usage)
+  Machine    ClickHouse used 2.0 of 2 cores on average during the run; up for 9m10s when it began; 30.4 GiB of RAM
+
+USUAL RUNS
+  Others     212 runs of the same shape in the day before it, none failed
+  Time       this run 3.4s, usually 511ms (median), 95% within 514ms; 0 of 212 took as long or longer
+  Wait CPU   this run waited 11.3s for a CPU, usually <1ms
+
+BIGGEST STEPS
+  Times      are sums over threads and include waiting for a CPU. These are the slowest, and those that keep rows in memory
+    Join, FillingRightJoinSide of shop.users ×3: 4ms, 50.0K rows in each (391 KiB)
+
+MEANWHILE ON home
+  Queries    2 others overlapped it, and none that had begun by its end still runs
+  By user    grafana 2 queries (CPU 4.2s)
+...
+NOT CHECKED
+    queries and merges that ended more than an hour after it
+```
+
+There is more: the tables and their keys, what a view reads, where the time went, how full the server's memory was and the settings. "Usual" is the day before the run, or the 7 days if that has fewer than 50 runs; CPU, waits and data from object storage are from the last 50 of them. What could not be seen is always listed at the end, and "the part of the query log that could be read has no ..." says that some of it could not. That is also so if your user may not read some of the tables of a log: ClickHouse leaves those out without a word.
+
+It looks through the query log of all replicas, also in the tables that ClickHouse set aside when it was upgraded. Values stay hidden without `--values`, as in `top`, and `--agent` makes it shorter. Values in sort keys, partition keys and indexes are hidden too.
+
+It only reads, and never runs the query again. To see which indexes the query uses, it asks for an `EXPLAIN`. ClickHouse can run parts of a query even for that, so it only does this if all of the query is on a list of what does no work then: no subquery like `WHERE id = (SELECT ...)`, no table functions, no dictionaries, only functions that calculate, and only tables that keep their rows themselves. The keys, skip indexes, projections and `ALIAS` columns of those tables may only calculate too. Otherwise it says why it did not. That `EXPLAIN` may take 5 seconds, 500 MB of memory and read 1 MB, or less if you have a stricter limit. One thing can escape it: a row policy like `id = (SELECT ...)`, if your user may not see row policies (`SHOW ROW POLICIES`). ClickHouse runs that subquery, within these limits, or without them if your user has `readonly = 1`, as such a user cannot send any.
+
+What `autopsy`, `drain` and the trouble view of `top` ask the server themselves may take 60 seconds and 1 GB of memory a query, or less if your connection or user has a stricter limit, and is sent with `readonly = 1`. A user with `readonly = 2` keeps that, as ClickHouse lets nobody change it; it cannot write either. A user that may not change these settings asks without them. If `slaughter` cannot find out which limits hold, it sets none on time and memory, says so, and sends no `EXPLAIN`. What hits a limit is listed as not checked.
+
+It works with `GRANT SELECT ON system.query_log`; with `SELECT ON system.*`, `READ ON REMOTE` and `SELECT` on the tables it sees everything.
+
 ## Watch the server
 
 <div align="center"><img src="../docs/recent.png" alt="slaughter top, recent queries: runs per second, errors, times, memory and load for each kind of query." width="860"></div>
@@ -239,10 +278,24 @@ mkdir -p ~/.claude/skills && cp -r cli/skill/slaughter ~/.claude/skills/
 | broken parts | that ClickHouse has set aside |
 | dictionaries and refreshable views | whose last update failed |
 | `Distributed` tables | that cannot send their rows |
+| merges | that failed 3 times in the last hour, or twice after 10 minutes of work, and did not succeed since |
+| materialized views | that fail on every insert, or on 1 in 100 or more; or whose target table is gone |
+| async inserts | that failed without the client being told, as with `wait_for_async_insert = 0`, or where nobody can know if it was |
+
+```
+✗ merge          42m10s  shop.events      failed 31 times in the last hour, the last with MEMORY_LIMIT_EXCEEDED, after 38 min of work
+✗ view            5m02s  shop.daily_mv    fails on every insert, 12 times in the last hour, the last with TYPE_MISMATCH
+✗ view                   shop.totals_mv   its target shop.totals does not exist, so inserts into its source fail
+! async insert   18m40s  shop.clicks      40 of 2100 inserts failed in the last hour, the last with a parsing error, and the client was not told
+```
 
 Enter shows one in full, with what usually helps. `slaughter` never runs that itself. What an error said can hold values, so you see only its name until you press `v`.
 
-It looks every 10 seconds, at the server you are connected to. Tables that the user may not read are named at the end; about tables that ClickHouse hides from this user it cannot know.
+It looks every 10 seconds, at the server you are connected to. Tables that the user may not read are named at the end, and so are logs that the server does not keep. If ClickHouse hides tables from this user, it says that too.
+
+Whether the client was told is in `system.query_log`. A user's settings can keep inserts out of it; then the view says that it is not known.
+
+Except for a missing target, the last three rows come from `system.part_log`, `query_views_log` and `asynchronous_insert_log`, for the last hour. On ClickHouse Cloud each replica has its own, so they are read on all of them if the user has `GRANT READ ON REMOTE`; the top of the view says which it is.
 
 ### Filters
 
@@ -278,7 +331,7 @@ GRANT SELECT ON system.query_log TO watcher;   -- recent queries
 GRANT SELECT ON system.events TO watcher;      -- queries a second
 ```
 
-Trouble needs more: `GRANT SELECT ON system.* TO watcher`, and `GRANT SHOW TABLES, SHOW DICTIONARIES ON *.* TO watcher` for ClickHouse to list the tables of others.
+Trouble needs more: `GRANT SELECT ON system.* TO watcher`, and `GRANT SHOW TABLES, SHOW COLUMNS, SHOW DICTIONARIES ON *.* TO watcher` for ClickHouse to list the tables of others.
 
 <details>
 <summary>Good to know</summary>
@@ -306,3 +359,45 @@ Trouble needs more: `GRANT SELECT ON system.* TO watcher`, and `GRANT SHOW TABLE
 - Tables on a terminal stop after 10,000 rows, and `compact` after 100, except for `EXPLAIN`. Everything else prints all of them.
 
 </details>
+## What the server spends itself on
+
+`slaughter drain` looks back a day, prints one page and ends: which queries, users and tables take the CPU, the memory and the disks.
+
+```console
+$ slaughter prod drain
+db.example.com  ClickHouse 26.8   last 24h
+
+CPU     10% of 4 CPUs, 24.9 CPU-seconds. In the busiest 1% of seconds 73% or more
+        queries 93%, merges and mutations 4%, other work 1%
+Memory  mostly 77.2 MiB, highest reading 1.1 GiB of 5.0 GiB; 1 query failed at a memory limit
+
+ CPU SECONDS    RUNS     AVG      READ  READ/RUN  ROWS/RUN  OUT/RUN  USER     AGENT   QUERY
+ 42%    10.0      90    32ms   7.1 GiB  81.2 MiB      1.8M      140  grafana          6 like it: SELECT toStartOfHour(ts) AS hour, count()…
+      heaviest run 1ea0f774-4a99-4079-9a4d-19f1ab51a76d
+ 33%    7.72     900     3ms  25.3 GiB  28.8 MiB      1.5M        7  app              SELECT * FROM shop.orders WHERE user_id = ? ORDER BY …
+      heaviest run 6ff3c231-b6b5-4d0f-b56b-d7f300c08388
+
+    PEAK   TYPICAL    RUNS  FAILED     AVG  USER     AGENT   QUERY
+ 1.1 GiB   640 MiB       3       1   151ms  app      claude  SELECT user_id, groupArray(payload) FROM shop.events GROUP BY user_id
+      biggest run 2241f9ac-7bfc-472f-9ce0-8d390f385bcc
+
+ CPU SECONDS  QUERIES  READ      SIZE  PEAK MEM  USER     AGENT
+ 42%    10.0       90   20%   7.1 GiB  38.5 MiB  grafana
+ 33%    7.72      900   74%  25.3 GiB   2.2 MiB  app
+
+DISK     SIZE   RATIO    ROWS  READ         TABLE
+ 63%  207 MiB    1.8x    4.9M  3s ago       shop.events
+ 12% 41.8 MiB    3.0x    2.5M  not in 24h   shop.visits_2024
+
+    SIZE  OF TABLE   RATIO  COLUMN
+ 172 MiB       83%    1.8x  payload of shop.events  String
+```
+
+`drain 90m`, `drain 12h` and `drain 7d` look back that long. `drain 2026-12-10` is that day and `drain 2026-12-07 2026-12-11` all days from the first to the last, by the server's clock.
+
+- Queries that differ only in their values are one row, and `6 like it` are six that also differ a little further on: same first 150 characters, user and tables. READ/RUN, ROWS/RUN and OUT/RUN are what one run reads and returns, on average: above, 1.5 million rows to find 7. The second list has those that took the most memory in one run, and always the two that failed most often at a memory limit. TYPICAL is the median of all runs, within 2 or 3%; with an even number of them, the lower of the two in the middle. FAILED counts only that.
+- It reads the logs that ClickHouse keeps, also the older ones that an upgrade renamed (`query_log_1`, ...). They can have gaps or begin later than you ask for, and then it says how much of the time they cover. `not in 24h` means that no query in that time read the table. It says nothing about the time before.
+- Memory in use is logged once a second, so a short query can peak above the highest reading.
+- On ClickHouse Cloud it reads the logs of all replicas, which takes `GRANT READ ON REMOTE`. Cloud replaces machines every few days, so there it can say `2 servers with 4 CPUs each (8 machines in turn)`. Elsewhere it is the server you are connected to.
+- The user needs `GRANT SELECT ON system.*`. With less, it shows what it can and names the logs it could not read. ClickHouse does not tell a user about renamed logs that they may not read, so then it says that those would be missing.
+

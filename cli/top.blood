@@ -560,6 +560,7 @@ pub fn run_top(mut s: Session, move o: TopOptions) needs { Shell, Screen } fails
     t.recent.cloud = s.cfg.host.ends_with(".clickhouse.cloud")
     t.recent.wide = t.recent.cloud
     t.trouble.cloud = t.recent.cloud
+    t.trouble.wide = t.recent.cloud
     t.user = s.cfg.user.clone()
     t.filter = Filter.of(t.options.filter)
     if t.options.once {
