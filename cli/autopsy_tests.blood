@@ -2,6 +2,7 @@ namespace terminal_client
 
 priv fn server_error(code: u32, message: str) -> slaughter.Error { slaughter.Error.Server { code, name: "DB::Exception", message: message.clone() } }
 priv fn stage_of(name: str, us: f64, rows: f64) -> Stage { Stage { step: "", about: "", name: name.clone(), us, rows_in: rows, rows_out: 0.0, bytes_in: 0.0, bytes_out: 0.0 } }
+priv fn said_of(node: str) -> str { let c = chosen_in("[{\"Plan\": {\"Node Type\": \"Limit\", \"Plans\": [{${node}}]}}]") ?? []; if c.len() == 1 { c[0].text() } else { "?" } }
 priv fn cut_text(x: str) -> str { match bare_query(x) { .Some((sql, set)) => "${sql}|${set}", .None => "none" } }
 
 test "a query with work to do before it is planned" {
@@ -35,13 +36,43 @@ test "conditions lose their values and nothing else" {
 
 test "what EXPLAIN says of each table" {
     let json = "[{\"Plan\": {\"Node Type\": \"Expression\", \"Plans\": [{\"Node Type\": \"ReadFromMergeTree\", \"Description\": \"shop.t\", \"Indexes\": [{\"Type\": \"PrimaryKey\", \"Keys\": [\"a\", \"b\"], \"Condition\": \"(a in [7, 7])\", \"Initial Parts\": 5, \"Selected Parts\": 2, \"Initial Granules\": 90, \"Selected Granules\": 3}, {\"Type\": \"Skip\", \"Name\": \"i\", \"Description\": \"minmax GRANULARITY 1\", \"Initial Parts\": 2, \"Selected Parts\": 1, \"Initial Granules\": 3, \"Selected Granules\": 1}]}, {\"Node Type\": \"ReadFromRemote\"}]}}]"
-    let list = chosen_in(json)
-    assert list.len() == 2 && list[0].table && list[0].what == "shop.t" && !list[1].table && list[1].what == "ReadFromRemote"
+    let list = chosen_in(json) ?? []
+    assert list.len() == 2 && list[0].what == "shop.t" && list[1].what == "ReadFromRemote" && list[1].text() == "EXPLAIN says nothing about its indexes"
     assert list[0].indexes[0].line(false) == "primary key (a, b): 3 of 90 granules in 2 of 5 parts, where (a in [?, ?])"
     assert list[0].indexes[0].line(true).ends_with("where (a in [7, 7])")
     assert list[0].indexes[1].line(false) == "index i (minmax GRANULARITY 1): 1 of 3 granules in 1 of 2 parts"
     assert Index { condition: "true", ..list[0].indexes[0].clone() }.line(false) == "primary key not used: 3 of 90 granules in 2 of 5 parts"
-    assert chosen_in("not json").len() == 0
+    assert chosen_in("not json") is .None && chosen_in("[]") is .None && chosen_in("[{\"Plan\": {}}]") is .None
+    // What nobody knows is not the same as no table.
+    assert said_of("\"Node Type\": \"ReadFromSystemOne\"") == "" && said_of("\"Node Type\": \"ReadNothing\"") == ""
+    assert said_of("\"Node Type\": \"ReadFromPreparedSource\", \"Description\": \"Optimized trivial count\"").starts_with("the answer is known") && said_of("\"Node Type\": \"ReadFromPreparedSource\"").starts_with("EXPLAIN says nothing")
+    assert said_of("\"Node Type\": \"SomethingNew\"").contains("is not known") && said_of("\"No Type\": 1") == "?"
+}
+
+test "the keys of tables and indexes lose their values" {
+    assert bare_key("concat(k, 'secret'), `od d`, toStartOfInterval(at, toIntervalHour(6))") == "concat(k, ?), `od d`, toStartOfInterval(at, toIntervalHour(?))"
+    let x = Index { kind: "Skip", name: "i", about: "bloom_filter(0.01) GRANULARITY 4", keys: [], condition: "", parts: 1, of_parts: 1, marks: 1, of_marks: 1 }
+    assert x.line(false).contains("(bloom_filter(0.01) GRANULARITY 4)")
+    let y = Index { about: "text(tokenizer = ngrams(3), preprocessor = replaceAll(k, 'secret', ''))", ..x.clone() }
+    assert y.line(true).contains("secret") && !y.line(false).contains("secret")
+    let z = Index { kind: "PrimaryKey", keys: ["concat(k, 'secret')"], ..x.clone() }
+    assert z.line(true).contains("secret") && z.line(false).contains("(concat(k, ?))")
+}
+
+test "only what is known to do no work goes to EXPLAIN" {
+    for x in [
+        "SELECT a, count(), sumIf(b, c > 1), quantileExact(0.9)(d) FROM t WHERE toDate(at) >= today() - 7 AND a IN (1, 2) GROUP BY a", "WITH u AS (SELECT 1 AS a) SELECT toUInt64OrNull(a) FROM u",
+        "SELECT arrayMap(x -> x + 1, a), arraySum(b), arraySort((x, y) -> y, a, b) FROM t", "SELECT CAST(a AS Decimal(18, 2)), b::DateTime64(3), INTERVAL (1) DAY FROM t", "SELECT uniqArrayIf(a, b), groupArrayMerge(c), argMaxOrNull(a, b) FROM t",
+        "SELECT row_number() OVER (PARTITION BY a ORDER BY b) FROM t AS sleep WHERE a = 'sleep(3)'", "SELECT extract(DAY FROM at) FROM (SELECT at FROM t)", "SELECT a FROM t WHERE a IS NOT DISTINCT FROM 5",
+    ] { assert plan_risk(x) == "" }
+    for x in [
+        "SELECT sleep(3)", "SELECT SLEEP (3)", "SELECT `sleep`(3)", "SELECT \"sleep\"(3)", "SELECT arrayMap(sleep, [3])", "SELECT arrayMap((sleep), [3])", "SELECT a.* APPLY(sleep) FROM t AS a", "WITH x -> sleep(x) AS f SELECT f(3)",
+        "SELECT * FROM url('http://x', CSV)", "SELECT * FROM t, remote('x', y)", "SELECT 1 FROM t JOIN s3('x') USING a", "SELECT * FROM cluster('c', t)", "SELECT * FROM numbers(5)", "SELECT * FROM format(CSV, '1')",
+        "SELECT dictGet('d', 'a', 1)", "SELECT dictGetOrDefault('d', 'a', 1, 2)", "SELECT joinGet('j', 'a', 1)", "SELECT file('x')", "SELECT hasColumnInTable('x', 'y', 't', 'c')", "SELECT someoneMade(1)", "SELECT throwIf(1)",
+        "SELECT length(range(100000000))", "SELECT repeat('x', 1000000000)", "SELECT arrayReduce('sum', [1])", "SELECT getSetting('x')",
+        "SELECT a FROM (SELECT a FROM t SETTINGS max_execution_time = 0)", "SELECT a FROM t WHERE b = {b:String}",
+        "SELECT extract(DAY FROM (SELECT max(a) FROM t))", "SELECT substring('abc' FROM (SELECT 2))", "SELECT 1 IS DISTINCT FROM (SELECT max(a) FROM t)", "SELECT a FROM t ARRAY JOIN (SELECT [1]) AS x", "SELECT trim(BOTH 'x' FROM ((SELECT 'x')))",
+    ] { assert plan_risk(x) != "" }
 }
 
 test "all of a log, then less and less of it" {

@@ -122,6 +122,12 @@ for args in (["5x"], ["0h"], ["h"], ["1h", "2h"], ["2020-02-30"], ["2020-13-01"]
 check("not yet", "has not begun yet" in drain("2099-01-01", code=1))
 short = subprocess.run(OURS + ["--agent", "claude", "drain", "2020-03-10", "2020-03-12"], capture_output=True, text=True).stdout
 check("short for agents", max(map(len, short.split("\n"))) < 460, max(map(len, short.split("\n"))))
+# What it asks itself has limits, which are not to cut an answer short without a word.
+theirs("SYSTEM FLUSH LOGS", False)
+own = theirs("SELECT count(), countIf(Settings['readonly'] = '1' AND toFloat64OrZero(Settings['max_execution_time']) BETWEEN 1 AND 60 AND toFloat64OrZero(Settings['max_memory_usage']) BETWEEN 1 AND 1e9) FROM system.query_log WHERE query_id LIKE 'slaughter-drain-%' AND event_time > now() - 60 AND type = 'QueryFinish' AND is_initial_query AND user = currentUser() AND query NOT LIKE '%getSetting(%'", False).split()
+check("limits", not own or own[0] == own[1], own)
+out = drain("2020-03-10", "2020-03-12", "--set", "max_rows_to_read=300", "--set", "read_overflow_mode=break")
+check("a limit that says nothing", "Could not read system.metric_log: it is more than" in out and "nothing" not in out, out)
 
 # When a query may do little, it reads the log in smaller pieces, or says what it left out.
 few = drain("2020-03-10", "2020-03-12", "--set", "max_rows_to_read=300")

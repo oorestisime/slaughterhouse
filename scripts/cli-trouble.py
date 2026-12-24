@@ -96,6 +96,11 @@ theirs(f"CREATE TABLE {D}.{odd} (a UInt8, s String) ENGINE = MergeTree ORDER BY 
 time.sleep(2)
 out = trouble(filter=f"{D} mutation drop")
 check("odd names", "\x1b" not in out and out.count("\n") == 4 and "✗ mutation" in out, repr(out))
+# What it asks itself has limits, and one that is hit is not to look as if all were well.
+own = theirs("SYSTEM FLUSH LOGS; SELECT count(), countIf(Settings['readonly'] = '1' AND toFloat64OrZero(Settings['max_execution_time']) BETWEEN 1 AND 60 AND toFloat64OrZero(Settings['max_memory_usage']) BETWEEN 1 AND 1e9) FROM system.query_log WHERE query_id LIKE 'slaughter-top-%' AND event_time > now() - 60 AND type = 'QueryFinish' AND is_initial_query AND user = currentUser() AND query LIKE '%detached_parts%'").split()
+check("limits", own[0] == own[1], own)
+out = trouble("--set", "max_rows_to_read=1", "--set", "read_overflow_mode=break")
+check("a limit that says nothing", "Could not check " in out and "Nothing is wrong." not in out, out)
 
 # Someone who may see little is told so. Older servers show such a user an empty table.
 if "CREATE USER" in theirs("SHOW GRANTS") or "ALL" in theirs("SHOW GRANTS"):

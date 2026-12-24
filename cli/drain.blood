@@ -261,7 +261,8 @@ priv fn Log.read<T: slaughter.Row + std.Clone>(mut l: Log, mut s: Session, sql: 
 
 /// Why the server did not answer, without what it said, as that can hold values.
 priv fn refusal(s: Session, e: slaughter.Error, what: str) -> str {
-    let own = s.own_limit(e, "")
+    let own = s.calm_limit(e)
+    if own == "" { own = s.own_limit(e, "") }
     if own != "" { return own }
     match e {
         .Server { code, .. } if code == 497 => "this user may not. An admin can allow it with: GRANT SELECT ON ${what} TO ${name_text(s.cfg.user, false)}",
@@ -918,6 +919,7 @@ pub fn run_drain(mut s: Session, w: Window, o: TopOptions, agent: bool) needs { 
     // It reads no JSON, so it needs no setting that a `readonly` user may not change.
     s.cfg.json = false
     s.reopen()?
+    s.careful()?
     let user = s.cfg.user.clone()
     let cloud = s.cfg.host.ends_with(".clickhouse.cloud")
     let pace = Pace { on: !agent && std.sys.Stdio.is_tty(2), since: std.sys.Clock.now() }
@@ -932,6 +934,7 @@ pub fn run_drain(mut s: Session, w: Window, o: TopOptions, agent: bool) needs { 
 
     // Which tables there are comes first, as it says which logs to read, and what to look for in them.
     let more: Vec<str> = []
+    if s.calm.cuts.len() > 0 { more.push("A limit may have cut an answer short without a word, as this user has ${std.text.join(s.calm.cuts, ", ")} and may not change that.") }
     let parts = Log { name: "parts", level: if cloud { 1 } else { 3 }, renamed: false, step: 366 * DAY }
     let stored = parts.read<StoredLog>(mut s, stored_logs_sql(from, to), from, to, mut pace)?
     let tables = here<Stored>(mut s, stored_sql(), "system.parts", mut more, mut pace)?
