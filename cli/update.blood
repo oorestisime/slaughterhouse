@@ -1,0 +1,34 @@
+/// `slaughter update`, which has the install script of the repository replace this program.
+namespace terminal_client
+
+/// The version that `slaughter update [VERSION]` asks for, "" for the newest, or nothing if these words are something else: SQL begins with UPDATE too.
+pub fn update_to(words: Vec<str>) -> Option<str> {
+    if words.len() == 0 || words.len() > 2 || words[0] != "update" { return .None }
+    if words.len() == 1 { return .Some("") }
+    let v: str = if words[1].starts_with("v") { words[1][1..words[1].len()].clone() } else { words[1].clone() }
+    if v == "" { return .None }
+    for i in 0..v.len() { if !is_digit(v.byte(i)) && v.byte(i) != '.' { return .None } }
+    .Some(v)
+}
+
+/// The script is read whole before it runs, so that a download that fails or breaks off does nothing.
+priv const UPDATE: str = "script=$(curl -fsSL --proto '=https' https://raw.githubusercontent.com/oorestisime/slaughterhouse/main/install.sh) && [ -n \"$$script\" ] || { echo 'slaughter: could not download the install script' >&2; exit 1; }
+SLAUGHTER_BIN=$1; export SLAUGHTER_BIN; shift
+printf '%s\\n' \"$$script\" | sh -s -- \"$@\""
+
+/// Runs the script for the folder that this program is in. Gives its exit code.
+priv fn run_update(version: str) -> u8 needs { std.os.Libc, std.sys.Process } fails { slaughter.Error } {
+    let me = try { std.os.self_path()? } catch { _ => fail .Io("cannot tell where this program is. ${BY_HAND}") }
+    let dir = std.path.parent(me) ?? ""
+    if dir == "" || !me.ends_with("/slaughter") { fail .Usage("this program is ${visible(me, false)}, and an update would not replace it, as it is not called slaughter. ${BY_HAND}") }
+    let argv: Vec<std.bytes.Bytes> = []
+    let words: Vec<str> = ["/bin/sh", "-c", UPDATE.clone(), "slaughter", dir]
+    if version != "" { words.push(version.clone()) }
+    for a in words { let b = std.bytes.Bytes.new(); b.push_str(a); argv.push(move b) }
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let exit = try { std.sys.run_raw_inherit(std.sys.RawCommand.new(move argv), opts)? } catch { e => fail .Io("cannot run the install script: ${e.kind.message()}") }
+    // The script has said what went wrong.
+    match exit { .Code { code } if code == 0 => 0, _ => 1 }
+}
+
+priv const BY_HAND: str = "How to install it: https://github.com/oorestisime/slaughterhouse/tree/main/cli#install"

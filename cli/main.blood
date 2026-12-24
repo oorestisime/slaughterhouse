@@ -1,7 +1,7 @@
 /// `slaughter`: queries, inserts and a live view of a ClickHouse server, from the terminal.
 namespace terminal_client
 
-pub const VERSION: str = "slaughter 0.6.1"
+pub const VERSION: str = "slaughter 0.7.0"
 
 /// A small ClickHouse client: runs SQL, opens a prompt without any, `slaughter schema` shows tables and columns, `slaughter diff` compares two servers, and `slaughter top` watches the server.
 @derive(cli.Command)
@@ -29,7 +29,7 @@ pub struct Cli {
     @cli.Command(help: "with top: begin with what is wrong on the server") trouble: bool,
     @cli.Command(last_wins: true, default: "", value_name: "TEXT", help: "with top: only these, as in 'errors', '>500ms', 'user:me', 'agents' or a word of the query") filter: str,
     @cli.Command(help: "with schema NAME: up to 3 values of each column, off as they can be personal data") examples: bool,
-    @cli.Command(positional: true, value_name: "SQL", help: "what to run, or top, or schema [NAME] for tables and columns, or diff A B [NAME] for how the tables of two saved connections differ, or connections to list the saved ones. The name of a saved connection goes before any of these") sql: Vec<str>,
+    @cli.Command(positional: true, value_name: "SQL", help: "what to run, or top, or schema [NAME] for tables and columns, or diff A B [NAME] for how the tables of two saved connections differ, or connections to list the saved ones, or update [VERSION] to get the newest slaughter. The name of a saved connection goes before any of these") sql: Vec<str>,
 }
 
 /// `a=b`, as in `--set max_threads=4`.
@@ -187,6 +187,7 @@ priv fn start(c: Cli, saved: Option<Saved>, move params: Vec<(str, str)>, json: 
 }
 
 priv fn work(move c: Cli, look: Look) -> u8 needs { Shell, Screen, std.sys.Signals, std.sys.Process } fails { slaughter.Error } {
+    if update_to(c.sql) is .Some(v) { return run_update(v)? }
     if c.sql.len() == 1 && c.sql[0] == "connections" { list_connections(look)?; return 0 }
     // As with the diff that everyone knows, 1 is for a difference and 2 for trouble.
     if c.sql.len() > 0 && c.sql[0] == "diff" { return try { if run_diff(mut c, look)? { 0 } else { 1 } } catch { e => { std.sys.Stdio.eprintln("slaughter: ${explain(e, "")}"); 2 } } }
