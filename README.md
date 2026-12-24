@@ -41,7 +41,7 @@ Agents can already run commands. This one is built for them:
 - **They don't drown in rows.** Results are kept short enough for their context, and say what was left out.
 - **They know your tables.** `slaughter schema` gives columns, sizes and sort keys in one go, which is what it takes to write a good query.
 - **They find the real cause.** `autopsy` puts a slow run next to its usual ones. One of ours took 1.9 s instead of 5 ms. The query was innocent: its server had been up for 39 seconds.
-- **You see what they're up to.** `slaughter top --filter agents` shows every query they run.
+- **You see what they're up to.** `slaughter top --filter agents` shows what they're running.
 
 Teach yours with one [skill](cli/skill/slaughter/SKILL.md), here for Claude Code:
 

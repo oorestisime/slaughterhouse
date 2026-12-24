@@ -49,7 +49,7 @@ Package {
 
 Then run `blood pkg lock`. File access is only for reading your system's trusted certificates.
 
-[The tour](../dev/tour.blood) is a complete program that inserts, queries and uses a pool. To run it from a clone of this repository, with ClickHouse on port 9000:
+[The tour](../dev/tour.blood) is a complete program that inserts, queries and uses a pool. To run it from a clone of this repository, with ClickHouse on port 9000 (it only makes a temporary table, so yours are safe):
 
 ```sh
 blood run dev.tour.main -- 9000

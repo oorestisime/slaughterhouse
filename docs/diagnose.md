@@ -54,7 +54,7 @@ DISK     SIZE   RATIO    ROWS  READ         TABLE
 <summary>How to read it</summary>
 
 - Queries that differ only in their values are one row, and `6 like it` are six that also differ a little further on: same first 150 characters, user and tables. READ/RUN, ROWS/RUN and OUT/RUN are what one run reads and returns, on average: above, 1.5 million rows to find 7. The second list has those that took the most memory in one run, and always the two that failed most often at a memory limit. TYPICAL is the median of all runs, within 2 or 3%; with an even number of them, the lower of the two in the middle. FAILED counts only that.
-- It reads the logs that ClickHouse keeps, also the older ones that an upgrade renamed (`query_log_1`, ...). They can have gaps or begin later than you ask for, and then it says how much of the time they cover. `not in 24h` means that no query in that time read the table. It says nothing about the time before.
+- It reads the logs that ClickHouse keeps, also the older ones that an upgrade renamed (`query_log_1`, ...). They can have gaps or begin later than you ask for, and then it says how much of the time they cover. `not in 24h` means that no query in the log of that time read the table. It says nothing about the time before.
 - Memory in use is logged once a second, so a short query can peak above the highest reading.
 - On ClickHouse Cloud it reads the logs of all replicas, which takes `GRANT READ ON REMOTE`. Cloud replaces machines every few days, so there it can say `2 servers with 4 CPUs each (8 machines in turn)`. Elsewhere it is the server you are connected to.
 - The user needs `GRANT SELECT ON system.*`. With less, it shows what it can and names the logs it could not read. ClickHouse does not tell a user about renamed logs that they may not read, so then it says that those would be missing.
@@ -89,7 +89,7 @@ BIGGEST STEPS
   Times      are sums over threads and include waiting for a CPU. These are the slowest, and those that keep rows in memory
     Join, FillingRightJoinSide of shop.users ×3: 4ms, 50.0K rows in each (391 KiB)
 
-MEANWHILE ON home
+MEANWHILE ON db1
   Queries    2 others overlapped it, and none that had begun by its end still runs
   By user    grafana 2 queries (CPU 4.2s)
 ...
@@ -112,7 +112,7 @@ It looks through the query log of all replicas, also in the tables that ClickHou
 
 ## What they ask of your server
 
-Each query of theirs may take at most 60 seconds and 1 GB of memory, or less if you have a stricter limit. Neither ever runs your query again.
+Where ClickHouse lets them set limits, each query of theirs may take at most 60 seconds and 1 GB of memory, or less if you have a stricter limit. Neither ever runs your query again.
 
 <details>
 <summary>Exactly what is sent, and when</summary>
