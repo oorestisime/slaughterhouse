@@ -217,7 +217,7 @@ event_time_microseconds - toIntervalMicrosecond({ago_us}) AS event_time_microsec
 for i in range(3): made(f"usual{i}", (i + 10) * 1_000_000, "'OSCPUWaitMicroseconds', 8300000, 'CachedReadBufferReadFromSourceBytes', 3145728, 'QueryPlanOptimizeMicroseconds', 5000")
 made("cloud", 0, "'OSCPUWaitMicroseconds', 41000000, 'CachedReadBufferReadFromSourceBytes', 1288490188, 'QueryPlanOptimizeMicroseconds', 90000, 'ExternalJoinWritePart', 130", ", mapUpdate(Settings, CAST(map('max_memory_usage', '0'), 'Map(LowCardinality(String), String)')) AS Settings")
 made("big", 1_500_000, "'OSCPUVirtualTimeMicroseconds', 7000000", ", 13000000000 AS memory_usage, cityHash64('big') AS normalized_query_hash")
-made("named", 0, "'ContextLockWaitMicroseconds', 60000000", f", '' AS client_name, 'demo/1.0 (someone@example.com (x64) {SECRET} (a (b) c) ) lib-x/2 {SECRET}@example.com (cut {SECRET}' AS http_user_agent, 2 AS interface, '\x1b[31mbox' AS client_hostname")
+made("named", 0, "'ContextLockWaitMicroseconds', 60000000", f", '' AS client_name, 'demo/1.0 lib-x/2 {SECRET}@example.com (someone@example.com (x64) {SECRET} \\\\) {SECRET} ) {SECRET} (cut {SECRET}' AS http_user_agent, 2 AS interface, '\x1b[31mbox' AS client_hostname")
 out = autopsy("named")
 has("what a program says about itself", out, r"Sent by +demo/1\.0 lib-x/2 on \\x1b\[31mbox, HTTP \(--values shows all that it says about itself\)", r"1m00s waiting for locks \(summed over")
 check("the rest of it stays on the server", SECRET not in out and "example.com" not in out, out)

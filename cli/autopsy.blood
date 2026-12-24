@@ -349,15 +349,12 @@ priv fn clean(what: str) -> str { "arrayMap(x -> toValidUTF8(toString(x)), ${wha
 priv const LIMIT_SQL: str = "if(toInt64(q.exception_code) = 241, [multiIf(position(q.exception, 'Query memory limit') > 0 OR position(q.exception, '(for query)') > 0, 'query', position(q.exception, 'User memory limit') > 0 OR position(q.exception, '(for user)') > 0, 'user', position(q.exception, '(total)') > 0, 'server', ''), extract(q.exception, 'would use ([0-9.]+ [KMGTPE]?i?B)'), extract(q.exception, 'maximum: ([0-9.]+ [KMGTPE]?i?B)'), extract(q.exception, 'While executing ([A-Za-z]+)'), extract(q.exception, 'OvercommitTracker decision: ([A-Za-z ,]+)'), extract(q.exception, 'current RSS: ([0-9.]+ [KMGTPE]?i?B)')], CAST([], 'Array(String)'))"
 
 /// Any program can send any name and say more about itself, such as who runs it. So only words that look like a
-/// name and a version leave the server, and all of it with --values. An address can be of another type in an
+/// name and a version leave the server, up to the first comment, and all of it with --values. Where a comment ends
+/// is not looked at: they can be in each other, have escaped brackets or be cut. An address can be of another type in an
 /// older table. Work of the server's own has none.
 priv fn sender_sql(o: TopOptions) -> str {
     let all = "substringUTF8(toValidUTF8(toString(if(q.client_name != '', q.client_name, q.http_user_agent))), 1, 300)"
-    // Comments can be in each other, and the last one can be cut. Any deeper than this goes with all that follows.
-    let bare = all.clone()
-    for _ in 0..3 { bare = "replaceRegexpAll(${bare}, '[(][^()]*[)]', ' ')" }
-    bare = "replaceRegexpOne(${bare}, '(?s)[()].*$', '')"
-    let program: str = if o.values { all.clone() } else { "arrayStringConcat(arrayFilter(x -> match(x, '^[A-Za-z0-9._+/-]{1,60}$'), splitByChar(' ', ${bare})), ' ')" }
+    let program: str = if o.values { all.clone() } else { "arrayStringConcat(arrayFilter(x -> match(x, '^[A-Za-z0-9._+/-]{1,60}$'), splitByChar(' ', splitByChar('(', ${all})[1])), ' ')" }
     "[multiIf(toInt8(q.interface) = 1, 'native protocol', toInt8(q.interface) = 2, 'HTTP', toInt8(q.interface) = 4, 'MySQL protocol', toInt8(q.interface) = 5, 'PostgreSQL protocol', ''), ${program}, substringUTF8(toValidUTF8(toString(q.client_hostname)), 1, 100), if(isIPv4String(toString(q.address)) OR isIPv6String(toString(q.address)), replaceRegexpOne(toValidUTF8(toString(q.address)), '^::ffff:', ''), ''), if(${program} != ${all}, 'more', '')]"
 }
 
