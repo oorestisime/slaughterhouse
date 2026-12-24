@@ -19,33 +19,65 @@ Both only read. They show facts next to what is usual, and the conclusion is you
 <summary>A whole page, as text</summary>
 
 ```console
-$ slaughter prod drain
-db.example.com  ClickHouse 26.8   last 24h
+$ slaughter prod drain 30m
+localhost  ClickHouse 26.12   last 30m
 
-CPU     10% of 4 CPUs, 24.9 CPU-seconds. In the busiest 1% of seconds 73% or more
-        queries 93%, merges and mutations 4%, other work 1%
-Memory  mostly 77.2 MiB, highest reading 1.1 GiB of 5.0 GiB; 1 query failed at a memory limit
+CPU     8% of 16 CPUs, 41.9 CPU-minutes. In the busiest 1% of seconds 23% or more
+        queries 90%, merges and mutations 7%, other work 1%
+Memory  mostly 790 MiB, highest reading 2.7 GiB of 30.4 GiB; no query in the log failed at a memory limit
 
- CPU SECONDS    RUNS     AVG      READ  READ/RUN  ROWS/RUN  OUT/RUN  USER     AGENT   QUERY
- 42%    10.0      90    32ms   7.1 GiB  81.2 MiB      1.8M      140  grafana          6 like it: SELECT toStartOfHour(ts) AS hour, count()…
-      heaviest run 1ea0f774-4a99-4079-9a4d-19f1ab51a76d
- 33%    7.72     900     3ms  25.3 GiB  28.8 MiB      1.5M        7  app              SELECT * FROM shop.orders WHERE user_id = ? ORDER BY …
-      heaviest run 6ff3c231-b6b5-4d0f-b56b-d7f300c08388
+ CPU          MINUTES    RUNS     AVG      READ  READ/RUN  USER     QUERY
+ 42% ███▍        16.2    323K     2ms   474 GiB   1.5 MiB  web      SELECT id, product, amount, created_at FROM orders WHERE cu…
+      heaviest run 723e7a9a-3bf5-45d0-a212-ad449ecb1470
+ 36% ██▉         13.7     366   703ms   153 GiB   429 MiB  reports  SELECT customer_city, product, uniqExact(customer_id) AS bu…
+      heaviest run 8d2d540a-8229-4d6e-8746-3d6e16db6c18
+ 11% ▉           4.23    139K     1ms  51.6 GiB   389 KiB  web      SELECT path, count() AS views FROM page_views WHERE user_id…
+      heaviest run e1544977-e938-4fe0-8bdf-3d551ad0613e
+  5% ▍           2.00    1.6K    27ms   453 GiB   286 MiB  grafana  SELECT toStartOfHour(created_at) AS hour, sum(amount) AS re…
+      heaviest run 5c8c58ad-093e-46f8-89f3-668f40b09fe5
+  1% ▏           0.72   18.5K     2ms   7.6 GiB   432 KiB  web      SELECT coupon, count() FROM orders WHERE customer_id IN (?.…
+      heaviest run c55e001e-51d8-452b-a7e2-461efb63e6ec
+  1% ▏           0.44   22.7K     7ms   1.3 MiB      59 B  etl      INSERT INTO shop.page_views (user_id, path, referrer) SELEC…
+      heaviest run a74b0d1e-ec0f-47b1-9ef9-a702d2c9f961
+ <1%             0.28   22.7K    64ms  22.1 KiB       1 B  etl      INSERT INTO page_views (user_id, path, referrer) SELECT ?..
+      heaviest run d5824d0f-8aa8-4419-a181-ba7c80a65a38
+ <1%             0.16       4    1.0s   1.2 GiB   310 MiB  default  SELECT customer_id, groupArray(product), groupArray(created…
+      heaviest run 8face863-10ac-4cf2-bdce-f78506c54eab
 
-    PEAK   TYPICAL    RUNS  FAILED     AVG  USER     AGENT   QUERY
- 1.1 GiB   640 MiB       3       1   151ms  app      claude  SELECT user_id, groupArray(payload) FROM shop.events GROUP BY user_id
-      biggest run 2241f9ac-7bfc-472f-9ce0-8d390f385bcc
+    PEAK   TYPICAL    RUNS  FAILED     AVG  USER     QUERY
+ 2.1 GiB   1.6 GiB       4            1.0s  default  SELECT customer_id, groupArray(product), groupArray(created_at) FROM order…
+      biggest run 15cbec16-182b-4c43-80b9-50c58651adb5
+ 1.4 GiB   1.1 GiB     366           703ms  reports  SELECT customer_city, product, uniqExact(customer_id) AS buyers, sum(amoun…
+      biggest run f8028e8b-bbbc-49e6-a91b-b94cd2c0a79e
+10.2 MiB   558 KiB     194            18ms  etl      INSERT INTO sessions SELECT generateUUIDv4(), user_id, min(at), dateDiff(?…
+      biggest run 5541ff21-6c67-4f89-b92a-7c66e9d71a53
+ 9.6 MiB   1.2 MiB    1.6K            27ms  grafana  SELECT toStartOfHour(created_at) AS hour, sum(amount) AS revenue FROM orde…
+      biggest run 5c8c58ad-093e-46f8-89f3-668f40b09fe5
+ 4.3 MiB   3.4 MiB   22.7K             7ms  etl      INSERT INTO shop.page_views (user_id, path, referrer) SELECT ?.. FORMAT Na…
+      biggest run 5cfeba8a-ba89-4773-8033-fd2478b1d544
+ 3.3 MiB   3.3 MiB     108            14ms  etl      INSERT INTO shop.sessions (id, user_id, at, seconds) SELECT generateUUIDv4…
+      biggest run 3ff6f2d1-7178-4170-acdd-457f4d51c3fb
 
- CPU SECONDS  QUERIES  READ      SIZE  PEAK MEM  USER     AGENT
- 42%    10.0       90   20%   7.1 GiB  38.5 MiB  grafana
- 33%    7.72      900   74%  25.3 GiB   2.2 MiB  app
+ CPU          MINUTES  QUERIES  READ      SIZE  PEAK MEM  USER
+ 55% ████▌       21.2     481K   46%   533 GiB   3.3 MiB  web
+ 36% ██▉         13.7      655   13%   153 GiB   1.4 GiB  reports
+  5% ▍           2.00     2.7K   39%   453 GiB   9.6 MiB  grafana
+  2% ▏           0.79    45.7K   <1%  11.3 GiB  10.2 MiB  etl
+ <1%             0.16        8   <1%   1.2 GiB   2.1 GiB  default
 
-DISK     SIZE   RATIO    ROWS  READ         TABLE
- 63%  207 MiB    1.8x    4.9M  3s ago       shop.events
- 12% 41.8 MiB    3.0x    2.5M  not in 24h   shop.visits_2024
+DISK              SIZE   RATIO    ROWS  READ         TABLE
+ 47% ███▊      552 MiB    2.1x   12.0M  1s ago       shop.page_views
+ 20% █▋        245 MiB    3.0x   25.0M  1s ago       shop.orders
+ 19% █▋        230 MiB   34.2x   25.4M               system logs  processors_profile_log 114 MiB, query_log 108 MiB, part_log 5…
+ 11% ▉         131 MiB    3.1x   15.0M  not in 30m   shop.orders_2024
+ <1% ▏        11.5 MiB    1.7x    729K  not in 30m   shop.sessions
+Not in 30m: no query in the log of that time read it. What came before is not known.
 
     SIZE  OF TABLE   RATIO  COLUMN
- 172 MiB       83%    1.8x  payload of shop.events  String
+ 505 MiB       91%    2.0x  body of shop.page_views  String
+79.4 MiB       32%    2.4x  id of shop.orders  UInt64
+71.6 MiB       29%    1.3x  created_at of shop.orders  DateTime
+54.3 MiB       22%    3.5x  amount of shop.orders  Decimal(10, 2)
 ```
 
 </details>
@@ -53,7 +85,7 @@ DISK     SIZE   RATIO    ROWS  READ         TABLE
 <details>
 <summary>How to read it</summary>
 
-- Queries that differ only in their values are one row, and `6 like it` are six that also differ a little further on: same first 150 characters, user and tables. READ/RUN, ROWS/RUN and OUT/RUN are what one run reads and returns, on average: above, 1.5 million rows to find 7. The second list has those that took the most memory in one run, and always the two that failed most often at a memory limit. TYPICAL is the median of all runs, within 2 or 3%; with an even number of them, the lower of the two in the middle. FAILED counts only that.
+- Queries that differ only in their values are one row, and a row that says `6 like it` stands for six that also differ a little further on: same first 150 characters, user and tables. READ/RUN is what one run reads, on average: above, 286 MiB each time a dashboard draws its hours. A wider terminal also shows ROWS/RUN and OUT/RUN, the rows that one run reads and returns. The second list has those that took the most memory in one run, and always the two that failed most often at a memory limit. TYPICAL is the median of all runs, within 2 or 3%; with an even number of them, the lower of the two in the middle. FAILED counts only that.
 - It reads the logs that ClickHouse keeps, also the older ones that an upgrade renamed (`query_log_1`, ...). They can have gaps or begin later than you ask for, and then it says how much of the time they cover. `not in 24h` means that no query in the log of that time read the table. It says nothing about the time before.
 - Memory in use is logged once a second, so a short query can peak above the highest reading.
 - On ClickHouse Cloud it reads the logs of all replicas, which takes `GRANT READ ON REMOTE`. Cloud replaces machines every few days, so there it can say `2 servers with 4 CPUs each (8 machines in turn)`. Elsewhere it is the server you are connected to.
