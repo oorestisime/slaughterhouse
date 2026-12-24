@@ -1,12 +1,10 @@
-<div align="center">
+[← Slaughterhouse](../README.md)
 
-<img src="docs/slaughterhouse.png" alt="Slaughterhouse" width="660">
+# The library
 
-**A native [ClickHouse](https://clickhouse.com) client for [Blood](https://blood-lang.org). No HTTP, no C, no mercy.**
+A native ClickHouse client for [Blood](https://blood-lang.org). It powers [`slaughter`](../README.md#slaughter-the-client), the client for the terminal.
 
-[Quick start](#quick-start) · [In the terminal](#in-the-terminal) · [Batching](#many-small-inserts) · [Benchmarks](#benchmarks) · [Types](#types) · [TLS](#tls) · [Not yet](#not-yet)
-
-</div>
+[Quick start](#quick-start) · [Batching](#many-small-inserts) · [Benchmarks](#benchmarks) · [Types](#types) · [TLS](#tls) · [Errors](#errors) · [Not yet](#not-yet)
 
 ```rust
 @derive(slaughter.Row)
@@ -51,7 +49,7 @@ Package {
 
 Then run `blood pkg lock`. File access is only for reading your system's trusted certificates.
 
-[The tour](dev/tour.blood) is a complete program that inserts, queries and uses a pool. To run it from a clone of this repository, with ClickHouse on port 9000:
+[The tour](../dev/tour.blood) is a complete program that inserts, queries and uses a pool. To run it from a clone of this repository, with ClickHouse on port 9000:
 
 ```sh
 blood run dev.tour.main -- 9000
@@ -133,9 +131,9 @@ scope {
 
 All the limits are in `BatcherConfig`. Waiting rows live in your process, so if it is killed, they are gone. Use `store` where that matters.
 
-[The example](example) is a small service built on it. Your apps post every LLM call they make, and a page shows what they cost, live:
+[The example](../example) is a small service built on it. Your apps post every LLM call they make, and a page shows what they cost, live:
 
-<div align="center"><img src="docs/example.png" alt="A dark page: LLM spend in the last 10 minutes, a bar chart by model, and tables by model and team." width="760"></div>
+<div align="center"><img src="example.png" alt="A dark page: LLM spend in the last 10 minutes, a bar chart by model, and tables by model and team." width="760"></div>
 
 ### Share connections
 
@@ -150,25 +148,6 @@ l.conn.exec("SELECT 1")?
 
 `acquire` replaces connections the server has closed, and fails if none comes free within `wait_ms`. A connection returned in the middle of a query is closed, not reused. `SET` stays with a connection for its next user, so prefer per-query `settings`.
 
-## In the terminal
-
-`slaughter` is a small ClickHouse client built on the library: queries, inserts from files and pipes, a prompt with completion, and a live view of what the server is doing.
-
-```console
-$ slaughter "INSERT INTO visits" < visits.csv
-$ slaughter "SELECT city, count() AS visits, avg(seconds) AS avg FROM visits GROUP BY city ORDER BY city"
- city   │ visits │   avg
-────────┼────────┼───────
- Athens │   1204 │ 31.25
- Berlin │    873 │  28.5
-2 rows in 3 ms
-$ slaughter top
-```
-
-<div align="center"><a href="cli"><img src="docs/recent.png" alt="slaughter top: runs per second, errors, times, memory and load for each kind of query." width="820"></a></div>
-
-It lives in [`cli/`](cli), which says how to install and use it. A program that uses the library doesn't build any of it.
-
 ## Benchmarks
 
 Against [clickhouse-cpp](https://github.com/ClickHouse/clickhouse-cpp), [ch-go](https://github.com/ClickHouse/ch-go), [clickhouse-go](https://github.com/ClickHouse/clickhouse-go) and the [Rust crate](https://github.com/ClickHouse/clickhouse-rs). Every client reads every value and has to get the same checksum.
@@ -177,7 +156,7 @@ Against [clickhouse-cpp](https://github.com/ClickHouse/clickhouse-cpp), [ch-go](
 
 **First or level in 11 of 12 tests.** clickhouse-cpp takes the last one, by 6%. Elapsed seconds with LZ4, lower is better:
 
-<div align="center"><img src="docs/bench.svg" alt="Elapsed seconds per client. The numbers are in bench/results.json." width="880"></div>
+<div align="center"><img src="bench.svg" alt="Elapsed seconds per client. The numbers are in bench/results.json." width="880"></div>
 
 ### Against ClickHouse Cloud
 
@@ -209,7 +188,7 @@ Elapsed time is mostly the network's, so there everyone is close.
 - Medians of 10 rounds. Next to the server means client and server on one Ryzen 7 7700X, where a few of the shorter tests varied by 30 to 50%. ClickHouse Cloud was about 160 ms away, with smaller tables.
 - clickhouse-go and the Rust crate return rows. The other three, Slaughterhouse included, read whole columns, which is less work.
 - \* The Rust crate uses HTTP, where the server compresses more slowly. That is most of its time on compressed reads next to the server.
-- All results are in [`bench/results.json`](bench/results.json) and [`bench/cloud.json`](bench/cloud.json). [`bench/WORKLOADS.md`](bench/WORKLOADS.md) shows how to run them yourself.
+- All results are in [`bench/results.json`](../bench/results.json) and [`bench/cloud.json`](../bench/cloud.json). [`bench/WORKLOADS.md`](../bench/WORKLOADS.md) shows how to run them yourself.
 
 </details>
 
@@ -305,4 +284,4 @@ python3 scripts/cli-inserts.py 19000   # and what it inserts and refuses
 
 ## License
 
-[MIT](LICENSE)
+[MIT](../LICENSE)
