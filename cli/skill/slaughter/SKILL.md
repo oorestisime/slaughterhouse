@@ -66,6 +66,7 @@ slaughter prod --agent claude top --once --trouble         # only what is wrong:
 slaughter prod --agent claude top --once --recent          # the last minute, by kind of query
 slaughter prod --agent claude top --once --recent --filter ">1s"
 slaughter prod --agent claude top --once --recent --filter agent:claude    # your own
+slaughter prod --agent claude drain 7d                     # what used the CPU, memory and disks; or a day, or two days
 ```
 
 Values in these queries are hidden on purpose, so leave `--values` out unless the person asks for it.

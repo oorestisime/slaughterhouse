@@ -1,0 +1,769 @@
+/// `slaughter drain`: what the server spends its CPU, its memory and its disks on. Reads the logs that ClickHouse keeps
+/// in `system`, also those that it renamed (`query_log_1`, ...) when an upgrade changed their columns.
+namespace terminal_client
+
+/// What to look at: the last `secs`, or whole days from `first` to `last`.
+@derive(Eq, Show)
+pub struct Window { secs: u64 = 0, first: str = "", last: str = "" }
+
+/// Nothing if it is neither a time like `24h` nor one or two days.
+pub fn Window.of(what: str) -> Option<Window> {
+    let words: Vec<str> = what.split(" ").filter({ w => w != "" })
+    if words.len() == 0 { return .Some(Window { secs: DAY }) }
+    if words.len() <= 2 && words.all({ w => is_day(w) }) {
+        let last: str = words[words.len() - 1].clone()
+        return if words[0].cmp(last) == .Greater { .None } else { .Some(Window { first: words[0].clone(), last }) }
+    }
+    let w: str = words[0].clone()
+    if words.len() > 1 || w.len() < 2 || w.len() > 6 { return .None }
+    for i in 0..w.len() - 1 { if !is_digit(w.byte(i)) { return .None } }
+    let each: u64 = match w.byte(w.len() - 1) { 'm' => 60, 'h' => 3600, 'd' => DAY, _ => return .None }
+    let secs = (std.num.parse_u64(w[0..w.len() - 1]) ?? 0) * each
+    if secs == 0 || secs > 366 * DAY { .None } else { .Some(Window { secs }) }
+}
+
+/// `2026-12-10`, if there is such a day.
+priv fn is_day(s: str) -> bool {
+    if s.len() != 10 || s.byte(4) != '-' || s.byte(7) != '-' { return false }
+    for i in 0..10 { if i != 4 && i != 7 && !is_digit(s.byte(i)) { return false } }
+    let year = std.num.parse_u64(s[0..4]) ?? 0
+    let month = std.num.parse_u64(s[5..7]) ?? 0
+    let day = std.num.parse_u64(s[8..10]) ?? 0
+    let days: u64 = match month { 2 => if year % 4 == 0 { 29 } else { 28 }, 4 | 6 | 9 | 11 => 30, _ => 31 }
+    year >= 2010 && year < 2100 && month >= 1 && month <= 12 && day >= 1 && day <= days
+}
+
+pub const DRAIN_HELP: str = "drain takes a time to look back, such as 90m, 24h or 7d, or a day, or a first and a last day, as in: slaughter drain 2026-12-07 2026-12-11"
+
+/// What the queries of `drain` have as the start of their ID, so that it can leave them out.
+pub const DRAIN_ID: str = "slaughter-drain-"
+
+priv const DAY: u64 = 86_400
+// All of it is to fit on about one screen.
+priv const SHAPES: u64 = 8
+priv const HUNGRY: u64 = 6
+priv const USERS: u64 = 6
+priv const TABLES: u64 = 8
+priv const COLUMNS: u64 = 4
+
+/// When the window is by the server's clock, in seconds since 1970.
+@derive(slaughter.Row)
+priv struct Bounds { now: u64, from: u64, to: u64, zone: str }
+
+/// An hour of one server: CPU seconds, and seconds for which there are rows. `since` is the first row.
+@derive(slaughter.Row)
+pub struct Hour { host: str, hour: u64, cpu: f64, secs: f64 = 0.0, since: u64 = 0 }
+
+/// What a shape of query (`kind` 0), a user (1) or all queries of an hour on one server (2) used.
+@derive(slaughter.Row)
+pub struct Spent {
+    kind: u8, hash: u64, user: str, agent: str,
+    /// 1 for the part of a distributed query that another server asked for, 2 for any other, 0 if it is not a shape.
+    first: u8,
+    host: str, hour: u64, since: u64, cpu: f64, runs: u64, ms: f64, bytes: f64,
+    /// The run that took the most CPU, and when it ended.
+    most: f64, at: u64,
+    /// CPU of OPTIMIZE.
+    merged: f64,
+    /// The most memory of one run and when that ended, the median of all runs, and how many failed at a limit.
+    peak: f64, peak_at: u64, usual: f64, starved: u64,
+}
+
+/// CPUs and memory that a server had in an hour. The hour is 0 if only today's are known.
+@derive(slaughter.Row)
+pub struct Size { host: str, hour: u64, cpus: f64, memory: f64 }
+
+/// CPU seconds used in a second, of which one in a hundred is at `busy` or more, and memory in use.
+@derive(slaughter.Row)
+pub struct Level { host: str, busy: f64, usual: f64, top: f64 }
+
+@derive(slaughter.Row)
+priv struct Heaviest { hash: u64, user: str, agent: str, first: u8, id: str, kind: str, query: str, tables: str }
+
+@derive(slaughter.Row)
+pub struct Stored { database: str, name: str, view: str, bytes: f64, packed: f64, raw: f64, rows: f64, all: f64 }
+
+@derive(slaughter.Row)
+priv struct StoredLog { host: str, name: str, bytes: f64, packed: f64, raw: f64, rows: f64 }
+
+@derive(slaughter.Row)
+priv struct StoredColumn { database: str, table: str, name: str, kind: str, packed: f64, raw: f64 }
+
+@derive(slaughter.Row)
+priv struct LastRead { name: str, last: u64 }
+
+/// One of the logs, and how it can be read.
+pub struct Log {
+    name: str,
+    /// 0 for all replicas and renamed tables, 1 for all replicas, 2 for renamed tables, 3 for the plain table.
+    level: u64,
+    /// Whether ClickHouse renames it.
+    renamed: bool = true,
+    /// Whether it has answered. Before that, an error may be due to how it is asked.
+    works: bool = false,
+    /// Seconds to read at a time. Less once the server has stopped a query for its time or memory.
+    step: u64,
+    /// Seconds that could not be read, and why.
+    missed: u64 = 0,
+    why: str = "",
+}
+
+priv fn Log.from(l: Log) -> str {
+    let plain = "system.${l.name}"
+    let all = "merge('system', '^${l.name}(_[0-9]+)?$')"
+    match l.level { 0 => "clusterAllReplicas('default', ${all}) AS q", 1 => "clusterAllReplicas('default', ${plain}) AS q", 2 => "${all} AS q", _ => "${plain} AS q" }
+}
+
+/// Dates are the server's, so a day more at both ends; they are only there to find the rows quickly.
+priv fn when(from: u64, to: u64) -> str {
+    "q.event_date >= toDate(toDateTime(${from})) - 1 AND q.event_date <= toDate(toDateTime(${to})) + 1 AND q.event_time >= toDateTime(${from}) AND q.event_time < toDateTime(${to})"
+}
+
+/// What is left out because of this log, for a person.
+priv fn Log.note(l: Log, cloud: bool, user: str) -> str {
+    let out = ""
+    if l.works && cloud && l.level >= 2 { out = "Only this replica's ${l.name} could be read, not that of the others. " }
+    if l.works && l.renamed && l.level % 2 == 1 { out = "${out}Older ${l.name} tables, which ClickHouse has renamed, could not be read. " }
+    if !l.works && l.why != "" { return "Could not read system.${l.name}: ${l.why}" }
+    if l.missed > 0 { out = "${out}${hours_text(l.missed.to_f64())} of system.${l.name} could not be read: ${l.why}. The numbers are without ${if l.missed < 7200 { "that" } else { "those" }}." }
+    out.trim().clone()
+}
+
+/// Whether the server stopped a query because it was too much work.
+priv fn too_much(code: u32) -> bool { code == 159 || code == 160 || code == 241 || code == 158 || code == 307 }
+
+/// Runs `sql` over the log from the newest rows to the oldest, a piece at a time, as a week can be more
+/// than one query may read. `@LOG` stands for the table and `@WHEN` for the time.
+priv fn Log.read<T: slaughter.Row + std.Clone>(mut l: Log, mut s: Session, sql: str, from: u64, to: u64, wait: bool) -> Vec<T> needs { Shell } fails { slaughter.Error } {
+    let out: Vec<T> = []
+    let end = to
+    let given_up: u64 = 0
+    while end > from && !(l.why != "" && !l.works) {
+        // After a few hours in a row that are too much, the rest will be too.
+        if given_up == 3 { l.missed += end - from; break }
+        let start: u64 = if end - from > l.step { end - l.step } else { from }
+        if wait { std.sys.Stdio.write_err_bytes("\r\x1b[K${paint("Reading system.${l.name}, ${((to - end) * 100) / (to - from)}%", DIM, true)}") ?? () }
+        let bad: Option<slaughter.Error> = try {
+            for x in s.conn.rows_with<T>(sql.replace("@LOG", l.from()).replace("@WHEN", when(start, end)), s.own())? { out.push(x.clone()) }
+            .None
+        } catch { e => .Some(e) }
+        if wait { std.sys.Stdio.write_err_bytes("\r\x1b[K") ?? () }
+        let .Some(e) = move bad else { l.works = true; given_up = 0; end = start; continue }
+        let code: u32 = match e { .Server { code, .. } => code, _ => 0 }
+        if code == 0 { fail e }
+        let why = refusal(s, e, "system.${l.name}")
+        if !s.conn.ready() { s.reopen()? }
+        if too_much(code) {
+            if end - start > 3600 { l.step = (end - start) / 2; continue }
+            given_up += 1
+        } else if !l.works {
+            // Without the permission or the cluster for more, the server or the table at hand will do.
+            if l.level < 3 { l.level = if l.renamed { l.level + 1 } else { 3 } } else { l.why = why }
+            continue
+        }
+        l.missed += end - start
+        l.why = why
+        end = start
+    }
+    out
+}
+
+/// Why the server did not answer, without what it said, as that can hold values.
+priv fn refusal(s: Session, e: slaughter.Error, what: str) -> str {
+    let own = s.own_limit(e, "")
+    if own != "" { return own }
+    match e {
+        .Server { code, .. } if code == 497 => "this user may not. An admin can allow it with: GRANT SELECT ON ${what} TO ${name_text(s.cfg.user, false)}",
+        .Server { code, .. } if code == 60 => "the server does not keep it, or has not begun it yet",
+        .Server { code, .. } if code == 241 => "it took more memory than there is or this user may use",
+        .Server { code, .. } if code == 159 || code == 160 => "it took longer than this user's queries may",
+        .Server { code, .. } if code == 158 || code == 307 => "it is more than this user's queries may read",
+        .Server { code, .. } => "ClickHouse error ${code}",
+        _ => "no answer",
+    }
+}
+
+/// `35h`, or `40m` or `20s` when it is short.
+pub fn hours_text(secs: f64) -> str { if secs < 59.5 { "${secs.round().to_u64()}s" } else if secs < 5400.0 { "${(secs / 60.0).round().to_u64()}m" } else { "${(secs / 3600.0).round().to_u64()}h" } }
+
+/// Seconds of the window that the log of one server covers, given the hours that have rows. A run of hours
+/// begins with its first row, as that may be when the log began.
+pub fn covered(hours: Vec<Hour>, host: str, from: u64, to: u64) -> f64 {
+    let mine: Map<str, u64> = Map.new()
+    for h in hours { if h.host == host { let _ = mine.insert("${h.hour}", std.num.min<u64>(mine.get("${h.hour}") ?? std.u64.MAX, h.since)) } }
+    let sum: u64 = 0
+    for k in from / 3600..(to - 1) / 3600 + 1 {
+        let since = mine.get("${k}") ?? std.u64.MAX
+        if since == std.u64.MAX { continue }
+        let start = std.num.max<u64>(from, k * 3600)
+        // Nobody runs a query every second, so the first minutes of the window count.
+        if since > start + 300 && (mine.get("${k - 1}") ?? std.u64.MAX) == std.u64.MAX { start = since }
+        sum += std.num.min<u64>(to, (k + 1) * 3600) - start
+    }
+    sum.to_f64()
+}
+
+/// The lowest and highest of some numbers. Both are 0 if there are none.
+@derive(Copy)
+pub struct Range { low: f64 = 0.0, high: f64 = 0.0 }
+
+/// How the CPU and memory of the servers were used.
+pub struct Whole {
+    hosts: Vec<str> = [],
+    /// Seconds of CPU used, and there to be used. Nothing if it is not known.
+    used: Option<f64> = .None,
+    had: Option<f64> = .None,
+    /// The fewest and most CPUs and bytes of memory that a server had.
+    cpus: Range = Range {},
+    memory: Range = Range {},
+    /// All that queries used, and their failures at a memory limit.
+    queries: f64 = 0.0,
+    starved: u64 = 0,
+    /// Whether the query log has anything. Without it, no failures are not good news.
+    logged: bool = false,
+    merges: Option<f64> = .None,
+    /// The same, and all CPU, in the hours that both logs cover. Only these can be compared.
+    both_queries: f64 = 0.0, both_merges: f64 = 0.0, both: f64 = 0.0,
+    /// The share of the CPUs in use in the busiest hundredth of the seconds, on the busiest server.
+    busy: Option<f64> = .None,
+    /// The lowest and highest of the servers' usual memory, and the most of any. It is logged once a second, so
+    /// a query that came and went in between can have had more.
+    usual: Range = Range {},
+    top: f64 = 0.0,
+}
+
+/// Takes in one more. 0 stands for what is not known.
+priv fn Range.with(r: Range, v: f64) -> Range {
+    if v <= 0.0 { r } else if r.high == 0.0 { Range { low: v, high: v } } else { Range { low: std.num.min<f64>(r.low, v), high: std.num.max<f64>(r.high, v) } }
+}
+
+/// Puts the logs together, of which each can reach back to another time. OPTIMIZE runs its merge itself on a
+/// plain MergeTree, and the CPU of that is in the log of queries and in that of merges.
+pub fn Whole.of(metrics: Vec<Hour>, levels: Vec<Level>, sizes: Vec<Size>, queries: Vec<Spent>, merges: Option<Vec<Hour>>, from: u64, to: u64) -> Whole {
+    let w = Whole { logged: queries.len() > 0 }
+    let size: Map<str, f64> = Map.new()
+    let last: Map<str, f64> = Map.new()
+    let any: f64 = 0.0
+    for x in sizes {
+        w.memory = w.memory.with(x.memory)
+        if x.cpus <= 0.0 { continue }
+        w.cpus = w.cpus.with(x.cpus)
+        let _ = size.insert("${x.host}\n${x.hour}", x.cpus)
+        let _ = last.insert(x.host.clone(), x.cpus)
+        any = x.cpus
+    }
+    let ran: Map<str, u64> = Map.new()
+    let used: f64 = 0.0
+    let had: f64 = 0.0
+    for m in metrics {
+        if !w.hosts.any({ h => h == m.host }) { w.hosts.push(m.host.clone()) }
+        let _ = ran.insert("${m.host}\n${m.hour}", 1)
+        used += m.cpu
+        had += (size.get("${m.host}\n${m.hour}") ?? last.get(m.host) ?? any) * m.secs
+    }
+    let logged: Vec<Hour> = []
+    let shared: Map<str, u64> = Map.new()
+    let twice: f64 = 0.0
+    let both_twice: f64 = 0.0
+    for q in queries {
+        w.queries += q.cpu
+        w.starved += q.starved
+        twice += q.merged
+        logged.push(Hour { host: q.host.clone(), hour: q.hour, cpu: q.cpu, since: q.since })
+        if !w.hosts.any({ h => h == q.host }) { w.hosts.push(q.host.clone()) }
+        let key = "${q.host}\n${q.hour}"
+        if (ran.get(key) ?? 0) == 1 { w.both_queries += q.cpu; both_twice += q.merged; let _ = shared.insert(key, 1) }
+    }
+    if merges is .Some(list) {
+        let all: f64 = 0.0
+        for m in list { all += m.cpu; if !w.hosts.any({ h => h == m.host }) { w.hosts.push(m.host.clone()) }; if (shared.get("${m.host}\n${m.hour}") ?? 0) == 1 { w.both_merges += m.cpu } }
+        w.merges = .Some(std.num.max<f64>(0.0, all - twice))
+        w.both_merges = std.num.max<f64>(0.0, w.both_merges - both_twice)
+    }
+    for m in metrics { if (shared.get("${m.host}\n${m.hour}") ?? 0) == 1 { w.both += m.cpu } }
+    if metrics.len() > 0 { w.used = .Some(used) } else { for h in w.hosts { had += covered(logged, h, from, to) * (last.get(h) ?? any) } }
+    if had > 0.0 { w.had = .Some(had) }
+    for l in levels {
+        w.usual = w.usual.with(l.usual)
+        w.top = std.num.max<f64>(w.top, l.top)
+        let n = last.get(l.host) ?? any
+        if n > 0.0 { w.busy = .Some(std.num.max<f64>(w.busy ?? 0.0, l.busy / n)) }
+    }
+    w
+}
+
+priv fn cpus_text(n: f64) -> str {
+    if (n - n.round()).abs() < 0.05 { return "${n.round().to_u64()}" }
+    let s = ""
+    std.text.push_f64(mut s, n, 1)
+    s
+}
+
+priv fn sizes_text(r: Range) -> str { let (low, high) = (size_text(r.low), size_text(r.high)); if low == high { low } else { "${low} to ${high}" } }
+
+/// What it all comes to: a line for the CPU, one for what took it, and one for memory.
+pub fn Whole.lines(w: Whole, color: bool) -> Vec<str> {
+    let many = w.hosts.len() > 1
+    let each: str = if many { " each" } else { "" }
+    let who: str = "${if many { "${w.hosts.len()} servers with " } else { "" }}${if w.cpus.high - w.cpus.low > 0.05 { "${cpus_text(w.cpus.low)} to " } else { "" }}${cpus_text(w.cpus.high)} ${if w.cpus.high == 1.0 { "CPU" } else { "CPUs" }}${each}"
+    // The share of `v` in what the machines could have done.
+    let had = w.had ?? 0.0
+    let of: str = if had > 0.0 { " of ${who}" } else { ". How many CPUs there are is not known" }
+    let out: Vec<str> = []
+    let first: Vec<(str, str)> = []
+    if w.used is .Some(used) {
+        let busy: str = match w.busy { .Some(b) => ". In the busiest 1% of seconds ${percent_text(b)}${if b < 1.0 { " or more" } else { "" }}", .None => "" }
+        first.push(("CPU", "${if had > 0.0 { "${percent_text(used / had)}${of}, ${span_text(used)} in all" } else { "${span_text(used)} in all${of}" }}${busy}"))
+        let (queries, merges, all) = (w.both_queries, w.both_merges, w.both)
+        if all > 0.0 {
+            // Queries count for the hour in which they end, so the sum can be a little over.
+            let rest = std.num.max<f64>(0.0, 1.0 - (queries + merges) / all)
+            let more: str = if w.queries > queries * 1.03 + 1.0 { ". That is for the hours that both logs cover; in all, queries took ${span_text(w.queries)}" } else { "" }
+            first.push(("", "queries ${percent_text(queries / all)}, ${if w.merges is .Some(_) { "merges and mutations ${percent_text(merges / all)}, other work ${percent_text(rest)}" } else { "merges not known, so the rest is ${percent_text(rest)}" }}${more}"))
+        } else if w.queries > 0.0 { first.push(("", "queries took ${span_text(w.queries)}, at other times than those of this number")) }
+    } else {
+        first.push(("CPU", "queries ${span_text(w.queries)}${if had > 0.0 { ", ${percent_text(w.queries / had)}${of}" } else { of }}"))
+        first.push(("", match w.merges { .Some(m) => "merges and mutations ${span_text(m)}${if had > 0.0 { ", ${percent_text(m / had)}" } else { "" }}", .None => "merges and mutations not known" }))
+    }
+    let failed: str = if !w.logged { "how many queries failed at a memory limit is not known" } else if w.starved == 0 { "no query failed at a memory limit" } else { "${count_text(w.starved.to_f64())} ${if w.starved == 1 { "query" } else { "queries" }} failed at a memory limit" }
+    let memory: str = if w.memory.high > 0.0 { " of ${sizes_text(w.memory)}${each}" } else { "" }
+    first.push(("Memory", if w.top > 0.0 { "mostly ${sizes_text(w.usual)}, highest reading ${size_text(w.top)}${memory}; ${failed}" } else { "how much was in use is not known${if memory != "" { ",${memory}" } else { "" }}; ${failed}" }))
+    for (name, text) in first { out.push("${paint(fit(name, 8, false), LABEL, color)}${text}") }
+    out
+}
+
+/// `queries 35h`, or nothing if the log covers all of the window. One number for each server.
+pub fn cover_text(what: str, list: Vec<f64>, window: f64) -> str {
+    let slack = std.num.max<f64>(300.0, window * 0.03)
+    if list.len() > 0 && list.all({ v => v >= window - slack }) { return "" }
+    let r = Range {}
+    for v in list { r = r.with(std.num.max<f64>(v, 1.0)) }
+    if r.high <= 1.0 { return "${what} nothing" }
+    let low: str = if r.low <= 1.0 { "nothing" } else { hours_text(r.low) }
+    if list.len() == 1 { return "${what} ${hours_text(r.low)}" }
+    if list.len() == 2 { return "${what} ${hours_text(r.high)} on one server and ${low} on the other" }
+    "${what} ${low} to ${hours_text(r.high)} on each of ${list.len()} servers"
+}
+
+/// Adds up what came in pieces. Memory cannot be added up over runs, so of that it keeps the highest peak.
+/// The typical memory is the median of each piece, by its number of runs.
+pub fn add_up(list: Vec<Spent>, kind: u8) -> Vec<Spent> {
+    let out: Vec<Spent> = []
+    let at: Map<str, u64> = Map.new()
+    for x in list {
+        if x.kind != kind { continue }
+        let key = "${x.hash} ${x.first} ${x.user}\n${x.agent}"
+        let i = at.get(key) ?? out.len()
+        if i == out.len() { let _ = at.insert(key, i); out.push(x.clone()); continue }
+        let y = out[i].clone()
+        let runs = std.num.max<f64>(1.0, (x.runs + y.runs).to_f64())
+        y.usual = (y.usual * y.runs.to_f64() + x.usual * x.runs.to_f64()) / runs
+        y.cpu += x.cpu
+        y.runs += x.runs
+        y.ms += x.ms
+        y.bytes += x.bytes
+        y.starved += x.starved
+        if x.most > y.most { y.most = x.most; y.at = x.at }
+        if x.peak > y.peak { y.peak = x.peak; y.peak_at = x.peak_at }
+        out[i] = y
+    }
+    out
+}
+
+/// The first `n` by CPU.
+pub fn by_cpu(list: Vec<Spent>, n: u64) -> Vec<Spent> {
+    let out = list.clone()
+    out.sort_by({ (a: Spent, b: Spent) -> std.Ordering => if a.cpu > b.cpu { .Less } else if a.cpu < b.cpu { .Greater } else { b.runs.cmp(a.runs) } })
+    out[0..std.num.min<u64>(n, out.len())].to_vec()
+}
+
+/// The first `n` by the most memory of one run. The two that failed most at a memory limit are always
+/// there, as with a low limit such a query is not among the biggest.
+pub fn by_memory(list: Vec<Spent>, n: u64) -> Vec<Spent> {
+    let all = list.clone()
+    all.sort_by({ (a: Spent, b: Spent) -> std.Ordering => if a.starved != b.starved { b.starved.cmp(a.starved) } else if a.peak > b.peak { .Less } else if a.peak < b.peak { .Greater } else { b.runs.cmp(a.runs) } })
+    let out: Vec<Spent> = []
+    let rest: Vec<Spent> = []
+    for x in all { if x.starved > 0 && out.len() < 2 { out.push(x.clone()) } else { rest.push(x.clone()) } }
+    rest.sort_by({ (a: Spent, b: Spent) -> std.Ordering => if a.peak > b.peak { .Less } else if a.peak < b.peak { .Greater } else { b.runs.cmp(a.runs) } })
+    for x in rest { if out.len() < n { out.push(x.clone()) } }
+    out.sort_by({ (a: Spent, b: Spent) -> std.Ordering => if a.peak > b.peak { .Less } else if a.peak < b.peak { .Greater } else { b.runs.cmp(a.runs) } })
+    out
+}
+
+/// The hash, user and agent of a query, and whether it is one of its own.
+priv fn shape_sql() -> str { "q.normalized_query_hash AS hash, toValidUTF8(toString(q.initial_user)) AS user, ${agent_sql(false)} AS agent, toUInt8(q.is_initial_query + 1) AS first" }
+
+/// Types are compared by number, as the enum can differ between renamed tables, and `merge` makes a plain
+/// number of it then.
+priv const DONE: str = "toInt8(q.type) > 1 AND NOT startsWith(q.initial_query_id, 'slaughter-drain-')"
+
+/// Everything in one go over the log: shapes, users and hours. A distributed query has a row on each server
+/// that took part, with the CPU of that server alone, so CPU is the sum of all rows. The row of the first
+/// server has what all of them read, so runs and bytes count only there. An async insert and the flush that
+/// writes it have a row each, with their own CPU. Failed queries used CPU too, so they count.
+/// A key that a set does not group by is 0. (`grouping()` would say so too, but fails over a cluster on 26.3.)
+pub fn spent_sql(cpu: str) -> str {
+    "SELECT toUInt8(multiIf(hour > 0, 2, first > 0, 0, 1)) AS kind, ${shape_sql()}, toString(q.hostname) AS host, toUInt64(intDiv(toUnixTimestamp(q.event_time), 3600)) AS hour, toUInt64(min(toUnixTimestamp(q.event_time))) AS since, sum(${cpu}) / 1e6 AS cpu, if(kind = 0, count(), countIf(q.is_initial_query = 1)) AS runs, toFloat64(sum(q.query_duration_ms)) AS ms, toFloat64(if(kind = 0, sum(q.read_bytes), sumIf(q.read_bytes, q.is_initial_query = 1))) AS bytes, max(${cpu}) / 1e6 AS most, toUInt64(argMax(toUnixTimestamp(q.event_time), ${cpu})) AS at, sumIf(${cpu}, q.query_kind = 'Optimize') / 1e6 AS merged, toFloat64(max(q.memory_usage)) AS peak, toUInt64(argMax(toUnixTimestamp(q.event_time), q.memory_usage)) AS peak_at, toFloat64(quantileBFloat16(0.5)(q.memory_usage)) AS usual, if(kind = 0, countIf(q.exception_code = 241), countIf(q.exception_code = 241 AND q.is_initial_query = 1)) AS starved FROM @LOG WHERE @WHEN AND ${DONE} GROUP BY GROUPING SETS ((hash, user, agent, first), (user, agent), (host, hour)) QUALIFY row_number() OVER (PARTITION BY kind ORDER BY cpu DESC) <= 500 OR row_number() OVER (PARTITION BY kind ORDER BY peak DESC) <= 500 OR row_number() OVER (PARTITION BY kind ORDER BY starved DESC) <= 100"
+}
+
+/// The run with the most `what` of each of these. Its text is read only here, as that of all queries is a lot.
+priv fn sample_sql(list: Vec<Spent>, what: str, memory: bool, o: TopOptions) -> str {
+    let at = std.text.join(list.map({ x => "toDateTime(${if memory { x.peak_at } else { x.at }})" }), ", ")
+    let which = std.text.join(list.map({ x => "${x.hash}" }), ", ")
+    // In a query that does not parse, nobody can tell where the values are.
+    let text: str = if o.text && !o.values { "if(q.exception_code = 62, '(syntax error, --values shows the query)', ${text_sql("q.query", o)})" } else { text_sql("q.query", o) }
+    "SELECT ${shape_sql()}, toValidUTF8(q.initial_query_id) AS id, toString(q.query_kind) AS kind, ${text} AS query, toValidUTF8(arrayStringConcat(arrayMap(x -> toString(x), q.tables), ', ')) AS tables FROM @LOG WHERE @WHEN AND ${DONE} AND q.event_time IN (${at}) AND q.normalized_query_hash IN (${which}) ORDER BY ${what} DESC LIMIT 1 BY hash, user, agent, first"
+}
+
+/// The tables on which a query needed this privilege.
+priv fn allowed_sql(what: str) -> str { "arrayMap(p -> extract(p, ' ON (.*)$'), arrayFilter(p -> startsWith(p, '${what}'), privileges))" }
+
+/// When a query last read each of these tables. `tables` also has the table that an insert writes to, and
+/// what an insert reads shows only in the privileges it needed. A materialized view reads what is being
+/// inserted, not the table, but needs the privilege for that too: so not if it also had to insert there.
+/// CREATE reads only if it also inserts, as in CREATE TABLE ... AS SELECT; for a view it just checks.
+priv fn last_read_sql(names: Vec<str>) -> str {
+    "SELECT toValidUTF8(name) AS name, toUInt64(max(at)) AS last FROM (SELECT arrayJoin(arrayDistinct(arrayConcat(if(kind = 'Select', named, []), arrayFilter(n -> NOT has(${allowed_sql("INSERT")}, n), ${allowed_sql("SELECT")})))) AS name, at FROM (SELECT arrayMap(x -> toString(x), q.tables) AS named, arrayMap(x -> toString(x), q.used_privileges) AS privileges, toString(q.query_kind) AS kind, max(toUnixTimestamp(q.event_time)) AS at FROM @LOG WHERE @WHEN AND toInt8(q.type) IN (2, 4) AND (q.query_kind NOT IN ('Insert', 'AsyncInsertFlush') OR length(q.tables) != 1) GROUP BY named, privileges, kind) WHERE kind != 'Create' OR arrayExists(p -> startsWith(p, 'INSERT'), privileges)) WHERE name IN (${quote_all(names)}) GROUP BY name"
+}
+
+/// A table as the log may write it: ClickHouse puts quotes only where it thinks they are needed.
+pub fn log_names(database: str, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in [database.clone(), quote_name(database)] { for n in [name.clone(), quote_name(name)] { out.push("${d}.${n}") } }
+    out
+}
+
+priv fn stored_sql() -> str {
+    "SELECT toValidUTF8(t.d) AS database, toValidUTF8(t.n) AS name, toValidUTF8(ifNull(v.name, '')) AS view, t.bytes AS bytes, t.packed AS packed, t.raw AS raw, t.rows AS rows, t.all AS all FROM (SELECT p.database AS d, p.table AS n, toFloat64(sum(p.bytes_on_disk)) AS bytes, toFloat64(sum(p.data_compressed_bytes)) AS packed, toFloat64(sum(p.data_uncompressed_bytes)) AS raw, toFloat64(sum(p.rows)) AS rows, sum(bytes) OVER () AS all FROM system.parts AS p WHERE p.active AND p.database != 'system' GROUP BY d, n ORDER BY bytes DESC, d, n LIMIT ${TABLES}) AS t LEFT JOIN (SELECT database, concat('.inner_id.', toString(uuid)) AS kept, name FROM system.tables WHERE engine = 'MaterializedView') AS v ON v.database = t.d AND v.kept = t.n ORDER BY bytes DESC, database, name"
+}
+
+/// Each replica has system logs of its own, unlike the tables of a cloud service, which they share.
+priv const STORED_LOGS_SQL: str = "SELECT hostName() AS host, toValidUTF8(replaceRegexpOne(q.table, '_[0-9]+$', '')) AS name, toFloat64(sum(q.bytes_on_disk)) AS bytes, toFloat64(sum(q.data_compressed_bytes)) AS packed, toFloat64(sum(q.data_uncompressed_bytes)) AS raw, toFloat64(sum(q.rows)) AS rows FROM @LOG WHERE q.active AND q.database = 'system' GROUP BY host, name ORDER BY bytes DESC"
+
+priv fn quote_all(list: Vec<str>) -> str { std.text.join(list.map({ x => quote_text(x) }), ", ") }
+
+priv fn columns_of_sql(list: Vec<Stored>) -> str {
+    "SELECT toValidUTF8(c.database) AS database, toValidUTF8(c.table) AS table, toValidUTF8(c.name) AS name, toValidUTF8(c.type) AS kind, toFloat64(c.data_compressed_bytes) AS packed, toFloat64(c.data_uncompressed_bytes) AS raw FROM system.columns AS c WHERE c.database IN (${quote_all(list.map({ t => t.database.clone() }))}) AND c.table IN (${quote_all(list.map({ t => t.name.clone() }))}) AND c.data_compressed_bytes > 0 ORDER BY packed DESC, database, table, name LIMIT 100"
+}
+
+/// `4.2x`
+priv fn ratio_text(raw: f64, packed: f64) -> str {
+    if packed <= 0.0 || raw <= 0.0 { return "" }
+    let s = ""
+    std.text.push_f64(mut s, raw / packed, if raw / packed >= 100.0 { 0 } else { 1 })
+    "${s}x"
+}
+
+/// The name of a table, or of the view that keeps its rows in it.
+priv fn Stored.title(t: Stored) -> str { if t.view != "" { "${name_text(t.database, false)}.${name_text(t.view, false)} (view)" } else { "${name_text(t.database, false)}.${name_text(t.name, false)}" } }
+
+/// How to draw: `width` is 0 where nothing is cut.
+priv struct Page { color: bool, width: u64, wide: u64, agent: bool }
+
+priv fn Page.of(o: TopOptions, agent: bool) -> Page {
+    Page { color: o.look.color, width: o.look.width, wide: if o.look.width > 0 { o.look.width } else { 1_000_000 }, agent }
+}
+
+priv fn Page.head(p: Page, s: str) -> str { let l = Strip.new(p.wide, p.color, ""); l.put(s, LABEL); l.end() }
+
+/// A share, with a bar where there is room.
+priv fn Page.share(p: Page, mut l: Strip, v: f64) {
+    l.put("${fit(percent_text(v), 4, true)} ", "1")
+    if p.width >= 100 { l.fill(v, 8); l.put(" ", "") }
+}
+
+priv fn Page.bar(p: Page) -> str { if p.width >= 100 { " ".repeat(9) } else { "" } }
+
+/// Shapes of queries by the CPU that they used, of `all`, or by the most memory of one run.
+pub fn shape_lines(list: Vec<Spent>, samples: Vec<Heaviest>, memory: bool, all: f64, o: TopOptions, agent: bool) -> Vec<str> {
+    let p = Page.of(o, agent)
+    let agents: u64 = 0
+    let users: u64 = 4
+    for x in list { agents = wider(agents, x.agent); users = wider(users, x.user) }
+    users = std.num.min<u64>(users, 12)
+    agents = agent_room(agents, if p.width > 0 { p.width } else { 200 })
+    // The ID is long, so on a narrow screen it goes on a line of its own.
+    let beside = p.width == 0 || p.width >= 150
+    let run: str = if memory { "BIGGEST RUN" } else { "HEAVIEST RUN" }
+    let numbers: str = if memory { "${fit("PEAK", 8, true)}  ${fit("TYPICAL", 8, true)}  ${fit("RUNS", 6, true)}  ${fit("FAILED", 6, true)}  ${fit("AVG", 6, true)}" } else { "${fit("CPU", 4, true)} ${p.bar()}${fit("TIME", 7, true)}  ${fit("RUNS", 6, true)}  ${fit("AVG", 6, true)}  ${fit("READ", 8, true)}" }
+    let out: Vec<str> = [p.head("${numbers}  ${fit("USER", users, false)}  ${agent_cell("AGENT", agents)}${if beside { "${fit(run, 36, false)}  " } else { "" }}QUERY")]
+    let sum: f64 = 0.0
+    for x in list {
+        sum += x.cpu
+        let id = ""
+        let kind = ""
+        let query = ""
+        let tables = ""
+        for s in samples { if s.hash == x.hash && s.user == x.user && s.agent == x.agent && s.first == x.first { id = visible(s.id, false); kind = s.kind.clone(); query = one_line(s.query); tables = visible(s.tables, false) } }
+        if p.agent { query = cut_to(query, 200); tables = cut_to(tables, 200) }
+        let l = Strip.new(p.wide, p.color, "")
+        let ms = x.ms / std.num.max<f64>(1.0, x.runs.to_f64())
+        let time = fit(ms_text(ms), 6, true)
+        if memory {
+            l.put("${fit(size_text(x.peak), 8, true)}  ", if heat(x.peak, 1.0e9, 1.0e10) == "" { "1" } else { heat(x.peak, 1.0e9, 1.0e10) })
+            // The median is a little rounded, which must not show when there is only one.
+            l.put("${fit(size_text(if x.runs == 1 { x.peak } else { x.usual }), 8, true)}  ${fit(count_text(x.runs.to_f64()), 6, true)}  ", "")
+            l.put("${fit(if x.starved > 0 { count_text(x.starved.to_f64()) } else { "" }, 6, true)}  ", FRESH)
+            l.put("${time}  ", heat(ms, 1000.0, 10_000.0))
+        } else {
+            p.share(mut l, if all > 0.0 { x.cpu / all } else { 0.0 })
+            l.put("${fit(span_text(x.cpu), 7, true)}  ${fit(count_text(x.runs.to_f64()), 6, true)}  ", "")
+            l.put("${time}  ", heat(ms, 1000.0, 10_000.0))
+            l.put("${fit(size_text(x.bytes), 8, true)}  ", "")
+        }
+        l.put("${fit(visible(x.user, false), users, false)}  ", "")
+        l.put(agent_cell(x.agent, agents), BONE)
+        if beside { l.put("${fit(id, if p.width == 0 { std.num.max<u64>(36, std.text.str_width(id)) } else { 36 }, false)}  ", DIM) }
+        if x.first == 1 { l.put("part of a distributed query: ", DIM) }
+        if query != "" { l.sql(query) } else { l.put("${kind}${if tables != "" { "  ${tables}" } else { "" }}", "") }
+        out.push(l.end().trim_end().clone())
+        if !beside && id != "" { out.push(paint(cut_to("      ${std.text.ascii_lower_str(run)} ${id}", p.wide), DIM, p.color)) }
+    }
+    if !memory { p.rest(all, sum, "all other queries", mut out) }
+    out
+}
+
+/// What is not in the list.
+priv fn Page.rest(p: Page, all: f64, sum: f64, what: str, mut out: Vec<str>) {
+    if all <= 0.0 || sum >= all * 0.995 { return }
+    let l = Strip.new(p.wide, p.color, "")
+    p.share(mut l, 1.0 - sum / all)
+    l.put("${fit(span_text(all - sum), 7, true)}  ${what}", DIM)
+    out.push(l.end())
+}
+
+pub fn user_lines(list: Vec<Spent>, all: f64, o: TopOptions) -> Vec<str> {
+    let p = Page.of(o, false)
+    let users: u64 = 4
+    for x in list { users = wider(users, x.user) }
+    users = std.num.min<u64>(users, 40)
+    let agents = list.any({ x => x.agent != "" })
+    let out: Vec<str> = [p.head("${fit("CPU", 4, true)} ${p.bar()}${fit("TIME", 7, true)}  ${fit("QUERIES", 7, true)}  ${fit("READ", 8, true)}  ${fit("PEAK MEM", 8, true)}  ${if agents { "${fit("USER", users, false)}  AGENT" } else { "USER" }}")]
+    let sum: f64 = 0.0
+    for x in list {
+        sum += x.cpu
+        let l = Strip.new(p.wide, p.color, "")
+        p.share(mut l, if all > 0.0 { x.cpu / all } else { 0.0 })
+        l.put("${fit(span_text(x.cpu), 7, true)}  ${fit(count_text(x.runs.to_f64()), 7, true)}  ${fit(size_text(x.bytes), 8, true)}  ", "")
+        l.put("${fit(size_text(x.peak), 8, true)}  ", heat(x.peak, 1.0e9, 1.0e10))
+        l.put(fit(visible(x.user, false), users, false), "")
+        if x.agent != "" { l.put("  ${visible(x.agent, false)}", BONE) }
+        out.push(l.end().trim_end().clone())
+    }
+    p.rest(all, sum, "all other users", mut out)
+    out
+}
+
+/// A row of the tables: sizes, whether it was read, and the name.
+priv fn Page.stored(p: Page, bytes: f64, all: f64, raw: f64, packed: f64, rows: f64, read: str, name: str, note: str) -> str {
+    let l = Strip.new(p.wide, p.color, "")
+    p.share(mut l, if all > 0.0 { bytes / all } else { 0.0 })
+    l.put("${fit(size_text(bytes), 8, true)}  ${fit(ratio_text(raw, packed), 6, true)}  ${fit(count_text(rows), 6, true)}  ", "")
+    l.put("${fit(read, 11, false)}  ", if read.starts_with("not ") { RUST } else { "" })
+    l.put(name, "")
+    if note != "" { l.put("  ${note}", DIM) }
+    l.end()
+}
+
+/// The biggest tables, with the system logs of all replicas as one of them. `read` has a text for each table.
+pub fn table_lines(list: Vec<Stored>, read: Vec<str>, logs: Vec<StoredLog>, o: TopOptions) -> Vec<str> {
+    let p = Page.of(o, false)
+    let sys = StoredLog { host: "", name: "", bytes: 0.0, packed: 0.0, raw: 0.0, rows: 0.0 }
+    let hosts: Vec<str> = []
+    let each: Vec<(str, f64)> = []
+    for x in logs {
+        sys.bytes += x.bytes
+        sys.packed += x.packed
+        sys.raw += x.raw
+        sys.rows += x.rows
+        if !hosts.any({ h => h == x.host }) { hosts.push(x.host.clone()) }
+        let new = true
+        for i in 0..each.len() { if each[i].0 == x.name { each[i] = (x.name.clone(), each[i].1 + x.bytes); new = false } }
+        if new { each.push((x.name.clone(), x.bytes)) }
+    }
+    each.sort_by({ (a: (str, f64), b: (str, f64)) -> std.Ordering => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { a.0.cmp(b.0) } })
+    let all = sys.bytes + if list.len() > 0 { list[0].all } else { 0.0 }
+    let out: Vec<str> = [p.head("${fit("DISK", 4, true)} ${p.bar()}${fit("SIZE", 8, true)}  ${fit("RATIO", 6, true)}  ${fit("ROWS", 6, true)}  ${fit("READ", 11, false)}  TABLE")]
+    let shown = sys.bytes < all * 0.01
+    let sum: f64 = 0.0
+    let put = 0
+    for i in 0..list.len() + 1 {
+        if put >= TABLES { break }
+        if !shown && (i == list.len() || sys.bytes >= list[i].bytes) {
+            shown = true
+            put += 1
+            sum += sys.bytes
+            let top: Vec<str> = []
+            for k in 0..std.num.min<u64>(3, each.len()) { top.push("${visible(each[k].0, false)} ${size_text(each[k].1)}") }
+            out.push(p.stored(sys.bytes, all, sys.raw, sys.packed, sys.rows, "", "system logs", "${if hosts.len() > 1 { "of ${hosts.len()} servers, " } else { "" }}${std.text.join(top, ", ")}"))
+        }
+        if i == list.len() || put >= TABLES { break }
+        let t = list[i]
+        put += 1
+        sum += t.bytes
+        out.push(p.stored(t.bytes, all, t.raw, t.packed, t.rows, if i < read.len() { read[i] } else { "" }, t.title(), ""))
+    }
+    if sum < all * 0.995 { out.push(paint(cut_to("${fit(percent_text(1.0 - sum / all), 4, true)} ${p.bar()}${fit(size_text(all - sum), 8, true)}  all other tables", p.wide), DIM, p.color)) }
+    out
+}
+
+priv fn column_lines(list: Vec<StoredColumn>, tables: Vec<Stored>, o: TopOptions) -> Vec<str> {
+    let p = Page.of(o, false)
+    let out: Vec<str> = []
+    for c in list {
+        if out.len() > COLUMNS { break }
+        for t in tables {
+            if t.database != c.database || t.name != c.table { continue }
+            if out.len() == 0 { out.push(p.head("${fit("SIZE", 8, true)}  ${fit("OF TABLE", 8, true)}  ${fit("RATIO", 6, true)}  COLUMN")) }
+            let l = Strip.new(p.wide, p.color, "")
+            l.put("${fit(size_text(c.packed), 8, true)}  ", "1")
+            l.put("${fit(percent_text(if t.packed > 0.0 { c.packed / t.packed } else { 0.0 }), 8, true)}  ${fit(ratio_text(c.raw, c.packed), 6, true)}  ${name_text(c.name, true)}", "")
+            l.put(" of ", DIM)
+            l.put(t.title(), "")
+            l.put("  ${visible(c.kind, false)}", DIM)
+            out.push(l.end())
+        }
+    }
+    out
+}
+
+/// Prints a section as soon as it is there. False if nobody is reading any more.
+priv fn show(lines: Vec<str>, notes: Vec<str>, first: bool, o: TopOptions) -> bool needs { std.sys.Stdio } fails { slaughter.Error } {
+    if lines.len() == 0 && !notes.any({ n => n != "" }) { return true }
+    let text = std.bytes.Bytes.new()
+    if !first { text.push_byte('\n') }
+    for l in lines { text.push_str(l); text.push_byte('\n') }
+    // Not cut, as a note can end with a statement to copy.
+    for n in notes { if n != "" { text.push_str(paint(visible(n, false), DIM, o.look.color)); text.push_byte('\n') } }
+    write_out(text.view_of())?
+}
+
+/// Runs `sql` on the server at hand, which may fail without taking the rest with it.
+priv fn here<T: slaughter.Row>(mut s: Session, sql: str, what: str, mut notes: Vec<str>) -> Vec<T> needs { slaughter.Dial } fails { slaughter.Error } {
+    try { s.conn.rows_with<T>(sql, s.own())? } catch { e => {
+        let code: u32 = match e { .Server { code, .. } => code, _ => 0 }
+        if code == 0 { fail e }
+        notes.push("Could not read ${what}: ${refusal(s, e, what)}")
+        if !s.conn.ready() { s.reopen()? }
+        []
+    } }
+}
+
+priv const SIZE_METRICS: str = "q.metric IN ('CGroupMaxCPU', 'OSUserTime', 'OSSystemTime', 'OSIdleTime', 'OSUserTimeNormalized', 'OSSystemTimeNormalized', 'OSIdleTimeNormalized', 'CGroupMemoryTotal', 'OSMemoryTotal')"
+
+/// `Normalized` is for one CPU, so the two together say how many there are. A limit can be absent, 0, or
+/// more than the machine has.
+priv const SIZE_SQL: str = "round(ifNotFinite(sumIf(q.value, q.metric IN ('OSUserTime', 'OSSystemTime', 'OSIdleTime')) / sumIf(q.value, q.metric IN ('OSUserTimeNormalized', 'OSSystemTimeNormalized', 'OSIdleTimeNormalized')), 0)) AS cores, avgIf(q.value, q.metric = 'CGroupMaxCPU' AND q.value > 0) AS quota, toFloat64(if(isFinite(quota) AND (quota < cores OR cores = 0), quota, cores)) AS cpus, maxIf(q.value, q.metric = 'OSMemoryTotal') AS whole, maxIf(q.value, q.metric = 'CGroupMemoryTotal') AS most, toFloat64(if(most > 0 AND (most < whole OR whole = 0), most, whole)) AS memory"
+
+pub fn run_drain(mut s: Session, w: Window, o: TopOptions, agent: bool) needs { Shell } fails { slaughter.Error } {
+    s.run = "${DRAIN_ID}${std.sys.Clock.now()}"
+    // It reads no JSON, so it needs no setting that a `readonly` user may not change.
+    s.cfg.json = false
+    s.reopen()?
+    let user = s.cfg.user.clone()
+    let cloud = s.cfg.host.ends_with(".clickhouse.cloud")
+    let wait = o.look.color && std.sys.Stdio.is_tty(2)
+    let bounds = if w.secs > 0 { "toUInt64(toUnixTimestamp(now()) + 1 - ${w.secs}) AS from, now + 1 AS to" } else {
+        "toUInt64(toUnixTimestamp(toDateTime('${w.first} 00:00:00', serverTimezone()))) AS from, least(now, toUInt64(toUnixTimestamp(toDateTime(toDate('${w.last}') + 1, serverTimezone())))) AS to"
+    }
+    let found = s.conn.rows_with<Bounds>("SELECT toUInt64(toUnixTimestamp(now())) AS now, ${bounds}, serverTimezone() AS zone", s.own())?
+    if found.len() != 1 { fail .Protocol("the server does not say what time it is") }
+    let (from, to) = (found[0].from, found[0].to)
+    if from >= to { fail .Usage("${w.first} has not begun yet on the server") }
+    let span = (to - from).to_f64()
+    let level: u64 = if cloud { 0 } else { 2 }
+
+    // Not every system lets ClickHouse read this counter, and then the other two are close.
+    let none: Vec<str> = []
+    let os = here<Count>(mut s, "SELECT count() AS n FROM system.events WHERE event = 'OSCPUVirtualTimeMicroseconds'", "system.events", mut none)?
+    let plain = os.len() == 1 && os[0].n == 0
+    let cpu: str = if plain { "(q.ProfileEvents['UserTimeMicroseconds'] + q.ProfileEvents['SystemTimeMicroseconds'])" } else { "q.ProfileEvents['OSCPUVirtualTimeMicroseconds']" }
+    let counter: str = if plain { "(q.ProfileEvent_UserTimeMicroseconds + q.ProfileEvent_SystemTimeMicroseconds)" } else { "q.ProfileEvent_OSCPUVirtualTimeMicroseconds" }
+
+    let hour = "toString(q.hostname) AS host, toUInt64(intDiv(toUnixTimestamp(q.event_time), 3600)) AS hour, toUInt64(min(toUnixTimestamp(q.event_time))) AS since"
+    // A row a second with all CPU that the server used, for queries and otherwise. Minutes with a row are those that it ran.
+    let metric_log = Log { name: "metric_log", level, step: 366 * DAY }
+    let metrics = metric_log.read<Hour>(mut s, "SELECT ${hour}, sum(${counter}) / 1e6 AS cpu, toFloat64(uniqExact(intDiv(toUnixTimestamp(q.event_time), 60)) * 60) AS secs FROM @LOG WHERE @WHEN GROUP BY host, hour", from, to, wait)?
+    // The counter is written a few times a second, or less, so a second can have the CPU of others.
+    let levels = metric_log.read<Level>(mut s, "SELECT toString(q.hostname) AS host, toFloat64(quantile(0.99)(${counter})) / 1e6 AS busy, toFloat64(quantile(0.5)(greatest(0, q.CurrentMetric_MemoryTracking))) AS usual, toFloat64(greatest(0, max(q.CurrentMetric_MemoryTracking))) AS top FROM @LOG WHERE @WHEN GROUP BY host", from, to, wait)?
+    // What the machine had, which can change on ClickHouse Cloud: the limit if there is one, or else all of it.
+    let size_log = Log { name: "asynchronous_metric_log", level, step: DAY }
+    let sizes = size_log.read<Size>(mut s, "SELECT toString(q.hostname) AS host, toUInt64(intDiv(toUnixTimestamp(q.event_time), 3600)) AS hour, ${SIZE_SQL} FROM @LOG WHERE @WHEN AND ${SIZE_METRICS} GROUP BY host, hour ORDER BY hour", from, to, wait)?
+    if !sizes.any({ x => x.cpus > 0.0 }) { sizes = here<Size>(mut s, "SELECT toString(hostName()) AS host, toUInt64(0) AS hour, ${SIZE_SQL} FROM system.asynchronous_metrics AS q WHERE ${SIZE_METRICS}", "system.asynchronous_metrics", mut none)? }
+
+    let query_log = Log { name: "query_log", level, step: DAY }
+    let spent = query_log.read<Spent>(mut s, spent_sql(cpu), from, to, wait)?
+    let part_log = Log { name: "part_log", level, step: 7 * DAY }
+    // New parts have none, as their CPU is that of the insert.
+    let merges = part_log.read<Hour>(mut s, "SELECT ${hour}, sumIf(${cpu}, toInt8(q.event_type) IN (2, 5)) / 1e6 AS cpu, toFloat64(0) AS secs FROM @LOG WHERE @WHEN GROUP BY host, hour", from, to, wait)?
+
+    let hours = spent.filter({ x => x.kind == 2 })
+    let whole = Whole.of(metrics, levels, sizes, hours, if merges.len() > 0 { .Some(merges.clone()) } else { .None }, from, to)
+    let logged: Vec<Hour> = hours.map({ x => Hour { host: x.host.clone(), hour: x.hour, cpu: x.cpu, since: x.since } })
+    let reach = whole.hosts.map({ h => covered(logged, h, from, to) })
+    let title: str = if w.secs > 0 { "last ${if w.secs % DAY == 0 && w.secs > DAY { "${w.secs / DAY}d" } else if w.secs % 3600 == 0 { "${w.secs / 3600}h" } else { "${w.secs / 60}m" }}" } else { "${w.first}${if w.last != w.first { " to ${w.last}" } else { "" }}, ${visible(found[0].zone, false)}" }
+    let lines: Vec<str> = [paint("${visible(s.cfg.host, false)}  ClickHouse ${s.conn.server.major}.${s.conn.server.minor}   ${title}", "1", o.look.color), ""]
+    let notes: Vec<str> = []
+    if metrics.len() > 0 || hours.len() > 0 { for l in whole.lines(o.look.color) { lines.push(l.clone()) } }
+    // What could not be read has a note of its own.
+    let short: Vec<str> = []
+    if metric_log.works && metric_log.missed == 0 { short.push(cover_text("CPU and memory", whole.hosts.map({ h => covered(metrics, h, from, to) }), span)) }
+    if query_log.works && query_log.missed == 0 { short.push(cover_text("queries", reach, span)) }
+    if part_log.works && part_log.missed == 0 { short.push(cover_text("merges", whole.hosts.map({ h => covered(merges, h, from, to) }), span)) }
+    short = short.filter({ x => x != "" })
+    if short.len() == 3 && short.all({ x => x.ends_with(" nothing") }) { notes.push("The logs have nothing from that time.") } else if short.len() > 0 { notes.push("Of these ${hours_text(span)} the logs have only: ${std.text.join(short, "; ")}.") }
+    for l in [metric_log.note(cloud, user), query_log.note(cloud, user), part_log.note(cloud, user)] { notes.push(l.clone()) }
+    if !show(lines, notes, true, o)? { return }
+
+    let used: f64 = 0.0
+    for x in hours { used += x.cpu }
+    if hours.len() > 0 {
+        let shapes = add_up(spent, 0)
+        for memory in [false, true] {
+            let list = if memory { by_memory(shapes, HUNGRY) } else { by_cpu(shapes, SHAPES) }
+            let first = to
+            let last = from
+            for x in list { let at: u64 = if memory { x.peak_at } else { x.at }; first = std.num.min<u64>(first, at); last = std.num.max<u64>(last, at) }
+            let text_log = Log { name: "query_log", level: query_log.level, step: 366 * DAY }
+            let samples = text_log.read<Heaviest>(mut s, sample_sql(list, if memory { "q.memory_usage" } else { cpu }, memory, o), first, last + 1, wait)?
+            let missing: str = if samples.len() < list.len() { "The text of ${if samples.len() == 0 { "these" } else { "some" }} queries could not be read${if text_log.why != "" { ": ${text_log.why}" } else { "" }}." } else { "" }
+            if !show(shape_lines(list, samples, memory, used, o, agent), [missing], false, o)? { return }
+        }
+        if !show(user_lines(by_cpu(add_up(spent, 1), USERS), used, o), [], false, o)? { return }
+    }
+
+    let more: Vec<str> = []
+    let tables = here<Stored>(mut s, stored_sql(), "system.parts", mut more)?
+    let parts = Log { name: "parts", level: if cloud { 1 } else { 3 }, renamed: false, step: 366 * DAY }
+    let stored = parts.read<StoredLog>(mut s, STORED_LOGS_SQL, from, to, false)?
+    if more.len() == 0 { more.push(parts.note(cloud, user)) }
+    if tables.len() + stored.len() == 0 {
+        if more.all({ n => n == "" }) { more.push("There are no tables that this user can see.") }
+        let _ = show([], more, false, o)?
+        return
+    }
+    // From the newest day back, until all of them have been read.
+    let last: Vec<u64> = tables.map({ _ => 0u64 })
+    let end = to
+    while query_log.works && hours.len() > 0 && end > from && last.any({ x => x == 0 }) {
+        let names: Vec<str> = []
+        for i in 0..tables.len() { if last[i] == 0 { for n in log_names(tables[i].database, tables[i].name) { names.push(n.clone()) } } }
+        let start: u64 = if end - from > DAY { end - DAY } else { from }
+        for r in query_log.read<LastRead>(mut s, last_read_sql(names), start, end, wait)? {
+            for i in 0..tables.len() { if log_names(tables[i].database, tables[i].name).any({ n => n == r.name }) { last[i] = std.num.max<u64>(last[i], r.last) } }
+        }
+        end = start
+    }
+    // One server that knows less can have had a read that nobody knows of.
+    let least = span
+    for v in reach { least = std.num.min<f64>(least, v) }
+    let known = query_log.works && query_log.missed == 0 && hours.len() > 0 && least > 0.0
+    let read: Vec<str> = last.map({ at => if at > 0 { if w.secs > 0 { "${hours_text((to - std.num.min<u64>(to, at)).to_f64())} ago" } else { "yes" } } else if known { "not in ${hours_text(least)}" } else { "not known" } })
+    if read.any({ x => x.starts_with("not in") }) { more.push("Not in ${hours_text(least)}: no query in the log of that time read it. ${if w.secs > 0 { "What came before" } else { "Any other time" }} is not known.") }
+    let bodies = table_lines(tables, read, stored, o)
+    if !show(bodies, more, false, o)? || tables.len() == 0 { return }
+    let failed: Vec<str> = []
+    let columns = here<StoredColumn>(mut s, columns_of_sql(tables), "system.columns", mut failed)?
+    let _ = show(column_lines(columns, tables, o), failed, false, o)?
+}
