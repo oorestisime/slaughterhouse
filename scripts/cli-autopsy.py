@@ -9,6 +9,7 @@ OURS = [os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + "/bin/slau
 # Letters only, as ClickHouse takes long names with digits for values.
 D = "autopsy_py_" + "".join(chr(97 + b % 26) for b in os.urandom(8))
 OLD = f"query_log_{os.getpid()}"
+STEPS = f"processors_profile_log_{os.getpid()}"
 SECRET = "swordfish"
 os.environ.pop("SLAUGHTER_AGENT", None)
 
@@ -27,6 +28,7 @@ def theirs(sql, *args, ok=True):
 
 def run(name, sql, *args, ok=True): return theirs(sql, "--query_id", f"{D}-{name}", *args, ok=ok)
 
+BEGAN = theirs("SELECT now()").strip()
 shown = []
 def autopsy(name, *args, code=0, whole=False):
     r = subprocess.run(OURS + ["autopsy", name if whole else f"{D}-{name}", *args], capture_output=True, text=True, timeout=120)
@@ -40,7 +42,7 @@ def has(what, out, *words):
     for w in words:
         check(f"{what}: {w}", re.search(w, out), out)
 
-def cleanup(): theirs(f"DROP DATABASE IF EXISTS {D} SYNC; DROP TABLE IF EXISTS system.{OLD} SYNC; DROP USER IF EXISTS {D}_log, {D}_none, {D}_all", ok=False)
+def cleanup(): theirs(f"DROP DATABASE IF EXISTS {D} SYNC; DROP TABLE IF EXISTS system.{OLD} SYNC; DROP TABLE IF EXISTS system.{OLD}1 SYNC; DROP TABLE IF EXISTS system.{STEPS} SYNC; DROP TABLE IF EXISTS system.{STEPS}1 SYNC; DROP USER IF EXISTS {D}_log, {D}_none, {D}_all", ok=False)
 atexit.register(cleanup)
 theirs(f"""CREATE DATABASE {D};
 CREATE TABLE {D}.visits (user_id UInt64, day Date, city String, email String, INDEX by_email email TYPE bloom_filter GRANULARITY 1) ENGINE = MergeTree PARTITION BY toYYYYMM(day) ORDER BY (user_id, day);
@@ -147,6 +149,26 @@ check("no long name", "svc.cluster" not in out, out)
 theirs(f"ALTER TABLE system.{OLD} DELETE WHERE query_id != '{D}-scan-old' SETTINGS mutations_sync = 2")
 out = autopsy("scan-old")
 has("an older table", out, r"20d\d\dh ago", r"Ended +finished", r"primary key not used", r"as they are now, 20d", r"Goes back +to")
+# It never says that there is nothing while there is something. The steps are written once the client has the whole
+# result, which can take it long. And a table with the engine Memory is not in system.parts, so nobody knows its days.
+STEP = f"SELECT * REPLACE ('{D}-WHO' AS query_id, toDate(at) AS event_date, at AS event_time, toDateTime64(at, 6) AS event_time_microseconds, 5000000 AS elapsed_us) FROM (SELECT *, assumeNotNull((SELECT max(event_time) + LATER FROM system.{OLD} WHERE query_id = '{D}-scan-old')) AS at FROM system.processors_profile_log WHERE query_id = '{D}-scan')"
+def steps(who, later): return "SELECT * EXCEPT at FROM (" + STEP.replace("WHO", who).replace("LATER", str(later)) + ")"
+if "processors_profile_log" in logs:
+    has("no steps", autopsy("scan-old"), r"processors_profile_log has nothing for this run")
+    made("patient", 0, "'SelectedRows', 1", ", 7200000 AS query_duration_ms")
+    theirs(f"CREATE TABLE system.{STEPS} ENGINE = MergeTree PARTITION BY toYYYYMM(event_date) ORDER BY (event_date, event_time) AS {steps('patient', 7199)}")
+    theirs(f"CREATE TABLE system.{STEPS}1 ENGINE = Memory AS {steps('scan-old', 0)}")
+    theirs(f"ALTER TABLE system.{STEPS} UPDATE hostname = '{CLOUD}' WHERE 1 SETTINGS mutations_sync = 2")
+    has("steps written two hours later", autopsy("patient"), r"BIGGEST STEPS[\s\S]*AggregatingTransform[\s\S]*WHERE THE TIME")
+    has("steps in a table whose days nobody knows", autopsy("scan-old"), r"BIGGEST STEPS[\s\S]*AggregatingTransform[\s\S]*WHERE THE TIME")
+theirs(f"CREATE TABLE system.{OLD}1 ENGINE = Memory AS SELECT * REPLACE ('{D}-lost' AS query_id, '{D}-lost' AS initial_query_id) FROM (SELECT * FROM system.{OLD} WHERE query_id = '{D}-scan-old')")
+theirs(f"INSERT INTO system.{OLD}1 SELECT * REPLACE ('{D}-lost-before' AS query_id, event_time - 3600 AS event_time, toDate(event_time - 3600) AS event_date, event_time_microseconds - INTERVAL 1 HOUR AS event_time_microseconds) FROM system.{OLD}1")
+has("a query in a table whose days nobody knows", autopsy("lost"), r"Ended +finished", r"1 run of the same shape in the (day|7 days) before it, none failed", r"CPU +this run .*usually")
+theirs(f"DROP TABLE system.{OLD}1 SYNC")
+# With a plain condition, it does not go through all the tables of the server.
+theirs("SYSTEM FLUSH LOGS")
+check("reads few tables", 0 < int(theirs(f"SELECT max(read_rows) FROM system.query_log WHERE query_id LIKE 'slaughter-autopsy-%' AND toInt8(type) = 2 AND event_time >= '{BEGAN}' AND query LIKE '%FROM system.tables%'") or 0) <= 10)
+
 theirs(f"ALTER TABLE system.{OLD} DELETE WHERE toInt8(type) != 1 SETTINGS mutations_sync = 2")
 has("no end", autopsy("scan-old"), r"the log has its start and no end", r"started again since", r"how it ended, and its time, memory and rows")
 

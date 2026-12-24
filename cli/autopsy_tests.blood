@@ -45,7 +45,7 @@ test "what EXPLAIN says of each table" {
 }
 
 test "all of a log, then less and less of it" {
-    let l = Log { name: "query_log" }
+    let l = RunLog { name: "query_log" }
     assert l.sources() == ["clusterAllReplicas('default', merge('system', '^query_log(_[0-9]+)?$'))", "clusterAllReplicas('default', system.query_log)", "merge('system', '^query_log(_[0-9]+)?$')", "system.query_log"]
     assert l.wide() && l.whole()
     l.step = 1
@@ -90,13 +90,13 @@ test "steps that do the same are one, with the tables that their rows come from"
 
 test "only the tables that have the days" {
     let held: Vec<Held> = [Held { host: "a", up: 1.0, name: "query_log", first: 100, last: 101 }, Held { host: "a", up: 1.0, name: "query_log_1", first: 80, last: 100 }, Held { host: "b", up: 1.0, name: "query_log_1", first: 60, last: 70 }, Held { host: "a", up: 1.0, name: "query_log_2", first: 50, last: 80 }, Held { host: "a", up: 1.0, name: "part_log_1", first: 1, last: 101 }]
-    assert tables_with(held, "query_log", 100 * DAY, 101 * DAY) == ["query_log", "query_log_1"]
-    assert tables_with(held, "query_log", 90 * DAY, 91 * DAY) == ["query_log", "query_log_1"]
-    assert tables_with(held, "query_log", 55 * DAY, 56 * DAY) == ["query_log", "query_log_2"]
+    assert tables_with(held, "query_log", 100 * ONE_DAY, 101 * ONE_DAY) == ["query_log", "query_log_1"]
+    assert tables_with(held, "query_log", 90 * ONE_DAY, 91 * ONE_DAY) == ["query_log", "query_log_1"]
+    assert tables_with(held, "query_log", 55 * ONE_DAY, 56 * ONE_DAY) == ["query_log", "query_log_2"]
     // A log that nothing is known of has to be asked as a whole.
-    assert tables_with(held, "metric_log", 0, DAY) == []
-    assert Log { name: "query_log", only: ["query_log"] }.sources()[0] == "clusterAllReplicas('default', system.query_log)"
-    assert Log { name: "query_log", only: ["query_log", "query_log_1"] }.sources()[0] == "clusterAllReplicas('default', merge('system', '^(query_log|query_log_1)$'))"
+    assert tables_with(held, "metric_log", 0, ONE_DAY) == []
+    assert RunLog { name: "query_log", only: ["query_log"] }.sources()[0] == "clusterAllReplicas('default', system.query_log)"
+    assert RunLog { name: "query_log", only: ["query_log", "query_log_1"] }.sources()[0] == "clusterAllReplicas('default', merge('system', '^(query_log|query_log_1)$'))"
 }
 
 test "what a view reads" {
@@ -110,4 +110,58 @@ test "names of servers, and labels that fill their column" {
     let r = Report { width: 0, color: false, short: false }
     r.line("Projection", "default", "")
     assert r.out[0] == "  Projection default"
+}
+
+/// The days are of December 2026, or of November if less than 1.
+priv fn day_of(d: i64) -> u64 { (20788 + d).to_u64() }
+priv fn held_of(host: str, log: str, list: Vec<(str, i64, i64)>) -> Vec<Held> { list.map({ x => Held { host: host.clone(), up: 1.0, name: "${log}${x.0}", first: day_of(x.1), last: day_of(x.2) } }) }
+
+priv fn real_layout(log: str) -> Vec<Held> {
+    // As it is on a real service. Two tables with the same days come from two machines before this one.
+    let held = held_of("a", log, [("_10", -13, -7), ("_11", -13, -7), ("_9", -7, -7), ("_8", -7, 3), ("_6", 3, 8), ("_7", 3, 8), ("_4", 8, 10), ("_5", 8, 10), ("_3", 10, 11), ("_2", 15, 21), ("_1", 21, 23), ("", 23, 24)])
+    for x in held_of("b", log, [("_9", -7, -7), ("_8", -7, 3), ("_7", 10, 11), ("_6", 11, 15), ("_5", 11, 15), ("_3", 15, 15), ("_4", 15, 15), ("_2", 15, 21), ("_1", 21, 23), ("", 23, 24)]) { held.push(x.clone()) }
+    held
+}
+
+test "each server numbers its tables in its own way" {
+    for log in ["query_log", "processors_profile_log", "metric_log", "asynchronous_metric_log", "part_log"] {
+        let held = real_layout(log)
+        // Another log and another order change nothing.
+        for x in held_of("a", "text_log", [("_4", 1, 1), ("", 1, 1)]) { held.push(x.clone()) }
+        for x in held { if x.name.starts_with(log) { for day in x.first..x.last + 1 { for hour in [0i64, 11, 23] {
+            let at = day.to_i64() * ONE_DAY + hour * 3600
+            let names = tables_with(held, log, at - 5, at + 60)
+            // Whatever server has a table with this day, it is one of them, and so is the one written to now.
+            assert names.any({ y => y == x.name }) && names.any({ y => y == log }) && !names.any({ y => y.starts_with("text_log") })
+        } } } }
+        // The run of the 9th: 4 and 5 of a, even though those of b have other days, and not all there is.
+        let at = day_of(9).to_i64() * ONE_DAY + 36_000
+        let names = tables_with(held, log, at, at + 60)
+        for x in ["", "_4", "_5"] { assert names.any({ y => y == "${log}${x}" }) }
+        assert !names.any({ y => y == "${log}_2" || y == "${log}_9" || y == "${log}_10" })
+        // Both of those that begin on its first day, as either can have the oldest entry.
+        assert oldest_in(held, log, "a") == (["${log}_10", "${log}_11"], day_of(-13)) && oldest_in(held, log, "b") == (["${log}_9", "${log}_8"], day_of(-7)) && oldest_in(held, log, "c").0.len() == 0
+    }
+}
+
+test "tables that say too little of their days" {
+    // Only one table, and its newest rows are not stored yet.
+    let one = held_of("a", "query_log", [("", 1, 2)])
+    assert tables_with(one, "query_log", day_of(9).to_i64() * ONE_DAY, day_of(9).to_i64() * ONE_DAY + 60) == ["query_log"]
+    // One of the servers has only just begun and stored nothing.
+    let held = held_of("a", "query_log", [("_1", 1, 8), ("", 8, 9)])
+    assert tables_with(held, "query_log", day_of(5).to_i64() * ONE_DAY, day_of(5).to_i64() * ONE_DAY) == ["query_log", "query_log_1"]
+    // Nothing is known, or not even of the one that is written to: all of them.
+    assert tables_with([], "query_log", 0, 1) == [] && tables_with(held_of("a", "query_log", [("_1", 1, 8)]), "query_log", 0, 1) == []
+}
+
+test "the names of tables in the log" {
+    assert name_parts("shop.visits") == ("shop", "visits") && name_parts("shop.`a.b`") == ("shop", "a.b")
+    assert name_parts("`odd db`.`a.b\\`c`") == ("odd db", "a.b`c") && name_parts("`x\\\\`.t") == ("x\\", "t") && name_parts("alone") == ("", "alone")
+}
+
+test "when a run is in the logs" {
+    // Its client took 70 seconds to fetch a result that was ready at once, and only then its steps were written.
+    assert written_by(1_000_000_000, 1_000_073_000, 70_068.0) == 1130
+    assert written_by(1_000_000_000, 1_005_000_000, 5_000.0) == 1065
 }
