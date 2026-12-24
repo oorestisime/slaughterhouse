@@ -46,6 +46,9 @@ pub struct Calm {
     seconds: f64 = 0.0, memory: f64 = 0.0, bytes: f64 = 0.0,
     /// Settings that can cut an answer short and that this user may not change.
     cuts: Vec<str> = [],
+    /// Why nobody knows what holds, if finding that out failed. Then there are no limits on time and memory from here,
+    /// as they could be looser than what the user has.
+    unknown: str = "",
 }
 
 @derive(slaughter.Row)
@@ -141,14 +144,24 @@ pub fn Session.own(mut s: Session) -> slaughter.Options {
 }
 
 /// Has `own` send limits on time and memory and `readonly = 1` from now on. A stricter limit of the connection or the
-/// user stays, and what the server refuses is left out, as some users may change no settings.
+/// user stays, and what the server refuses is left out, as some users may change no settings. Users with
+/// `readonly = 2` keep that, as nobody can change it.
 pub fn Session.careful(mut s: Session) needs { slaughter.Dial } fails { slaughter.Error } {
     s.calm = Calm {}
     let modes: Vec<str> = []
     for m in OVERFLOW_MODES { modes.push("toString(getSetting('${m}'))") }
-    let found: Vec<InForce> = try { s.conn.rows_with<InForce>("SELECT toUInt64(getSetting('readonly')) AS level, toFloat64(getSetting('max_execution_time')) AS seconds, toFloat64(getSetting('max_memory_usage')) AS memory, toFloat64(getSetting('max_bytes_to_read')) AS bytes, [${std.text.join(modes, ", ")}] AS modes", s.own())? } catch { e => { if !(e is .Server { .. }) { fail e }; [] } }
+    let why = ""
+    let found: Vec<InForce> = try { s.conn.rows_with<InForce>("SELECT toUInt64(getSetting('readonly')) AS level, toFloat64(getSetting('max_execution_time')) AS seconds, toFloat64(getSetting('max_memory_usage')) AS memory, toFloat64(getSetting('max_bytes_to_read')) AS bytes, [${std.text.join(modes, ", ")}] AS modes", s.own())? } catch { e => { match e { .Server { name, .. } => why = visible(name, false), _ => fail e }; [] } }
     if !s.conn.ready() { s.reopen()? }
-    if found.len() != 1 { return }
+    if found.len() != 1 {
+        // These two can only make it stricter, whatever holds.
+        let c = Calm { unknown: if why == "" { "no answer" } else { why } }
+        for m in OVERFLOW_MODES { let one = slaughter.Pair { name: m.clone(), value: "throw" }; if s.takes([one.clone()])? { c.settings.push(one) } else { c.cuts.push("an unknown ${m}") } }
+        let read = slaughter.Pair { name: "readonly", value: "1" }
+        if s.takes([read.clone()])? { c.settings.push(read) }
+        s.calm = move c
+        return
+    }
     let now = found[0].clone()
     // The connection may send it too, and it holds only once all of the settings are there.
     let level: u64 = if s.guard.read_only { s.level } else if s.effective("").any({ x => x.0 == "readonly" }) { 0 } else { now.level }
@@ -175,8 +188,8 @@ priv fn Session.takes(mut s: Session, list: Vec<slaughter.Pair>) -> bool needs {
     let bad: Option<slaughter.Error> = try { let _ = s.conn.rows_with<Count>("SELECT toUInt64(1) AS n", o)?; .None } catch { e => .Some(e) }
     if !s.conn.ready() { s.reopen()? }
     let .Some(e) = move bad else { return true }
-    // READONLY and SETTING_CONSTRAINT_VIOLATION. Another error says nothing about the settings.
-    match e { .Server { code, .. } => code != 164 && code != 452, _ => fail e }
+    // UNKNOWN_SETTING, READONLY and SETTING_CONSTRAINT_VIOLATION. Another error says nothing about the settings.
+    match e { .Server { code, .. } => code != 115 && code != 164 && code != 452, _ => fail e }
 }
 
 /// `slaughter stops its own queries after 60s`, if that is what stopped one of them.

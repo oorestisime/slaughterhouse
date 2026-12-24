@@ -2,7 +2,7 @@
 """Runs queries that are slow, fail, are stopped or run out of memory, and checks what `slaughter autopsy` says about
 each: the facts, no value that it should hide, and what it could not see. Usage: cli-autopsy.py [PORT]
 It makes older tables of the query log in the database `system`, so only for a test server."""
-import atexit, os, re, subprocess, sys, time
+import atexit, os, re, socket, subprocess, sys, threading, time
 
 PORT = sys.argv[1] if len(sys.argv) > 1 else "9000"
 OURS = [os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + "/bin/slaughter", "--port", PORT]
@@ -42,7 +42,7 @@ def has(what, out, *words):
     for w in words:
         check(f"{what}: {w}", re.search(w, out), out)
 
-def cleanup(): theirs(f"DROP DATABASE IF EXISTS {D} SYNC; DROP TABLE IF EXISTS system.{OLD} SYNC; DROP TABLE IF EXISTS system.{OLD}1 SYNC; DROP TABLE IF EXISTS system.{STEPS} SYNC; DROP TABLE IF EXISTS system.{STEPS}1 SYNC; DROP USER IF EXISTS {D}_log, {D}_none, {D}_all, {D}_few, {D}_break, {D}_fixed, {D}_mute, {D}_some", ok=False)
+def cleanup(): theirs(f"DROP DATABASE IF EXISTS {D} SYNC; DROP TABLE IF EXISTS system.{OLD} SYNC; DROP TABLE IF EXISTS system.{OLD}1 SYNC; DROP TABLE IF EXISTS system.{OLD}2 SYNC; DROP TABLE IF EXISTS system.{STEPS} SYNC; DROP TABLE IF EXISTS system.{STEPS}1 SYNC; DROP USER IF EXISTS {D}_log, {D}_none, {D}_all, {D}_few, {D}_break, {D}_fixed, {D}_cut, {D}_two, {D}_mute, {D}_some", ok=False)
 atexit.register(cleanup)
 theirs(f"""CREATE DATABASE {D};
 CREATE TABLE {D}.visits (user_id UInt64, day Date, city String, email String, INDEX by_email email TYPE bloom_filter GRANULARITY 1) ENGINE = MergeTree PARTITION BY toYYYYMM(day) ORDER BY (user_id, day);
@@ -58,7 +58,11 @@ CREATE USER {D}_none SETTINGS readonly = 1;
 CREATE USER {D}_all SETTINGS readonly = 1; GRANT SELECT ON *.* TO {D}_all; GRANT READ ON REMOTE TO {D}_all;
 CREATE USER {D}_few; GRANT SELECT ON *.* TO {D}_few; REVOKE SELECT ON system.processors_profile_log FROM {D}_few; REVOKE SELECT ON system.metric_log FROM {D}_few; REVOKE SELECT ON system.asynchronous_metric_log FROM {D}_few;
 CREATE USER {D}_break SETTINGS max_rows_to_read = 1, read_overflow_mode = 'break'; GRANT SELECT ON *.* TO {D}_break;
-CREATE USER {D}_fixed SETTINGS max_memory_usage = 3000000000 CONST, timeout_overflow_mode = 'break' CONST; GRANT SELECT ON *.* TO {D}_fixed;
+CREATE USER {D}_fixed SETTINGS max_memory_usage = 3000000000 CONST; GRANT SELECT ON *.* TO {D}_fixed;
+CREATE USER {D}_cut SETTINGS timeout_overflow_mode = 'break' CONST; GRANT SELECT ON *.* TO {D}_cut;
+CREATE USER {D}_two SETTINGS readonly = 2; GRANT SELECT ON *.* TO {D}_two;
+CREATE TABLE {D}.skips (k String, n UInt64, INDEX odd length(repeat(k, 2)) TYPE minmax GRANULARITY 1) ENGINE = MergeTree ORDER BY n; INSERT INTO {D}.skips SELECT toString(number), number FROM numbers(100);
+CREATE TABLE {D}.shown (k String, n UInt64, PROJECTION p (SELECT repeat(k, 2), count() GROUP BY repeat(k, 2))) ENGINE = MergeTree ORDER BY n; INSERT INTO {D}.shown SELECT toString(number), number FROM numbers(100);
 CREATE USER {D}_mute SETTINGS log_query_settings = 0; GRANT SELECT ON *.* TO {D}_mute;
 CREATE USER {D}_some SETTINGS readonly = 1; GRANT SELECT ON *.* TO {D}_some;
 CREATE TABLE {D}.keys (k String, day Date, n UInt64, x String ALIAS concat(k, '{SECRET}'), INDEX i concat(k, '{SECRET}') TYPE bloom_filter GRANULARITY 1, INDEX t concat(k, '{SECRET}') TYPE set(100) GRANULARITY 1, PROJECTION p (SELECT concat(k, '{SECRET}'), count() GROUP BY concat(k, '{SECRET}')))
@@ -92,7 +96,8 @@ run("mute", f"SELECT count() FROM {D}.visits WHERE user_id = 8", "--user", f"{D}
 TRACE = f"{D}-trace"
 RISKY = [f"SELECT extract(DAY FROM (SELECT max(day) FROM {D}.visits WHERE NOT ignore(email)))", f"SELECT 1 IS DISTINCT FROM (SELECT max(user_id) FROM {D}.visits)", "SELECT sleep(0.1)", "SELECT repeat('x', 1000)",
     f"SELECT * FROM remote('127.0.0.1:{PORT}', {D}.users) LIMIT 1", "SELECT * FROM numbers(3)", f"SELECT count(name) FROM {D}.guarded", f"SELECT count(name) FROM (SELECT * FROM {D}.users SETTINGS max_threads = 1)", "SELECT length(range(1000))",
-    f"SELECT count() FROM (SELECT * FROM {D}.users) WHERE hostName() != '' AND name IN (SELECT toString(user_id) FROM {D}.visits)", f"SELECT count() FROM system.tables WHERE database = '{D}'"]
+    f"SELECT count() FROM (SELECT * FROM {D}.users) WHERE hostName() != '' AND name IN (SELECT toString(user_id) FROM {D}.visits)", f"SELECT count() FROM system.tables WHERE database = '{D}'",
+    f"SELECT count() FROM {D}.skips WHERE n = 5", f"SELECT count() FROM {D}.shown WHERE n = 5"]
 for i, sql in enumerate(RISKY): run(f"risky-{chr(97 + i)}", sql)
 run("nothing-read", "SELECT 1")
 run("comment", f"/* {SECRET} */ SELECT 1 -- {SECRET}\n, '{SECRET}' AS x")
@@ -137,6 +142,22 @@ check("an odd ID", "\x1b" not in out and r"\x1b[31m" in out and "finished" in ou
 for _ in range(2): theirs("SELECT sleep(0.2)", "--user", f"{D}_none")
 has("still running", autopsy("going"), r"still running", r"ended in the last seconds")
 out = autopsy("beside")
+# One that begins in the same second in which another ends. The same for a mutation.
+theirs(f"CREATE TABLE {D}.slow (n UInt64, m UInt64) ENGINE = MergeTree ORDER BY n SETTINGS index_granularity = 10, merge_max_block_size = 10, min_bytes_for_wide_part = 0; INSERT INTO {D}.slow SELECT number, 0 FROM numbers(1000); ALTER TABLE {D}.slow UPDATE m = sleepEachRow(0.1) WHERE 1")
+for _ in range(50):
+    mutated = theirs(f"SELECT toInt64((toFloat64(now64(6)) - elapsed) * 1e6) FROM system.merges WHERE database = '{D}' AND table = 'slow'").strip()
+    if mutated: break
+    time.sleep(0.2)
+check("a mutation to look at", mutated)
+began = theirs(f"SELECT query_start_time_microseconds FROM system.query_log WHERE query_id = '{D}-going' AND type = 'QueryStart' LIMIT 1").strip()
+theirs(f"""CREATE TABLE system.{OLD}2 ENGINE = MergeTree PARTITION BY toYYYYMM(event_date) ORDER BY (event_date, event_time) AS SELECT * EXCEPT at REPLACE ('{D}-' || w AS query_id, '{D}-' || w AS initial_query_id, at AS event_time_microseconds, at AS event_time, toDate(at) AS event_date, at - INTERVAL 20 MILLISECOND AS query_start_time_microseconds, at - INTERVAL 20 MILLISECOND AS query_start_time)
+FROM (SELECT *, arrayJoin(['before', 'just', 'after', 'merge']) AS w, if(w = 'merge', fromUnixTimestamp64Micro({mutated or 0} + 5000), toDateTime64('{began}', 6) + toIntervalMillisecond(transform(w, ['before', 'just', 'after'], [-1500, 5, 40], 0))) AS at FROM system.query_log WHERE query_id = '{D}-scan' AND type = 'QueryFinish')""")
+for w in ["just", "after"]: has("one that began a moment before the end", autopsy(w), r"Still on +\d+ quer.* that had begun by its end \(± 0\.1s\)", rf"{D}-going +default: ")
+has("a mutation that began a moment before the end", autopsy("merge"), r"Still on +\d+ merge.* that had begun by its end \(± 0\.1s\)", rf"{D}\.slow: mutation, ")
+before = autopsy("before")
+check("one that began after the end", f"{D}-going " not in before and f"{D}.slow" not in before, before)
+theirs(f"KILL MUTATION WHERE database = '{D}' SYNC FORMAT Null; DROP TABLE {D}.slow SYNC")
+theirs(f"DROP TABLE system.{OLD}2 SYNC")
 has("a query beside it that still runs", out, r"Still on +\d+ quer.* that had begun by its end", rf"{D}-going +default: .* so far, CPU")
 theirs(f"KILL QUERY WHERE query_id = '{D}-going' SYNC FORMAT Null")
 going.wait()
@@ -169,6 +190,15 @@ loose = theirs(f"SELECT DISTINCT substring(query, 1, 100) FROM system.query_log 
 check("limits", len(loose) == 1 and "getSetting('readonly')" in loose[0], loose)
 tight = theirs(f"SELECT count(), countIf(toFloat64OrZero(Settings['max_execution_time']) <= 5 AND toFloat64OrZero(Settings['max_bytes_to_read']) = 1e6) FROM system.query_log WHERE query_id LIKE 'slaughter-autopsy-%' AND event_time >= '{BEGAN}' AND type = 'QueryFinish' AND user = 'default' AND query_kind = 'Explain'").split()
 check("tight limits for EXPLAIN", tight[0] == tight[1] != "0", tight)
+# What is stricter stays, also when it is less than a second: cut to whole ones that would be no limit.
+def explained(*args): return theirs(f"SELECT arrayStringConcat(arraySort(groupUniqArray(Settings['max_execution_time'] || ' ' || Settings['max_memory_usage'] || ' ' || Settings['max_bytes_to_read'])), ', '), count() FROM system.query_log WHERE query_id LIKE 'slaughter-autopsy-%' AND event_time_microseconds >= '{args[0]}' AND type != 'QueryStart' AND query_kind = 'Explain' FORMAT TSVRaw").strip()
+for limits, want in [(["max_execution_time=0.8"], "0.8 500000000 1000000"), (["max_execution_time=2.5", "max_memory_usage=300000001"], "2.5 300000001 1000000")]:
+    at = theirs("SELECT now64(6)").strip()
+    out = autopsy("key", *[x for l in limits for x in ("--set", l)])
+    theirs("SYSTEM FLUSH LOGS")
+    check(f"EXPLAIN with {limits}", explained(at) == want + "\t1", explained(at) + "\n" + out)
+loose = theirs(f"SELECT DISTINCT Settings['max_execution_time'] FROM system.query_log WHERE query_id LIKE 'slaughter-autopsy-%' AND event_time_microseconds >= '{at}' AND type != 'QueryStart'").split()
+check("nothing looser than the connection", loose == ["2.5"], loose)
 check("only reads", theirs("SELECT DISTINCT query_kind FROM system.query_log WHERE query_id LIKE 'slaughter-autopsy-%' ORDER BY 1").split() == KINDS, theirs("SELECT DISTINCT query_kind FROM system.query_log WHERE query_id LIKE 'slaughter-autopsy-%'"))
 
 # An older table of the log, with a column less, another type and another list of kinds.
@@ -217,14 +247,57 @@ has("no end", autopsy("scan-old"), r"the log has its start and no end", r"starte
 out = autopsy("nothing", code=1)
 has("unknown", out, r"the query log has no query .*-nothing\. It goes back to 20\d\d-.*\(20d", r"There can be gaps")
 
+# A part of the search is too much for a limit: it says so where it says that there is nothing, also for the query
+# that another is a part of, and for what else it looks for.
+theirs(f"""CREATE TABLE system.{OLD}2 ENGINE = MergeTree PARTITION BY event_date ORDER BY (event_date, event_time) SETTINGS index_granularity = 100 AS SELECT * EXCEPT number REPLACE ('{D}-' || toString(number) || 'z' AS query_id, event_time - 86400 AS event_time, toDate(event_time - 86400) AS event_date, event_time_microseconds - INTERVAL 1 DAY AS event_time_microseconds, query_start_time_microseconds - INTERVAL 1 DAY AS query_start_time_microseconds)
+FROM (SELECT *, arrayJoin(range(30000)) AS number FROM system.query_log WHERE query_id = '{D}-scan' AND type = 'QueryFinish')""")
+few = ["--set", "max_rows_to_read=20000"]
+theirs(f"INSERT INTO system.{OLD}2 SELECT * REPLACE ('{D}-yesterday' AS query_id) FROM (SELECT * FROM system.{OLD}2 WHERE query_id = '{D}-5z')")
+out = autopsy("yesterday", *few, code=1)
+has("one of a day that is too much", out, r"(the part of the query log that could be read has no query \S+-yesterday, and it may be in the rest\. Not searched|as none of it could be searched): .*the query log of 1 day ago: TOO_MANY_ROWS")
+check("one of a day that is too much, as if there were none", "the query log has no query" not in out, out)
+theirs(f"INSERT INTO system.{OLD} SELECT * REPLACE ('{D}-part' AS query_id, 0 AS is_initial_query, '{D}-yesterday' AS initial_query_id, now() AS event_time, today() AS event_date, now64(6) AS event_time_microseconds, now64(6) AS query_start_time_microseconds) FROM (SELECT * FROM system.{OLD} WHERE query_id = '{D}-scan-old') LIMIT 1")
+out = autopsy("part", *few)
+has("a part of one of a day that is too much", out, r"part of, \S+-yesterday: (the part of the query log that could be read|what could be read, which is nothing of the query log,) does not have it", r"the query log of 1 day ago: TOO_MANY_ROWS")
+# Last, as ClickHouse remembers where it found something, and then it reads less.
+has("one of yesterday", autopsy("yesterday"), r"Ended +finished")
+theirs(f"DROP TABLE system.{OLD}2 SYNC; ALTER TABLE system.{OLD} DELETE WHERE query_id = '{D}-part' SETTINGS mutations_sync = 2")
+# If it cannot find out which limits hold, it says so and leaves EXPLAIN out. Here something between the two changes
+# the name of a setting to one that does not exist.
+def pump(a, b):
+    try:
+        while data := a.recv(65536): b.sendall(data.replace(b"getSetting('max_bytes_to_read')", b"getSetting('max_bytes_to_nope')"))
+    except OSError: pass
+    for x in (a, b):
+        try: x.shutdown(socket.SHUT_RDWR)
+        except OSError: pass
+def serve(l):
+    while True:
+        a, _ = l.accept()
+        b = socket.create_connection(("127.0.0.1", int(PORT)))
+        for x in ((a, b), (b, a)): threading.Thread(target=pump, args=x, daemon=True).start()
+between = socket.create_server(("127.0.0.1", 0))
+threading.Thread(target=serve, args=(between,), daemon=True).start()
+at = theirs("SELECT now64(6)").strip()
+for args, words in [(["autopsy", f"{D}-key"], [r"which limits hold for the queries of this page \(\S+\), so they had none", r"EXPLAIN\): the limits for it are not known"]), (["drain", "5m"], [r"Could not find out which limits"]), (["top", "--trouble", "--once"], [r"Could not check .*which limits this user's queries have"])]:
+    r = subprocess.run([OURS[0], "--port", str(between.getsockname()[1]), *args], capture_output=True, text=True, timeout=120)
+    check(f"exit code of {args} without its limits", r.returncode == 0, r.stderr)
+    has(f"{args} without its limits", r.stdout + r.stderr, *words)
+theirs("SYSTEM FLUSH LOGS")
+rest = theirs(f"SELECT DISTINCT Settings['readonly'] FROM system.query_log WHERE match(query_id, '^slaughter-(autopsy|drain|top)-') AND event_time_microseconds >= '{at}' AND type = 'QueryFinish' AND is_initial_query AND query NOT LIKE '%UInt64(1) AS n%'").split()
+check("still readonly without its limits", rest == ["1"], rest)
+
 # ClickHouse leaves out a table that someone may not read, and says nothing.
 out = autopsy("scan-old", "--user", f"{D}_log", code=1)
-has("a table that this user may not read", out, r"the part of the query log that this user may read has no query", rf"Not checked: .*tables of system.query_log(, such as older ones like system.query_log_0,)? that this user may not read")
+has("a table that this user may not read", out, r"the part of the query log that could be read has no query", rf"Not searched: .*tables of system.query_log(, such as older ones like system.query_log_0,)? that this user may not read")
 # A limit that cuts an answer short is not to look like nothing.
 out = autopsy("scan", "--user", f"{D}_break", code=1)
-has("a limit that says nothing", out, r"cannot read the query log: TOO_MANY_ROWS")
-out = autopsy("key", "--user", f"{D}_fixed")
-has("settings that are fixed", out, r"primary key \(user_id, day\)", r"this user has timeout_overflow_mode = break, and may not change that")
+has("a limit that says nothing", out, r"(cannot tell if the query log has the query \S+-scan, as none of it could be searched: |the part of the query log that could be read has no query \S+-scan, and it may be in the rest. Not searched: )the query log of today: TOO_MANY_ROWS")
+has("settings that are fixed", autopsy("key", "--user", f"{D}_fixed"), r"primary key \(user_id, day\)")
+out = autopsy("key", "--user", f"{D}_cut")
+has("a limit that can cut an answer short", out, r"this user has timeout_overflow_mode = break, and may not change that", r"EXPLAIN\): whether it only plans could not be checked for sure")
+check("no 'none' without a word of that", not re.search(r"none that had begun|(query log|system\.\w+) has no", out), out)
+has("readonly = 2", autopsy("key", "--user", f"{D}_two"), r"primary key \(user_id, day\)")
 out = autopsy("scan", "--user", f"{D}_few")
 has("without some of the logs", out, r"Took ", r"this run .*usually", r"MEANWHILE")
 for log in ["processors_profile_log", "metric_log", "asynchronous_metric_log"]:
