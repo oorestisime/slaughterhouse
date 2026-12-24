@@ -3,8 +3,11 @@ namespace terminal_client
 priv const T: u64 = 1_583_791_200
 
 priv fn spent(kind: u8, hash: u64, cpu: f64, runs: u64, peak: f64) -> Spent {
-    Spent { kind, hash, user: "u", agent: "", first: 2, host: "a", shapes: 1, hour: T / 3600, since: T, until: T + 3599, cpu, runs, ms: 10.0 * runs.to_f64(), bytes: 1024.0, rows: 50.0, result: 5.0, most: cpu, at: T + hash, merged: 0.0, peak, peak_at: T + 2 * hash, usual: peak, starved: 0, read: [] }
+    Spent { kind, hash, user: "u", agent: "", first: 2, host: "a", shapes: 1, hour: T / 3600, since: T, until: T + 3599, cpu, runs, ms: 10.0 * runs.to_f64(), bytes: 1024.0, rows: 50.0, result: 5.0, most: cpu, at: T + hash, merged: 0.0, peak, peak_at: T + 2 * hash, starved: 0, memory: [(step(peak), runs)], read: [] }
 }
+
+/// As the server counts it.
+priv fn step(v: f64) -> u16 { let k: u64 = 0; let x: f64 = 1.0; while x * 1.0219 < v { x *= 1.0442737824274138; k += 1 }; if v < 1.0 { 0 } else { (k + 1).to_u16() } }
 
 priv fn hour(host: str, k: u64, cpu: f64, secs: f64) -> Hour { Hour { host: host.clone(), hour: T / 3600 + k, cpu, secs, since: T + k * 3600, until: T + k * 3600 + 3599 } }
 
@@ -36,6 +39,19 @@ test "gaps in a log do not count as covered" {
     assert cover_text("queries", 36_000.0, 2, 36_000.0) == "queries 5h"
 }
 
+test "nothing is not all of a short window" {
+    for window in [60.0f64, 300.0, 600.0] {
+        assert cover_text("queries", 0.0, 1, window) == "queries nothing"
+        assert cover_text("queries", window * 0.95, 1, window) == "" && cover_text("queries", window * 0.5, 1, window) != ""
+    }
+    // One query, two minutes before the end of five.
+    let one = hour("a", 0, 1.0, 0.0)
+    one.since = T + 180
+    one.until = T + 180
+    assert covered([one.clone()], "a", T, T + 300) == 1.0
+    assert covered([one.clone()], "a", T, T + 36_000) == 180.0
+}
+
 test "machines that take turns are not more servers" {
     let list: Vec<Hour> = []
     for k in 0..4u64 { list.push(hour("a", k, 100.0, 3600.0)); list.push(hour("b", k, 100.0, 3600.0)) }
@@ -45,11 +61,11 @@ test "machines that take turns are not more servers" {
     list[8].since += 1800
     assert at_once(list) == 2 && at_once([hour("a", 0, 1.0, 1.0)]) == 1 && at_once([]) == 1
     let levels: Vec<Level> = []
-    for h in ["a", "b", "c", "d"] { levels.push(Level { host: h.clone(), hour: 0, cpu: 1.0, secs: 18_000.0, since: T, until: T, busy: 1.0, usual: 1e9, top: 1e9 }) }
-    levels.push(Level { host: "brief", hour: 0, cpu: 1.0, secs: 60.0, since: T, until: T, busy: 4.0, usual: 5.0, top: 6.0 })
+    for h in ["a", "b", "c", "d"] { levels.push(Level { host: h.clone(), hour: 0, cpu: 1.0, secs: 18_000.0, since: T, until: T, busy: [(step(1.0 * 1e6), 99), (step(1.0 * 1e6), 1)], usual: [(step(1e9), 100)], top: 1e9 }) }
+    levels.push(Level { host: "brief", hour: 0, cpu: 1.0, secs: 60.0, since: T, until: T, busy: [(step(4.0 * 1e6), 99), (step(4.0 * 1e6), 1)], usual: [(step(5.0), 100)], top: 6.0 })
     let w = Whole.of(list, levels, [Size { host: "a", hour: 0, cpus: 4.0, memory: 17_179_869_184.0 }], [], .None, T, T + 36_000)
     let lines = w.lines(Unit.of(36_000.0), false)
-    assert lines[0] == "CPU     <1% of 2 servers with 4 CPUs each (4 machines in turn), 0.56 CPU-hours. In the busiest 1% of seconds 25% or more"
+    assert lines[0] == "CPU     <1% of 2 servers with 4 CPUs each (4 machines in turn), 0.56 CPU-hours. In the busiest 1% of seconds 25% or more, on the busiest server"
     let sum: f64 = 0.0
     for h in w.hosts { sum += covered(list, h, T, T + 36_000) }
     assert cover_text("CPU and memory", sum, w.at_once, 36_000.0) == ""
@@ -68,11 +84,11 @@ test "shares are of the hours that both logs have" {
     q.merged = 100.0
     q.starved = 2
     let sizes: Vec<Size> = [Size { host: "a", hour: 0, cpus: 4.0, memory: 17_179_869_184.0 }]
-    let levels: Vec<Level> = [Level { host: "a", hour: 0, cpu: 3600.0, secs: 3600.0, since: T, until: T + 3599, busy: 3.0, usual: 4_294_967_296.0, top: 8_589_934_592.0 }]
+    let levels: Vec<Level> = [Level { host: "a", hour: 0, cpu: 3600.0, secs: 3600.0, since: T, until: T + 3599, busy: [(step(3.0 * 1e6), 99), (step(3.0 * 1e6), 1)], usual: [(step(4_294_967_296.0), 100)], top: 8_589_934_592.0 }]
     let lines = Whole.of([hour("a", 0, 3600.0, 3600.0)], levels, sizes, [q.clone(), old.clone()], .Some([hour("a", 0, 1000.0, 0.0)]), T, T + 36_000).lines(Unit.of(3600.0), false)
-    assert lines[0] == "CPU     25% of 4 CPUs, 1.00 CPU-hours. In the busiest 1% of seconds 75% or more"
+    assert lines[0] == "CPU     25% of 4 CPUs, 1.00 CPU-hours. In the busiest 1% of seconds 74% or more"
     // OPTIMIZE is in both logs, and counts once.
-    assert lines[1].starts_with("        queries 50%, merges and mutations 25%, other work 25%. That is for the hours that both logs cover; in all, queries took 3.00 CPU-hours")
+    assert lines[1].starts_with("        queries 50%, merges and mutations 25%, other work 25%. That is for the hours that all these logs cover; in all, queries took 3.00 CPU-hours")
     assert lines[2] == "Memory  mostly 4.0 GiB, highest reading 8.0 GiB of 16.0 GiB; 2 queries failed at a memory limit"
 }
 
@@ -91,7 +107,42 @@ test "pieces add up, but peaks do not" {
     assert list.len() == 2
     let x = list[0].clone()
     assert x.cpu == 40.0 && x.runs == 4 && x.bytes == 2048.0 && x.starved == 1
-    assert x.peak == 900.0 && x.peak_at == T + 14 && x.usual == 600.0 && x.most == 30.0 && x.at == T + 99
+    assert x.peak == 900.0 && x.peak_at == T + 14 && x.most == 30.0 && x.at == T + 99
+}
+
+test "a median is that of all runs, not of medians" {
+    let (small, big): (f64, f64) = (1_048_576.0, 1_073_741_824.0)
+    let near = quantile_of([(step(small), 100), (step(big), 10)], 0.5) / small
+    assert near > 0.97 && near < 1.03 && quantile_of([(step(small), 100), (step(big), 10)], 0.99) / big > 0.97
+    assert quantile_of([], 0.5) == 0.0 && quantile_of([(0, 5)], 0.5) == 0.0
+    // Over pieces of the window, and over shapes that are alike.
+    let pieces = add_up([spent(0, 1, 1.0, 100, small), spent(0, 1, 1.0, 10, big)], 0)
+    let shapes = fold([spent(0, 1, 1.0, 100, small), spent(0, 2, 1.0, 10, big)], [sample(1, 7, 1.0, small), sample(2, 7, 1.0, big)], true)
+    for list in [pieces, shapes] {
+        let l = shape_lines(list, [], true, 2.0, Unit.of(2.0), drain_look(0), false)[1].clone()
+        assert l.starts_with(" 1.0 GiB   1.0 MiB     110 ")
+    }
+    // A server whose log came in two pieces: an hour in ten was busy and full.
+    let one = Level { host: "a", hour: 1, cpu: 1.0, secs: 3600.0, since: T, until: T, busy: [(step(1e6), 995)], usual: [(step(small), 995)], top: small }
+    let two = Level { host: "a", hour: 2, cpu: 1.0, secs: 3600.0, since: T, until: T, busy: [(step(4e6), 5)], usual: [(step(big), 5)], top: big }
+    let w = Whole.of([hour("a", 0, 1.0, 3600.0)], [one, two], [Size { host: "a", hour: 0, cpus: 4.0, memory: big }], [], .None, T, T + 3600)
+    assert w.usual.high <= 1.03 * small && (w.busy ?? 0.0) < 0.3 && w.top == big
+}
+
+test "an hour that the log of merges lacks is not one without merges" {
+    let list: Vec<Spent> = [spent(2, 0, 500.0, 5, 1.0), spent(2, 0, 900.0, 5, 1.0)]
+    list[1].hour += 1
+    let metrics: Vec<Hour> = [hour("a", 0, 1000.0, 3600.0), hour("a", 1, 1000.0, 3600.0)]
+    let half = Whole.of(metrics, [], [], list, .Some([hour("a", 0, 400.0, 0.0)]), T, T + 7200).lines(Unit.of(3600.0), false)
+    assert half[1].contains("queries 50%, merges and mutations 40%, other work 9%. That is for the hours that all these logs cover")
+    let none = Whole.of(metrics, [], [], list, .Some([hour("a", 5, 400.0, 0.0)]), T, T + 7200).lines(Unit.of(3600.0), false)
+    assert none[1].contains("queries 70%, merges not known for that time")
+}
+
+test "a log without CPU times is not one of idle queries" {
+    let blind = Whole.of([hour("a", 0, 1000.0, 3600.0)], [], [], [spent(2, 0, 0.0, 5, 1.0)], .None, T, T + 3600).lines(Unit.of(3600.0), false)
+    assert blind[1].contains("not known") && !blind[1].contains("0%")
+    assert user_lines([spent(1, 0, 0.0, 5, 1.0)], 0.0, 1024.0, Unit.of(1.0), drain_look(0))[1].starts_with("   -       -  ")
 }
 
 test "the most CPU, and the most memory with what failed for it" {
