@@ -1,45 +1,62 @@
 name: test
 on:
-  push:
+  push: { branches: [main] }
   pull_request:
-  workflow_dispatch:
+  workflow_call:   # release.yml, which publishes the files that these jobs tested
+  workflow_dispatch:   # also tests on a Mac: gh workflow run test.yml --ref BRANCH
   schedule: [{ cron: "0 6 * * 1" }]   # Mondays, to catch new Blood releases
 permissions: { contents: read }
 jobs:
   test:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    runs-on: ${{ matrix.os || 'ubuntu-24.04' }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
           - { blood: "0.0.20", clickhouse: 26.3.83.10-lts }
           - { blood: "0.0.20", clickhouse: 26.8.73.10-lts }
-          - { blood: "0.0.20", clickhouse: 26.12.4.14-stable }
           - { blood: latest, clickhouse: 26.12.4.14-stable }
-    name: Blood ${{ matrix.blood }}, ClickHouse ${{ matrix.clickhouse }}
+          # `file` is what a release publishes. The checks of the client run on that very file.
+          - { blood: "0.0.20", clickhouse: 26.12.4.14-stable, file: slaughter-linux-x86_64, target: x86_64-unknown-linux-musl }
+          - { blood: "0.0.20", clickhouse: 26.12.4.14-stable, file: slaughter-linux-arm64, target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
+    name: Blood ${{ matrix.blood }}, ClickHouse ${{ matrix.clickhouse }}${{ matrix.file && format(', {0}', matrix.file) }}
     # A new Blood may break us before we are ready for it. That should show, not block.
     continue-on-error: ${{ matrix.blood == 'latest' }}
-    env: { BLOOD: "${{ matrix.blood }}", CLICKHOUSE: "${{ matrix.clickhouse }}" }
-    steps:
+    env: &env { BLOOD: "${{ matrix.blood }}", CLICKHOUSE: "${{ matrix.clickhouse }}" }
+    steps: &steps
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install Blood
         run: |
-          curl -fsSLO https://github.com/anomalyco/blood/raw/c78e1de57bf688b7d3f16e3ecb9aac41b0eecced/tools/install/install.sh
-          sh install.sh --version "$BLOOD"
+          curl -fsSL https://github.com/anomalyco/blood/raw/c78e1de57bf688b7d3f16e3ecb9aac41b0eecced/tools/install/install.sh -o "$RUNNER_TEMP/blood.sh"
+          sh "$RUNNER_TEMP/blood.sh" --version "$BLOOD"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Install ClickHouse
         run: |
-          mkdir -p "$HOME/ch" && curl -fsSL "https://github.com/ClickHouse/ClickHouse/releases/download/v$CLICKHOUSE/clickhouse-common-static-${CLICKHOUSE%-*}-amd64.tgz" |
-            tar xz -C "$HOME/ch" --strip-components=3 --wildcards '*/usr/bin/clickhouse'
+          mkdir -p "$HOME/ch"; from="https://github.com/ClickHouse/ClickHouse/releases/download/v$CLICKHOUSE"
+          case "$(uname -sm)" in
+            Darwin*) curl -fsSL "$from/clickhouse-macos-aarch64" -o "$HOME/ch/clickhouse" && chmod +x "$HOME/ch/clickhouse" ;;
+            *) curl -fsSL "$from/clickhouse-common-static-${CLICKHOUSE%-*}-$(dpkg --print-architecture).tgz" |
+              tar xz -C "$HOME/ch" --strip-components=3 --wildcards '*/usr/bin/clickhouse' ;;
+          esac
           echo "$HOME/ch" >> "$GITHUB_PATH"
       - if: matrix.blood == 'latest'
         run: |
           sed -i 's/, toolchain: "[^"]*"//' workspace.blood && blood pkg update
       - run: blood --version && blood pkg fetch && blood check
-      - run: sed -i "s/<log_queries>0/<log_queries>1/" scripts/server.xml && scripts/server.sh start
+      - run: perl -pi -e 's/<log_queries>0/<log_queries>1/' scripts/server.xml && scripts/server.sh start
       - run: blood test
       - run: scripts/build.sh && g++ -O2 bench/tape.cc -o bin/tape -lpthread
+      - name: Build the file of the release
+        if: matrix.file
+        env: { FILE: "${{ matrix.file }}", TARGET: "${{ matrix.target }}" }
+        run: |
+          if [ -n "$TARGET" ]; then sudo apt-get update -q && sudo apt-get install -qy musl-dev lld; fi
+          blood build terminal_client.main ${TARGET:+--target "$TARGET"} -o "bin/$FILE"
+          cp "bin/$FILE" bin/slaughter && file bin/slaughter && ls -l bin/slaughter
+          if [ -z "$TARGET" ]; then otool -L bin/slaughter; otool -l bin/slaughter | grep -A4 LC_BUILD_VERSION; codesign -dv bin/slaughter; fi
+          bin/slaughter --version
+          if [ "$GITHUB_REF_TYPE" = tag ]; then [ "$(bin/slaughter --version)" = "slaughter ${GITHUB_REF_NAME#v}" ]; fi
       - run: scripts/conformance.sh
       - run: python3 scripts/fuzz.py 2000 "$GITHUB_RUN_NUMBER"
       - run: python3 scripts/chaos.py 2000000 "$GITHUB_RUN_NUMBER"
@@ -54,5 +71,21 @@ jobs:
       - run: python3 scripts/cli-compact.py 19000
       - run: python3 scripts/cli-labels.py 19000 18123
       - run: bin/slaughter --port 19000 top --once
+      - run: python3 scripts/cli-tty.py 19000
+      - if: matrix.file
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: "${{ matrix.file }}", path: "bin/${{ matrix.file }}", if-no-files-found: error }
       - if: failure()
         run: tail -c 5000 .tmp/ch/err.log || true
+
+  # Only for a release, or by hand: GitHub is often short of Macs, and the client is the same code everywhere.
+  mac:
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    runs-on: macos-15
+    timeout-minutes: 45
+    strategy:
+      matrix:
+        include: [{ blood: "0.0.20", clickhouse: 26.12.4.14-stable, file: slaughter-macos-arm64 }]
+    name: macOS, slaughter-macos-arm64
+    env: *env
+    steps: *steps

@@ -23,7 +23,7 @@ static sockaddr_in at(int port) { sockaddr_in a{}; a.sin_family = AF_INET; a.sin
 static bool send_all(int fd, const char* p, size_t n) { while (n) { ssize_t k = send(fd, p, n, MSG_NOSIGNAL); if (k <= 0) return false; p += k; n -= k; } return true; }
 static int listen_on(int port) {
   int s = socket(AF_INET, SOCK_STREAM, 0), one = 1; setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-  auto a = at(port); if (bind(s, (sockaddr*)&a, sizeof a) || listen(s, 128)) { perror("listen"); exit(1); } return s;
+  auto a = at(port); if (::bind(s, (sockaddr*)&a, sizeof a) || listen(s, 128)) { perror("listen"); exit(1); } return s;
 }
 static void serve(int c, const vector<Seg>& tape) {
   vector<char> junk(1 << 20); size_t need = 0, got = 0; int one = 1; setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);

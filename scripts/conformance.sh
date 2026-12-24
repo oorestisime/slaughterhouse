@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."; S=bin/dev; P=19000; export SLAUGHTER_CA=$(cat .tmp/ch/c
 port() { case $1 in tls*) echo 19440 ;; *) echo $P ;; esac; }
 ch() { clickhouse client --port $P "$@"; }
 SET="SETTINGS allow_suspicious_low_cardinality_types=1, output_format_binary_write_json_as_string=1"
-same() { if [ -s "$2" ] && cmp -s "$2" "$3"; then pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL $1 ($(stat -c%s "$2") vs $(stat -c%s "$3") bytes)"; fi; }
+same() { if [ -s "$2" ] && cmp -s "$2" "$3"; then pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL $1 ($(wc -c < "$2") vs $(wc -c < "$3") bytes)"; fi; }
 read -r -d '' TYPES <<'Q'
 ints|toUInt8(number) a, toUInt16(number*7) b, toUInt32(number*70001) c, number*18446744073709551557 d, toInt8(number) e, toInt16(-number) f, toInt32(-number*99991) g, -toInt64(number*number) h
 wide|toUInt128(number)*toUInt128('340282366920938463463') a, toInt128(-number) b, toUInt256(number)*7 c, toInt256(-number) d
