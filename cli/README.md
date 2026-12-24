@@ -214,6 +214,41 @@ A [skill](skill/slaughter/SKILL.md) teaches it the rest. For Claude Code:
 mkdir -p ~/.claude/skills && cp -r cli/skill/slaughter ~/.claude/skills/
 ```
 
+## Why was that query slow?
+
+`slaughter autopsy QUERY_ID` puts what ClickHouse knows about one run on a page: why it was slow, took so much memory or failed is for you, or your AI agent, to conclude. It prints facts, not advice.
+
+```
+$ slaughter prod autopsy 7c1e0a52-9d0e-4c57-8b1d-6f1a2b3c4d5e
+QUERY 7c1e0a52-9d0e-4c57-8b1d-6f1a2b3c4d5e
+  Ended      finished
+  Took       3.4s, with 2.1s of CPU time, so 0.60 CPUs on average
+  Memory     6.2 MiB at its peak; it had no limit of its own (max_memory_usage not set)
+  Machine    ClickHouse used 2.0 of 2 cores on average during the run; up for 9m10s when it began; 30.4 GiB of RAM
+
+USUAL RUNS
+  Others     212 runs of the same shape in the day before it, none failed
+  Time       this run 3.4s, usually 511ms (median), 95% within 514ms; 0 of 212 took as long or longer
+  Wait CPU   this run waited 11.3s for a CPU, usually <1ms
+
+BIGGEST STEPS
+  Times      are sums over threads and include waiting for a CPU. These are the slowest, and those that keep rows in memory
+    Join, FillingRightJoinSide of shop.users ×3: 4ms, 50.0K rows in each (391 KiB)
+
+MEANWHILE ON home
+  Queries    2 others overlapped it
+  By user    grafana 2 queries (CPU 4.2s)
+...
+NOT CHECKED
+    queries and merges that went on for more than an hour after it
+```
+
+There is more: the tables and their keys, what a view reads, where the time went, how full the server's memory was and the settings. "Usual" is the day before the run, or the 7 days if that has fewer than 50 runs; CPU, waits and data from object storage are from the last 50 of them. What could not be seen is always listed at the end.
+
+It looks through the query log of all replicas, also in the tables that ClickHouse set aside when it was upgraded. Values stay hidden without `--values`, as in `top`, and `--agent` makes it shorter. It only reads, and never runs the query again. If `EXPLAIN` would run a part of it, as with `WHERE id = (SELECT ...)`, it leaves that out and says so.
+
+It works with `GRANT SELECT ON system.query_log`; with `SELECT ON system.*`, `READ ON REMOTE` and `SELECT` on the tables it sees everything.
+
 ## Watch the server
 
 <div align="center"><img src="../docs/recent.png" alt="slaughter top, recent queries: runs per second, errors, times, memory and load for each kind of query." width="860"></div>

@@ -162,17 +162,6 @@ priv fn Log.note(l: Log, cloud: bool, user: str) -> str {
 /// Whether the server stopped a query because it was too much work.
 priv fn too_much(code: u32) -> bool { code == 159 || code == 160 || code == 241 || code == 158 || code == 307 }
 
-/// Says on stderr what it is doing, once it has taken more than two seconds.
-pub struct Pace { on: bool, since: u64, drawn: bool = false }
-
-priv fn Pace.draw(mut p: Pace, what: str, done: f64) needs { std.sys.Clock, std.sys.Stdio } {
-    if !p.on || std.sys.Clock.now() - p.since < 2_000_000_000 { return }
-    p.drawn = true
-    std.sys.Stdio.write_err_bytes("\r\x1b[K${paint("Reading ${what}${if done > 0.0 { ", ${percent_text(done)}" } else { "" }}", DIM, true)}") ?? ()
-}
-
-priv fn Pace.clear(mut p: Pace) needs { std.sys.Stdio } { if p.drawn { p.drawn = false; std.sys.Stdio.write_err_bytes("\r\x1b[K") ?? () } }
-
 /// Runs a query, of which the rows are `part` of what there is to do after `done`.
 priv fn run_paced<T: slaughter.Row + std.Clone>(mut s: Session, sql: str, what: str, done: f64, part: f64, mut pace: Pace) -> Vec<T> needs { Shell } fails { slaughter.Error } {
     let out: Vec<T> = []

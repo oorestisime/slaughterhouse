@@ -1,6 +1,6 @@
 ---
 name: slaughter
-description: Query a ClickHouse database from the shell with the slaughter client. Use it for questions about data in ClickHouse, to look at its tables, to write or speed up ClickHouse SQL, to export or load files, to compare the tables of two servers, and to see what a ClickHouse server is busy with.
+description: Query a ClickHouse database from the shell with the slaughter client. Use it for questions about data in ClickHouse, to look at its tables, to write or speed up ClickHouse SQL, to export or load files, to compare the tables of two servers, to see what a ClickHouse server is busy with, and to find out why a query was slow, failed or took so much memory.
 ---
 
 # slaughter
@@ -67,6 +67,9 @@ slaughter prod --agent claude top --once --recent          # the last minute, by
 slaughter prod --agent claude top --once --recent --filter ">1s"
 slaughter prod --agent claude top --once --recent --filter agent:claude    # your own
 slaughter prod --agent claude drain 7d                     # what used the CPU, memory and disks; or a day, or two days
+slaughter prod --agent claude autopsy QUERY_ID             # one run: why it was slow, failed or took so much memory
 ```
+
+`autopsy` gives facts, and the conclusion is yours. Compare the run with its usual runs before you blame the text of the query: often it only waited for a CPU, or the server had just started and read from cold storage. It lists what it could not check. `drain` shows the ID of the heaviest run of each kind of query, and all IDs are in `system.query_log`.
 
 Values in these queries are hidden on purpose, so leave `--values` out unless the person asks for it.
