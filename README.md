@@ -2,19 +2,26 @@
 
 <img src="docs/slaughterhouse.png" alt="Slaughterhouse" width="620">
 
-**A [ClickHouse](https://clickhouse.com) client for the terminal.<br>For humans, and for the agents they let near production.**
+**[ClickHouse](https://clickhouse.com), without mercy.**
 
 </div>
+
+Two things live here, and one runs on the other:
+
+- **[`slaughter`](#slaughter-the-client)**, a ClickHouse client for the terminal. For humans, and for the agents they let near production.
+- **[Slaughterhouse](#slaughterhouse-the-library)**, the library that powers it. If you write [Blood](https://blood-lang.org) and need ClickHouse, this is how.
+
+## `slaughter`, the client
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/oorestisime/slaughterhouse/main/install.sh | sh
 ```
 
-One 3 MB file for Linux and Apple silicon Macs. It's called `slaughter`, and it's ready in a millisecond.
+One 3 MB file for Linux and Apple silicon Macs, ready in a millisecond.
 
 <div align="center"><a href="docs/top.md"><img src="docs/recent.png" alt="slaughter top: runs per second, errors, times, memory and load for each kind of query." width="820"></a></div>
 
-## For humans
+### For humans
 
 | You wonder | You type |
 |---|---|
@@ -26,7 +33,7 @@ One 3 MB file for Linux and Apple silicon Macs. It's called `slaughter`, and it'
 | What was that column called again? | [`slaughter`](docs/queries.md#prompt), a prompt that completes it for you |
 | How do I get this file in? | [`slaughter "INSERT INTO visits" < visits.csv`](docs/queries.md#insert) |
 
-## For agents
+### For agents
 
 Agents can already run commands. This one is built for them:
 
@@ -45,9 +52,25 @@ curl -fsSL --create-dirs -o ~/.claude/skills/slaughter/SKILL.md \
 
 [More on agents](docs/agents.md)
 
-## For Blood programmers
+## Slaughterhouse, the library
 
-`slaughter` is built on a native ClickHouse library that you can use too. It beats or matches the C++, Go and Rust clients in 11 of 12 benchmarks. [Get the library](docs/library.md)
+```rust
+@derive(slaughter.Row)
+struct Visit { id: u64, page: str, seconds: Option<f64>, tags: Vec<str> }
+
+let c = slaughter.Conn.open(slaughter.Config { host: "localhost" })?
+defer c.close()
+
+c.insert_rows<Visit>("visits", visits)?
+let latest = c.rows<Visit>("SELECT * FROM visits LIMIT 10")?
+```
+
+- **Native.** ClickHouse's own protocol, all in Blood. No HTTP, no C.
+- **Fast.** Beats or matches the C++, Go and Rust clients in [11 of 12 benchmarks](docs/library.md#benchmarks).
+- **Ready for a service.** Rows are structs, small inserts are batched for you, and a pooled connection can't leak: forget to return it and your program doesn't compile.
+- **Proven daily.** Every query `slaughter` sends goes through it.
+
+[Get started with the library](docs/library.md#quick-start)
 
 ## More
 
