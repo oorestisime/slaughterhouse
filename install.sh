@@ -13,6 +13,7 @@ main() {
   esac
   if [ $# -gt 0 ]; then from=$repo/releases/download/v${1#v}; else from=$repo/releases/latest/download; fi
 
+  [ ! -d "$bin/slaughter" ] || die "$bin/slaughter is a directory. Set SLAUGHTER_BIN to install elsewhere"
   mkdir -p "$bin"; tmp=$(mktemp -d "$bin/.slaughter.XXXXXX"); trap 'rm -rf "$tmp"' EXIT; trap 'exit 1' HUP INT TERM
   for f in SHA256SUMS "$file"; do
     curl -fsSL --proto '=https' "$from/$f" -o "$tmp/$f" || die "could not download $from/$f"

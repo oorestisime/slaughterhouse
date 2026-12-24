@@ -56,6 +56,8 @@ jobs:
           blood build terminal_client.main ${TARGET:+--target "$TARGET"} -o "bin/$FILE"
           cp "bin/$FILE" bin/slaughter && file bin/slaughter && ls -l bin/slaughter
           if [ -z "$TARGET" ]; then otool -L bin/slaughter; otool -l bin/slaughter | grep -A4 LC_BUILD_VERSION; codesign -dv bin/slaughter; fi
+          bin/slaughter --version
+          if [ "$GITHUB_REF_TYPE" = tag ]; then [ "$(bin/slaughter --version)" = "slaughter ${GITHUB_REF_NAME#v}" ]; fi
       - run: scripts/conformance.sh
       - run: python3 scripts/fuzz.py 2000 "$GITHUB_RUN_NUMBER"
       - run: python3 scripts/chaos.py 2000000 "$GITHUB_RUN_NUMBER"
