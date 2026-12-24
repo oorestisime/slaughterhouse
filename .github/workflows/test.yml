@@ -1,9 +1,9 @@
 name: test
 on:
-  push: { branches: ["**"] }
+  push: { branches: [main] }
   pull_request:
   workflow_call:   # release.yml, which publishes the files that these jobs tested
-  workflow_dispatch:
+  workflow_dispatch:   # also tests on a Mac: gh workflow run test.yml --ref BRANCH
   schedule: [{ cron: "0 6 * * 1" }]   # Mondays, to catch new Blood releases
 permissions: { contents: read }
 jobs:
@@ -20,12 +20,11 @@ jobs:
           # `file` is what a release publishes. The checks of the client run on that very file.
           - { blood: "0.0.20", clickhouse: 26.12.4.14-stable, file: slaughter-linux-x86_64, target: x86_64-unknown-linux-musl }
           - { blood: "0.0.20", clickhouse: 26.12.4.14-stable, file: slaughter-linux-arm64, target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
-          - { blood: "0.0.20", clickhouse: 26.12.4.14-stable, file: slaughter-macos-arm64, os: macos-15 }
     name: Blood ${{ matrix.blood }}, ClickHouse ${{ matrix.clickhouse }}${{ matrix.file && format(', {0}', matrix.file) }}
     # A new Blood may break us before we are ready for it. That should show, not block.
     continue-on-error: ${{ matrix.blood == 'latest' }}
-    env: { BLOOD: "${{ matrix.blood }}", CLICKHOUSE: "${{ matrix.clickhouse }}" }
-    steps:
+    env: &env { BLOOD: "${{ matrix.blood }}", CLICKHOUSE: "${{ matrix.clickhouse }}" }
+    steps: &steps
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install Blood
         run: |
@@ -78,3 +77,15 @@ jobs:
         with: { name: "${{ matrix.file }}", path: "bin/${{ matrix.file }}", if-no-files-found: error }
       - if: failure()
         run: tail -c 5000 .tmp/ch/err.log || true
+
+  # Only for a release, or by hand: GitHub is often short of Macs, and the client is the same code everywhere.
+  mac:
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    runs-on: macos-15
+    timeout-minutes: 45
+    strategy:
+      matrix:
+        include: [{ blood: "0.0.20", clickhouse: 26.12.4.14-stable, file: slaughter-macos-arm64 }]
+    name: Blood ${{ matrix.blood }}, ClickHouse ${{ matrix.clickhouse }}, ${{ matrix.file }}
+    env: *env
+    steps: *steps
