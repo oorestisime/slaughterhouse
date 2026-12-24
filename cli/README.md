@@ -17,14 +17,15 @@ Built with [Slaughterhouse](..), the ClickHouse library in this repository.
 
 ## Install
 
-On Linux (x86-64), one file that needs nothing else:
+On Linux and Macs with Apple silicon:
 
 ```sh
-curl -fL https://github.com/oorestisime/slaughterhouse/releases/latest/download/slaughter-linux-x86_64 -o ~/.local/bin/slaughter
-chmod +x ~/.local/bin/slaughter
+curl -fsSL https://raw.githubusercontent.com/oorestisime/slaughterhouse/main/install.sh | sh
 ```
 
-Or build it, on Linux or macOS, with [Blood 0.0.20](https://github.com/anomalyco/blood):
+[The script](../install.sh) checks the download and puts one file in `~/.local/bin`, without `sudo`. Run it again to update. The files are also on the [releases page](https://github.com/oorestisime/slaughterhouse/releases/latest).
+
+Or build it with [Blood 0.0.20](https://github.com/anomalyco/blood):
 
 ```sh
 git clone https://github.com/oorestisime/slaughterhouse && cd slaughterhouse
