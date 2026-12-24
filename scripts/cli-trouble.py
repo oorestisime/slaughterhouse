@@ -169,7 +169,7 @@ theirs(f"DROP VIEW {D}.v_fixed; CREATE MATERIALIZED VIEW {D}.v_fixed TO {D}.t AS
 insert("s_fixed", 1, 310); insert("s_rare", 1, 310); insert("s_some", 1, 5); insert("kept", 1, 3)
 
 # Async inserts: only those whose client was not told, and not once more for the view that is to blame.
-table("a_lost", "a_told", "a_ok", "s_late", "a_both", "a_off", "a_rare", "a_quiet", "a_two")
+table("a_lost", "a_told", "a_ok", "s_late", "a_both", "a_off", "a_rare", "a_quiet", "a_two", "a_select", "a_again", "a_other", "a_error", "a_double", "a_host")
 view("v_late", "s_late", "t")
 QUIET, WAITS = "async_insert = 1, wait_for_async_insert = 0", "async_insert = 1, wait_for_async_insert = 1"
 check("the client hears nothing", insert("a_lost", f"'{SECRET}'", 3, QUIET) == "")
@@ -180,6 +180,19 @@ insert("a_both", f"'{SECRET}'", 1, QUIET); insert("a_both", f"'{SECRET}'", 2, WA
 check("told, and not logged", insert("a_off", f"'{SECRET}'", 3, WAITS + ", log_queries = 0").count("DB::Exception") >= 3)
 insert("a_rare", f"'{SECRET}'", 3, WAITS + ", log_queries_probability = 0"); insert("a_quiet", f"'{SECRET}'", 3, QUIET + ", log_queries_min_type = 'EXCEPTION_WHILE_PROCESSING'")
 insert("a_two", f"'{SECRET}'", 2, WAITS + ", log_queries = 0")
+# The same ID for something else later, which says nothing of the insert.
+def reuse(name, settings, *then):
+    for i in range(3):
+        for sql in (f"INSERT INTO {D}.{name} SETTINGS {settings} VALUES ('{SECRET}')", *then):
+            subprocess.run(["clickhouse", "client", "--port", PORT, "--query_id", f"{D}_{name}_{i}", "-q", sql], capture_output=True)
+UNLOGGED = WAITS + ", log_queries = 0"
+reuse("a_select", UNLOGGED, "SELECT 1"); reuse("a_again", UNLOGGED, f"INSERT INTO {D}.a_again SETTINGS {WAITS} VALUES (1)"); reuse("a_other", UNLOGGED, f"INSERT INTO {D}.t VALUES (1)")
+reuse("a_error", QUIET, "SELECT throwIf(1)"); reuse("a_double", QUIET); reuse("a_host", UNLOGGED)
+# Two inserts that fit, and one that fits but ran elsewhere.
+theirs(f"""SYSTEM FLUSH LOGS;
+INSERT INTO system.query_log SELECT * REPLACE (query_start_time_microseconds - INTERVAL 1 SECOND AS query_start_time_microseconds) FROM system.query_log WHERE query_id LIKE '{D}_a_double_%' AND type = 'QueryFinish';
+INSERT INTO system.query_log (hostname, type, event_date, event_time, event_time_microseconds, query_start_time, query_start_time_microseconds, query_id, query_kind, tables)
+SELECT 'elsewhere', 'QueryFinish', event_date, event_time, event_time_microseconds + INTERVAL 1 MILLISECOND, event_time, event_time_microseconds - INTERVAL 1 MILLISECOND, query_id, 'Insert', [concat(database, '.', table)] FROM system.asynchronous_insert_log WHERE query_id LIKE '{D}_a_host_%'""")
 # Each on its own, as those that wait together fail together, which is once for the view.
 for _ in range(3): insert("s_late", 7, 1, QUIET); time.sleep(1.5)
 time.sleep(18)
@@ -190,7 +203,9 @@ for name, note in WANT.items(): check(name, any(f"{D}.{name} " in l and l[0] == 
 check("no other view", len(got) == len(WANT), got)
 got = rows("async")
 UNSURE = "! 3 inserts failed in the last hour, the last with a parsing error; it is not known whether the client was told"
-WANT = {"a_lost": "✗ 3 inserts failed in the last hour, the last with a parsing error, and the client was not told", "a_both": "! 1 of 3 inserts failed in the last hour, the last with a parsing error, and the client was not told", "a_off": UNSURE, "a_rare": UNSURE, "a_quiet": UNSURE}
+WANT = {"a_lost": "✗ 3 inserts failed in the last hour, the last with a parsing error, and the client was not told", "a_both": "! 1 of 3 inserts failed in the last hour, the last with a parsing error, and the client was not told", "a_off": UNSURE, "a_rare": UNSURE, "a_quiet": UNSURE,
+    "a_select": UNSURE, "a_again": UNSURE.replace("! 3", "! 3 of 6"), "a_other": UNSURE, "a_double": UNSURE, "a_host": UNSURE}
+WANT["a_error"] = WANT["a_lost"]
 for name, note in WANT.items(): check(name, any(f"{D}.{name} " in l and l[0] == note[0] and l.endswith(note[2:]) for l in got), got)
 check("no other async insert", len(got) == len(WANT), got)
 got = rows("merge")
