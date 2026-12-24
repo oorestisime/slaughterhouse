@@ -73,7 +73,8 @@ CREATE ROW POLICY guard ON {D}.guarded USING id IN (SELECT user_id FROM {D}.visi
 
 SCAN = f"SELECT count() FROM {D}.visits WHERE city != '{SECRET}' AND NOT ignore(email)"
 for _ in range(4): theirs(SCAN)
-run("scan", SCAN, "--max_threads", "3", "--log_comment", SECRET)
+# Not 3: that is what a Mac with 3 cores has by itself, and then nothing was changed.
+run("scan", SCAN, "--max_threads", "2", "--log_comment", SECRET)
 run("key", f"SELECT count() FROM {D}.visits WHERE user_id = 7 AND day > '2026-02-01' AND email IN ('{SECRET}7', '{SECRET}8')")
 BIG = ["--max_memory_usage", "40000000", "--max_bytes_before_external_group_by", "0", "--max_bytes_ratio_before_external_group_by", "0", "--max_threads", "4"]
 run("group", f"SELECT email, count(), groupArray(city) FROM {D}.visits WHERE email != '{SECRET}' GROUP BY email FORMAT Null", *BIG, ok=False)
@@ -112,7 +113,7 @@ logs = theirs("SELECT name FROM system.tables WHERE database = 'system' AND name
 
 out = autopsy("scan")
 has("scan", out, r"Ended +finished", r"Took ", r"Others +4 runs of the same shape in the [^,]*before it", r"this run .*usually", r"CPU +this run .*usually", r"Chosen +(\d+) of \1 parts", rf"{D}.visits: MergeTree, 1\.0M rows, .*sorted by \(user_id, day\); one partition per toYYYYMM\(day\); columns read: .*city",
-    r"primary key not used: (\d+) of \1 granules", r"max_threads=3", rf"FROM {D}.visits WHERE city != \?", r"Goes back +to 20\d\d-", r"MEANWHILE", r"NOT CHECKED", r"text for a value")
+    r"primary key not used: (\d+) of \1 granules", r"max_threads=2", rf"FROM {D}.visits WHERE city != \?", r"Goes back +to 20\d\d-", r"MEANWHILE", r"NOT CHECKED", r"text for a value")
 out = autopsy("key")
 has("key", out, r"primary key \(user_id, day\): \d+ of \d+ granules", r"\(user_id in \[\?, \?\]\)", r"index by_email \(bloom_filter")
 check("values with --values", SECRET in autopsy("key", "--values") and "user_id in [7, 7]" in autopsy("key", "--values"))
@@ -135,7 +136,9 @@ has("odd", autopsy("odd"), r"`od.d na'me`: MergeTree, 1 row", r"columns read: `a
 out = autopsy("again")
 has("the same thing three times", out, rf"{D}.known: View: SELECT id FROM {D}.users WHERE name != \?", rf"{D}.users ×3: primary key")
 if "processors_profile_log" in logs: has("the same step three times", out, rf"FillingRightJoinSide of {D}.users ×3: .* rows in each|has nothing for this run", r"include waiting for a CPU|has nothing for this run")
-if "metric_log" in logs: has("the machine", out, r"ClickHouse used [<\d.]+ of \d+ cores on average|ClickHouse used .*its log begins|busy the server was.*has nothing", r"up for .* when it began|had been up.*has nothing")
+# On a Mac ClickHouse does not say how many cores there are.
+cores = r" of \d+" if sys.platform == "linux" else ""
+if "metric_log" in logs: has("the machine", out, rf"ClickHouse used [<\d.]+{cores} cores on average|ClickHouse used .*its log begins|busy the server was.*has nothing", r"up for .* when it began|had been up.*has nothing")
 for name in ["comment", "param"]: autopsy(name)
 out = autopsy(evil, whole=True)
 check("an odd ID", "\x1b" not in out and r"\x1b[31m" in out and "finished" in out, repr(out))
