@@ -20,6 +20,8 @@ start) mkdir -p "$dir" && cd "$dir" && sed "s|@DIR@|$dir|g" "$here/server.xml" >
   # No watchdog process: the pid is the server's, and chaos.py's kill -9 takes it down on macOS too,
   # where the server would outlive its watchdog.
   { detach env CLICKHOUSE_WATCHDOG_ENABLE=0 clickhouse server --config-file=config.xml > out.log 2>&1 & echo $! > pid; }
-  for _ in 1 2 3 4 5 6 7 8 9 10; do clickhouse client --port 19000 -q 'SELECT 1' >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1 ;;
+  # A Mac that has not seen this binary before can take long to start it.
+  i=0; while [ $i -lt 60 ] && kill -0 "$(cat pid)" 2>/dev/null; do clickhouse client --port 19000 -q 'SELECT 1' >/dev/null 2>&1 && exit 0; sleep 1; i=$((i + 1)); done
+  echo "the server did not start within $i tries"; tail -n 20 out.log err.log; exit 1 ;;
 stop) [ -f "$dir/pid" ] && kill "$(cat "$dir/pid")" && rm "$dir/pid" ;;
 esac
