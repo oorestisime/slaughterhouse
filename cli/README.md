@@ -223,7 +223,7 @@ $ slaughter prod autopsy 7c1e0a52-9d0e-4c57-8b1d-6f1a2b3c4d5e
 QUERY 7c1e0a52-9d0e-4c57-8b1d-6f1a2b3c4d5e
   Ended      finished
   Took       3.4s, with 2.1s of CPU time, so 0.60 CPUs on average
-  Memory     6.2 MiB at its peak; it had no limit of its own (max_memory_usage not set)
+  Memory     6.2 MiB at its peak; its own limit was 9.3 GiB (max_memory_usage)
   Machine    ClickHouse used 2.0 of 2 cores on average during the run; up for 9m10s when it began; 30.4 GiB of RAM
 
 USUAL RUNS
@@ -236,16 +236,20 @@ BIGGEST STEPS
     Join, FillingRightJoinSide of shop.users ×3: 4ms, 50.0K rows in each (391 KiB)
 
 MEANWHILE ON home
-  Queries    2 others overlapped it
+  Queries    2 others overlapped it, and none that had begun by its end still runs
   By user    grafana 2 queries (CPU 4.2s)
 ...
 NOT CHECKED
-    queries and merges that went on for more than an hour after it
+    queries and merges that ended more than an hour after it
 ```
 
-There is more: the tables and their keys, what a view reads, where the time went, how full the server's memory was and the settings. "Usual" is the day before the run, or the 7 days if that has fewer than 50 runs; CPU, waits and data from object storage are from the last 50 of them. What could not be seen is always listed at the end.
+There is more: the tables and their keys, what a view reads, where the time went, how full the server's memory was and the settings. "Usual" is the day before the run, or the 7 days if that has fewer than 50 runs; CPU, waits and data from object storage are from the last 50 of them. What could not be seen is always listed at the end. That is also so if your user may not read some of the tables of a log: ClickHouse leaves those out without a word.
 
-It looks through the query log of all replicas, also in the tables that ClickHouse set aside when it was upgraded. Values stay hidden without `--values`, as in `top`, and `--agent` makes it shorter. It only reads, and never runs the query again. If `EXPLAIN` would run a part of it, as with `WHERE id = (SELECT ...)`, it leaves that out and says so.
+It looks through the query log of all replicas, also in the tables that ClickHouse set aside when it was upgraded. Values stay hidden without `--values`, as in `top`, and `--agent` makes it shorter. Values in sort keys, partition keys and indexes are hidden too.
+
+It only reads, and never runs the query again. To see which indexes the query uses, it asks for an `EXPLAIN`. ClickHouse can run parts of a query even for that, so it only does this if all of the query is on a list of what does no work then: no subquery like `WHERE id = (SELECT ...)`, no table functions, no dictionaries, only functions that calculate, and only tables that keep their rows themselves. Otherwise it says why it did not. That `EXPLAIN` may take 5 seconds and read 1 MB. One thing can escape it: a row policy like `id = (SELECT ...)`, if your user may not see row policies (`SHOW ROW POLICIES`). ClickHouse runs that subquery, within these limits, or without them if your user has `readonly = 1`, as such a user cannot send any.
+
+What `autopsy`, `drain` and the trouble view of `top` ask the server themselves may take 60 seconds and 1 GB of memory a query, or less if your connection or user has a stricter limit, and is sent with `readonly = 1`. A user that may not change these settings asks without them. What hits a limit is listed as not checked.
 
 It works with `GRANT SELECT ON system.query_log`; with `SELECT ON system.*`, `READ ON REMOTE` and `SELECT` on the tables it sees everything.
 
