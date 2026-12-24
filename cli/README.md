@@ -17,7 +17,7 @@ Built with [Slaughterhouse](..), the ClickHouse library in this repository.
 
 ## Install
 
-On Linux and Macs with Apple silicon:
+On Linux, and on Macs with Apple silicon and macOS 15 or newer:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/oorestisime/slaughterhouse/main/install.sh | sh
