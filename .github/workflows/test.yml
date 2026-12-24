@@ -72,6 +72,7 @@ jobs:
       - run: python3 scripts/cli-labels.py 19000 18123
       - run: bin/slaughter --port 19000 top --once
       - run: python3 scripts/cli-tty.py 19000
+      - run: python3 scripts/cli-update.py
       - if: matrix.file
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: "${{ matrix.file }}", path: "bin/${{ matrix.file }}", if-no-files-found: error }

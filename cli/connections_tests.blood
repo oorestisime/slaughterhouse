@@ -83,3 +83,9 @@ test "--set cannot undo a guardrail" {
     for n in ["readonly", " READONLY", "max_memory_usage", "max_untracked_memory", "max_execution_time", "timeout_overflow_mode", "max_rows_to_read", "read_overflow_mode", "profile", "query"] { assert !takes(all, n) && takes(Guard {}, n) }
     assert takes(all, "max_threads") && takes(some, "readonly") && takes(some, "max_memory_usage") && !takes(some, "max_execution_time") && !takes(some, "profile")
 }
+
+test "slaughter update is not mistaken for SQL" {
+    assert update_to(["update"]) == .Some("") && update_to(["update", "0.6.1"]) == .Some("0.6.1") && update_to(["update", "v0.7.0"]) == .Some("0.7.0")
+    let others: Vec<Vec<str>> = [[], ["UPDATE"], ["update", "visits"], ["update", "v"], ["update", "1; ls"], ["update", "../1"], ["update visits SET a = 1 WHERE b"], ["update", "t", "SET", "a=1", "WHERE", "1"], ["prod", "update"]]
+    for words in others { assert update_to(words) is .None }
+}
