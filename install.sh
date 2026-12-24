@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs or updates slaughter, the ClickHouse client for the terminal, in ~/.local/bin.
 #   curl -fsSL https://raw.githubusercontent.com/oorestisime/slaughterhouse/main/install.sh | sh
-# So does `slaughter update`. Another version, or another place:   ... | SLAUGHTER_BIN=/usr/local/bin sh -s v0.6.1
+# So does `slaughter update`. Another version, or another place:   ... | SLAUGHTER_BIN=/usr/local/bin sh -s v0.7.0
 set -eu
 main() {
   repo=https://github.com/oorestisime/slaughterhouse; bin=${SLAUGHTER_BIN:-$HOME/.local/bin}

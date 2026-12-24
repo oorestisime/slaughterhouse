@@ -23,7 +23,7 @@ On Linux, and on Macs with Apple silicon and macOS 15 or newer:
 curl -fsSL https://raw.githubusercontent.com/oorestisime/slaughterhouse/main/install.sh | sh
 ```
 
-[The script](../install.sh) checks the download and puts one file in `~/.local/bin`, without `sudo`. `slaughter update` gets the newest version later, and `slaughter update 0.6.1` a certain one. The files are also on the [releases page](https://github.com/oorestisime/slaughterhouse/releases/latest).
+[The script](../install.sh) checks the download and puts one file in `~/.local/bin`, without `sudo`. `slaughter update` gets the newest version later, and `slaughter update 0.7.0` a certain one. The files are also on the [releases page](https://github.com/oorestisime/slaughterhouse/releases/latest).
 
 Or build it with [Blood 0.0.20](https://github.com/anomalyco/blood):
 
