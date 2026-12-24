@@ -16,7 +16,6 @@ jobs:
         include:
           - { blood: "0.0.20", clickhouse: 26.3.83.10-lts }
           - { blood: "0.0.20", clickhouse: 26.8.73.10-lts }
-          - { blood: "0.0.20", clickhouse: 26.12.4.14-stable }
           - { blood: latest, clickhouse: 26.12.4.14-stable }
           # `file` is what a release publishes. The checks of the client run on that very file.
           - { blood: "0.0.20", clickhouse: 26.12.4.14-stable, file: slaughter-linux-x86_64, target: x86_64-unknown-linux-musl }
@@ -30,8 +29,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install Blood
         run: |
-          curl -fsSLO https://github.com/anomalyco/blood/raw/c78e1de57bf688b7d3f16e3ecb9aac41b0eecced/tools/install/install.sh
-          sh install.sh --version "$BLOOD"
+          curl -fsSL https://github.com/anomalyco/blood/raw/c78e1de57bf688b7d3f16e3ecb9aac41b0eecced/tools/install/install.sh -o "$RUNNER_TEMP/blood.sh"
+          sh "$RUNNER_TEMP/blood.sh" --version "$BLOOD"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Install ClickHouse
         run: |
@@ -71,6 +70,7 @@ jobs:
       - run: python3 scripts/cli-compact.py 19000
       - run: python3 scripts/cli-labels.py 19000 18123
       - run: bin/slaughter --port 19000 top --once
+      - run: python3 scripts/cli-tty.py 19000
       - if: matrix.file
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: "${{ matrix.file }}", path: "bin/${{ matrix.file }}", if-no-files-found: error }
