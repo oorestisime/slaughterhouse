@@ -29,9 +29,11 @@ def proxy():
 def sql(q): return subprocess.run(["clickhouse", "client", "--port", "19000", "-q", q], capture_output=True, text=True, check=True).stdout.strip()
 
 def killer():
+    # It ends well before the 60 seconds that load.blood has after its last row: a server that never stays up cannot take them.
+    end = time.time() + 30
     while not stop:
         time.sleep(rnd.uniform(3, 5))
-        if stop: return
+        if stop or time.time() > end: return
         os.kill(int(open(".tmp/ch/pid").read()), signal.SIGKILL); time.sleep(rnd.uniform(.5, 2))
         subprocess.run(["scripts/server.sh", "start"], check=True); kills.append(1)
 

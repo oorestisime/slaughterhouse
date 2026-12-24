@@ -11,6 +11,13 @@ Both only read. They show facts next to what is usual, and the conclusion is you
 
 `slaughter drain` looks back a day, prints one page and ends: which queries, users and tables take the CPU, the memory and the disks.
 
+<div align="center"><img src="drain.png" alt="slaughter drain: CPU and memory of the last minutes, and the queries that took most of the CPU, with runs, average time and data read." width="860"></div>
+
+`drain 90m`, `drain 12h` and `drain 7d` look back that long. `drain 2026-12-10` is that day and `drain 2026-12-07 2026-12-11` all days from the first to the last, by the server's clock.
+
+<details>
+<summary>A whole page, as text</summary>
+
 ```console
 $ slaughter prod drain
 db.example.com  ClickHouse 26.8   last 24h
@@ -41,7 +48,7 @@ DISK     SIZE   RATIO    ROWS  READ         TABLE
  172 MiB       83%    1.8x  payload of shop.events  String
 ```
 
-`drain 90m`, `drain 12h` and `drain 7d` look back that long. `drain 2026-12-10` is that day and `drain 2026-12-07 2026-12-11` all days from the first to the last, by the server's clock.
+</details>
 
 <details>
 <summary>How to read it</summary>
@@ -57,6 +64,13 @@ DISK     SIZE   RATIO    ROWS  READ         TABLE
 ## Autopsy
 
 `slaughter autopsy QUERY_ID` puts what ClickHouse knows about one run on a page: why it was slow, took so much memory or failed is for you, or your AI agent, to conclude. It prints facts, not advice.
+
+<div align="center"><img src="autopsy.png" alt="slaughter autopsy: a dashboard query that took 365 ms, usually 22 ms. It waited 519 ms for a CPU, usually 16 ms." width="820"></div>
+
+This one read as many rows as ever. It was slow because it waited for a CPU: 519 ms over its threads, usually 16. Further down, the page shows who had the CPU instead.
+
+<details>
+<summary>More of a page, as text</summary>
 
 ```
 $ slaughter prod autopsy 7c1e0a52-9d0e-4c57-8b1d-6f1a2b3c4d5e
@@ -82,6 +96,8 @@ MEANWHILE ON home
 NOT CHECKED
     queries and merges that ended more than an hour after it
 ```
+
+</details>
 
 IDs are in `drain`, and in `system.query_log`. It works with `GRANT SELECT ON system.query_log`; with `SELECT ON system.*`, `READ ON REMOTE` and `SELECT` on the tables it sees everything.
 
