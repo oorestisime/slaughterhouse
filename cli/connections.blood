@@ -30,7 +30,7 @@ priv fn plain_word(s: str) -> bool {
 }
 
 /// What could be the name of a connection: nothing that means something else to `slaughter` or in SQL.
-pub fn may_be_name(s: str) -> bool { plain_word(s) && s != "top" && s != "schema" && s != "diff" && s != "connections" && !one_of(VERBS, s) }
+pub fn may_be_name(s: str) -> bool { plain_word(s) && s != "top" && s != "drain" && s != "schema" && s != "diff" && s != "connections" && !one_of(VERBS, s) }
 
 priv fn wrong(line: u64, why: str) -> slaughter.Error { .Usage("line ${line}: ${why}") }
 

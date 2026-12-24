@@ -60,7 +60,7 @@ test "errors hold no secrets" {
 
 test "names that mean something else are not connections" {
     for s in ["prod", "eu-1", "my_db", "Selected"] { assert may_be_name(s) }
-    for s in ["top", "schema", "connections", "SELECT", "show", "With", "", "SELECT 1", "a.b", "é", "a;"] { assert !may_be_name(s) }
+    for s in ["top", "drain", "schema", "connections", "SELECT", "show", "With", "", "SELECT 1", "a.b", "é", "a;"] { assert !may_be_name(s) }
 }
 
 test "a setting cannot go back to its default unseen" {

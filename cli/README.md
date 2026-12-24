@@ -318,3 +318,45 @@ Trouble needs more: `GRANT SELECT ON system.* TO watcher`, and `GRANT SHOW TABLE
 - Tables on a terminal stop after 10,000 rows, and `compact` after 100, except for `EXPLAIN`. Everything else prints all of them.
 
 </details>
+## What the server spends itself on
+
+`slaughter drain` looks back a day, prints one page and ends: which queries, users and tables take the CPU, the memory and the disks.
+
+```console
+$ slaughter prod drain
+db.example.com  ClickHouse 26.8   last 24h
+
+CPU     10% of 4 CPUs, 24.9 CPU-seconds. In the busiest 1% of seconds 73% or more
+        queries 93%, merges and mutations 4%, other work 1%
+Memory  mostly 77.2 MiB, highest reading 1.1 GiB of 5.0 GiB; 1 query failed at a memory limit
+
+ CPU SECONDS    RUNS     AVG      READ  READ/RUN  ROWS/RUN  OUT/RUN  USER     AGENT   QUERY
+ 42%    10.0      90    32ms   7.1 GiB  81.2 MiB      1.8M      140  grafana          6 like it: SELECT toStartOfHour(ts) AS hour, count()…
+      heaviest run 1ea0f774-4a99-4079-9a4d-19f1ab51a76d
+ 33%    7.72     900     3ms  25.3 GiB  28.8 MiB      1.5M        7  app              SELECT * FROM shop.orders WHERE user_id = ? ORDER BY …
+      heaviest run 6ff3c231-b6b5-4d0f-b56b-d7f300c08388
+
+    PEAK   TYPICAL    RUNS  FAILED     AVG  USER     AGENT   QUERY
+ 1.1 GiB   640 MiB       3       1   151ms  app      claude  SELECT user_id, groupArray(payload) FROM shop.events GROUP BY user_id
+      biggest run 2241f9ac-7bfc-472f-9ce0-8d390f385bcc
+
+ CPU SECONDS  QUERIES  READ      SIZE  PEAK MEM  USER     AGENT
+ 42%    10.0       90   20%   7.1 GiB  38.5 MiB  grafana
+ 33%    7.72      900   74%  25.3 GiB   2.2 MiB  app
+
+DISK     SIZE   RATIO    ROWS  READ         TABLE
+ 63%  207 MiB    1.8x    4.9M  3s ago       shop.events
+ 12% 41.8 MiB    3.0x    2.5M  not in 24h   shop.visits_2024
+
+    SIZE  OF TABLE   RATIO  COLUMN
+ 172 MiB       83%    1.8x  payload of shop.events  String
+```
+
+`drain 90m`, `drain 12h` and `drain 7d` look back that long. `drain 2026-12-10` is that day and `drain 2026-12-07 2026-12-11` all days from the first to the last, by the server's clock.
+
+- Queries that differ only in their values are one row, and `6 like it` are six that also differ a little further on: same first 150 characters, user and tables. READ/RUN, ROWS/RUN and OUT/RUN are what one run reads and returns, on average: above, 1.5 million rows to find 7. The second list has those that took the most memory in one run, and always the two that failed most often at a memory limit. FAILED counts only that.
+- It reads the logs that ClickHouse keeps, also the older ones that an upgrade renamed (`query_log_1`, ...). They can have gaps or begin later than you ask for, and then it says how much of the time they cover. `not in 24h` means that no query in that time read the table. It says nothing about the time before.
+- Memory in use is logged once a second, so a short query can peak above the highest reading.
+- On ClickHouse Cloud it reads the logs of all replicas, which takes `GRANT READ ON REMOTE`. Cloud replaces machines every few days, so there it can say `2 servers with 4 CPUs each (8 machines in turn)`. Elsewhere it is the server you are connected to.
+- The user needs `GRANT SELECT ON system.*`. With less, it shows what it can and names the logs it could not read. Renamed logs that the user may not read are the exception: ClickHouse leaves those out without a word, so they look like a gap.
+
