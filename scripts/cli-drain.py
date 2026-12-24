@@ -11,15 +11,14 @@ N = 900_000 + os.getpid() % 90_000
 SECRET = "swordfish"
 os.environ.pop("SLAUGHTER_AGENT", None)
 
-failed = 0
+failed = []
 def check(name, ok, why=""):
-    global failed
     if not ok:
-        failed += 1
+        failed.append(name)
         print("FAILED", name, str(why)[:1500])
 
 def theirs(sql, ok=True):
-    r = subprocess.run(["clickhouse", "client", "--port", PORT, "-n"], input=sql, capture_output=True, text=True)
+    r = subprocess.run(["clickhouse", "client", "--port", PORT, "-n", "--log_comment", D], input=sql, capture_output=True, text=True)
     if ok and r.returncode:
         sys.exit(f"{sql[:300]}\n{r.stderr[:600]}")
     return r.stdout
@@ -33,7 +32,7 @@ def line(out, *words):
     """The first line with all of these."""
     return next((l for l in out.split("\n") if all(w in l for w in words)), "")
 
-MADE = [f"system.{t}_{N + i}" for t in ("query_log", "part_log", "metric_log", "asynchronous_metric_log") for i in (0, 1)]
+MADE = [f"system.{t}_{N + i}" for t in ("query_log", "part_log", "metric_log", "asynchronous_metric_log") for i in (0, 1)] + [f"system.query_log_{N + 2}"]
 theirs(f"CREATE DATABASE {D}")
 atexit.register(lambda: theirs(f"DROP DATABASE IF EXISTS {D} SYNC; DROP USER IF EXISTS {D}_u;" + "".join(f"DROP TABLE IF EXISTS {t} SYNC;" for t in MADE), False))
 
@@ -63,8 +62,9 @@ ROWS = [
     ("'QueryFinish'", 7, 5000, 0, 1 << 20, "'OPTIMIZE'", 4, "'Optimize'", f"['{D}.cold']", 0, 1, "'optimize-'", "'app'", "'x'", 60),
     ("'ExceptionWhileProcessing'", 8, 5, 0, 1 << 20, f"'SELECT greedy(\\'{SECRET}\\')'", 5, "'Select'", "[]", 241, 1, "'hungry-'", "'app\\x1b[31m'", "'x'", 1),
     ("'ExceptionBeforeStart'", 9, 5, 0, 0, f"'SELEC {SECRET}'", 6, "''", "[]", 62, 1, "'typo-'", "'app'", "'x'", 2),
-    ("'QueryFinish'", 9, 5, 0, 1000, f"'SELECT {'a_long_name, ' * 20} a'", 11, "'Select'", "['x.y']", 0, 1, "'made-'", "''", "'x'", 3),
-    ("'QueryFinish'", 9, 5, 0, 1000, f"'SELECT {'a_long_name, ' * 20} b'", 12, "'Select'", "['x.y']", 0, 1, "'made-'", "''", "'x'", 3.5),
+    # Three small runs of the first for each big one of the second, which starts the same.
+    *[("'QueryFinish'", 9, 5, 0, 1 << 20, f"'SELECT {'a_long_name, ' * 20} a'", 11, "'Select'", "['x.y']", 0, 1, "'made-'", "''", "'x'", 1)] * 3,
+    ("'QueryFinish'", 9, 5, 0, GIB, f"'SELECT {'a_long_name, ' * 20} b'", 12, "'Select'", "['x.y']", 0, 1, "'made-'", "''", "'x'", 3.5),
     ("'QueryFinish'", 9, 5, 0, 900 * GIB, "'ours'", 7, "'Select'", "[]", 0, 1, "'slaughter-drain-1-1'", "'app'", "'x'", 9000),
 ]
 theirs(f"""
@@ -88,7 +88,7 @@ INSERT INTO system.asynchronous_metric_log_{N} SELECT s.1, toDate(at), {T0} + (s
 out = drain("2020-03-10", "2020-03-12")
 top = out.split("\n\n")[1].split("\n")
 # 144 hours of 4 CPUs, of which 10 or 40 seconds went every 10 seconds. The shares are of the 96 hours with queries.
-check("the whole", top[0] == "CPU     28% of 2 servers with 4 CPUs each (4 machines in turn), 166 CPU-hours. In the busiest 1% of seconds 100%", top)
+check("the whole", top[0] == "CPU     28% of 2 servers with 4 CPUs each (4 machines in turn), 166 CPU-hours. In the busiest 1% of seconds 100%, on the busiest server", top)
 check("its parts", top[1] == "        queries 79%, merges and mutations 10%, other work 10%", top)
 check("memory", top[2] == "Memory  mostly 4.0 GiB, highest reading 15.0 GiB of 16.0 GiB each; 96 queries failed at a memory limit", top)
 check("gaps", top[3] == "Of these 72h the logs have only, for each server on average: queries 48h.", top)
@@ -96,9 +96,10 @@ cpu, memory, users = out.split("\n\n")[2:5]
 check("the heaviest first", re.search(r"^ 64% +56\.0 +96 +1\.0s +96\.0 GiB +1\.0 GiB +1\.0M +10  app +heavy-[a-d]\d+ +SELECT sum\(x\) FROM \S*hot WHERE name = \?$", cpu, re.M), cpu)
 check("an agent", re.search(r"^ 32% +28\.0 +96 +20ms +0 B +0 B +0 +10  etl +claude  load-[a-d]\d+ ", cpu, re.M), cpu)
 check("a part of another", re.search(r"^  1% +1\.60 +96 .* heavy-[a-d]\d+ +part of a distributed query: SELECT part$", cpu, re.M), cpu)
-check("queries that are alike", re.search(r"^ <1% +0\.17 +192 .* \(none\) +made-[a-d]\d+ +2 like it: SELECT a_long_name", cpu, re.M) and cpu.count("made-") == 1, cpu)
+check("queries that are alike", re.search(r"^ <1% +0\.17 +384 .* \(none\) +made-[a-d]\d+ +2 like it: SELECT a_long_name", cpu, re.M) and cpu.count("made-") == 1, cpu)
 check("neither the start of a query nor ours", "only begun" not in out and not re.search(r"\bours\b", out) and "900 GiB" not in out, out)
 check("the biggest first", re.search(r"^ 8\.0 GiB +8\.0 GiB +96 +20ms  etl +claude  load-[a-d](23|71) ", memory.split("\n")[1]), memory)
+check("a median of all runs", re.search(r"^ 1\.0 GiB +1\.0 MiB +384 .* 2 like it: ", memory, re.M), memory)
 check("those that failed", re.search(r"^ 1\.0 MiB +1\.0 MiB +96 +96 +5ms  app.*hungry-", memory, re.M), memory)
 check("users", re.search(r"^ 67% +59\.3 +288 +100% +96\.0 GiB +100 MiB  app$", users, re.M) and re.search(r"^ 32% +28\.0 +96 +0% +0 B +8\.0 GiB  etl +claude$", users, re.M), users)
 check("values stay on the server", SECRET not in out and "syntax error, --values" in out, out)
@@ -124,12 +125,15 @@ check("short for agents", max(map(len, short.split("\n"))) < 460, max(map(len, s
 
 # When a query may do little, it reads the log in smaller pieces, or says what it left out.
 few = drain("2020-03-10", "2020-03-12", "--set", "max_rows_to_read=300")
-check("says what is too much", "Could not read system.metric_log: it is more than this user's queries may read" in few and "nothing" not in few and "no query failed" not in few, few)
+check("says what is too much", "Could not read system.metric_log: it is more than this user's queries may read" in few and "nothing" not in few and "no query in the log" not in few, few)
 
 if "CREATE USER" in theirs("SHOW GRANTS") or "ALL" in theirs("SHOW GRANTS"):
     theirs(f"CREATE USER {D}_u IDENTIFIED WITH no_password SETTINGS readonly = 1; GRANT SELECT ON {D}.hot TO {D}_u")
     out = drain("2020-03-10", "--user", f"{D}_u")
-    check("may see little", f"Could not read system.query_log: this user may not. An admin can allow it with: GRANT SELECT ON system.query_log TO {D}_u" in out and "no query failed" not in out and "hungry" not in out, out)
+    check("may see little", f"Could not read system.query_log: this user may not. An admin can allow it with: GRANT SELECT ON system.query_log TO {D}_u" in out and "no query in the log" not in out and "hungry" not in out, out)
+    theirs(f"GRANT SELECT ON system.query_log TO {D}_u")
+    check("older logs that it may not see", "those of query_log are left out here" in drain("2020-03-10", "--user", f"{D}_u"), out)
+    check("nothing is left out", "left out here" not in drain("2020-03-10"))
     theirs(f"GRANT SELECT ON system.* TO {D}_u")
     out = drain("2020-03-10", "--user", f"{D}_u")
     check("readonly is enough", "28% of 2 servers" in out and "heavy-a" in out, out)
@@ -140,11 +144,19 @@ if "CREATE USER" in theirs("SHOW GRANTS") or "ALL" in theirs("SHOW GRANTS"):
 # Real ones, if this server logs them.
 if theirs("SELECT count() FROM system.tables WHERE database = 'system' AND name = 'query_log'").strip() == "1" and theirs("SELECT value FROM system.settings WHERE name = 'log_queries'").strip() == "1":
     theirs(f"SELECT uniqExact(sipHash128(number)) FROM numbers(3000000); SELECT count() FROM {D}.cold WHERE x = 5; CREATE VIEW {D}.v AS SELECT x FROM {D}.fed; SELECT x FROM {D}.nope;", False)
-    theirs("SYSTEM FLUSH LOGS")
+    # Others may have used this server too, so the lists of the last minutes can be full of their queries. These are
+    # copied as they are to a day of their own.
+    theirs(f"""SYSTEM FLUSH LOGS; CREATE TABLE system.query_log_{N + 2} AS system.query_log;
+        INSERT INTO system.query_log_{N + 2} SELECT * REPLACE (toDate('2019-06-05') AS event_date, toDateTime('2019-06-05 12:00:00', serverTimezone()) AS event_time) FROM (SELECT * FROM system.query_log
+        WHERE event_date >= yesterday() AND log_comment = '{D}' AND (query LIKE '%sipHash128(number)) FROM numbers(3%' OR has(tables, '{D}.cold') AND query_kind = 'Select' OR query LIKE 'CREATE VIEW%'));""")
+    out = drain("2019-06-05")
+    check("real queries", re.search(r"^ .* +1 .* SELECT uniqExact\(sipHash128\(number\)\) FROM numbers\(\?\)", out, re.M), out)
+    if line(out, f"  {D}.cold"): check("a real read", re.search(rf"  yes +{D}\.", line(out, f"  {D}.cold")), out)
+    if line(out, f"  {D}.fed"): check("a view reads nothing yet", "  not in " in line(out, f"  {D}.fed"), out)
     out = drain("5m")
-    check("real queries", "queries " in out and "CPU" in out and "SELECT uniqExact(sipHash128(number)) FROM numbers(?)" in out, out)
-    if line(out, f"  {D}.cold"): check("a real read", " ago " in line(out, f"  {D}.cold"), out)
-    if line(out, f"  {D}.fed"): check("a view reads nothing yet", " ago " not in line(out, f"  {D}.fed"), out)
+    check("the last minutes", "queries " in out and "CPU" in out and "The logs have nothing" not in out and "queries nothing" not in out, out)
+    if line(out, f"  {D}.cold"): check("a read just now", " ago " in line(out, f"  {D}.cold"), out)
+    if line(out, f"  {D}.fed"): check("still none of the view", " ago " not in line(out, f"  {D}.fed"), out)
 
-print(f"{failed} failed" if failed else "all good")
+print(f"{len(failed)} failed: {'; '.join(failed)}" if failed else "all good")
 sys.exit(1 if failed else 0)
