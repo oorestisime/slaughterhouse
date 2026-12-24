@@ -136,8 +136,8 @@ has("odd", autopsy("odd"), r"`od.d na'me`: MergeTree, 1 row", r"columns read: `a
 out = autopsy("again")
 has("the same thing three times", out, rf"{D}.known: View: SELECT id FROM {D}.users WHERE name != \?", rf"{D}.users ×3: primary key")
 if "processors_profile_log" in logs: has("the same step three times", out, rf"FillingRightJoinSide of {D}.users ×3: .* rows in each|has nothing for this run", r"include waiting for a CPU|has nothing for this run")
-# On a Mac ClickHouse does not say how many cores there are.
-cores = r" of \d+" if sys.platform == "linux" else ""
+# On a Mac ClickHouse may not say how many cores there are.
+cores = r" of \d+" if sys.platform == "linux" else r"(?: of \d+)?"
 if "metric_log" in logs: has("the machine", out, rf"ClickHouse used [<\d.]+{cores} cores on average|ClickHouse used .*its log begins|busy the server was.*has nothing", r"up for .* when it began|had been up.*has nothing")
 for name in ["comment", "param"]: autopsy(name)
 out = autopsy(evil, whole=True)
