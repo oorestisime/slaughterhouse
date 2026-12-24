@@ -1,0 +1,72 @@
+namespace terminal_client
+
+priv fn server_error(code: u32, message: str) -> slaughter.Error { slaughter.Error.Server { code, name: "DB::Exception", message: message.clone() } }
+priv fn stage_of(name: str, us: f64, rows: f64) -> Stage { Stage { step: "", about: "", name: name.clone(), us, rows_in: rows, rows_out: 0.0, bytes_in: 0.0, bytes_out: 0.0 } }
+priv fn cut_text(x: str) -> str { match bare_query(x) { .Some((sql, set)) => "${sql}|${set}", .None => "none" } }
+
+test "a query with work to do before it is planned" {
+    for x in [
+        "SELECT 1 WHERE a = (SELECT max(b) FROM t)", "SELECT (SELECT 1)", "SELECT a FROM t WHERE a IN (SELECT b FROM u)", "SELECT a FROM t WHERE a IN u", "SELECT a FROM t WHERE a NOT IN (shop.u)",
+        "SELECT a FROM t WHERE a GLOBAL IN (SELECT 1)", "SELECT a FROM t WHERE in(a, (SELECT 1))", "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u)", "WITH (SELECT max(a) FROM t) AS m SELECT m",
+        "WITH u AS (SELECT 1) SELECT a FROM t WHERE a IN u", "SELECT a FROM t WHERE a = ((SELECT 1))", "SELECT 'not closed", "SELECT a FROM t WHERE a in (`u`)",
+    ] { assert runs_early(x) }
+    for x in [
+        "SELECT a FROM t WHERE a = 1", "SELECT a FROM (SELECT a FROM t)", "SELECT a FROM t JOIN (SELECT b FROM u) AS u ON a = b", "SELECT a FROM t WHERE a IN (1, 2) AND b IN ('SELECT', 'x')",
+        "SELECT a FROM t WHERE a IN [1, 2]", "WITH u AS (SELECT 1 AS a) SELECT a FROM u", "SELECT 1 UNION ALL (SELECT 2)", "SELECT '(SELECT 1)' -- (SELECT 2)", "SELECT max(a) FROM t WHERE a IN (1, NULL)",
+    ] { assert !runs_early(x) }
+}
+
+test "the end of a query that says how to send it goes" {
+    assert cut_text("SELECT 1") == "SELECT 1|false" && cut_text("SELECT 1 FORMAT JSON;") == "SELECT 1|false"
+    assert cut_text("SELECT 1 SETTINGS a = 1, b = 2 FORMAT Null") == "SELECT 1|true" && cut_text("SELECT 1 FORMAT Null SETTINGS a = 1") == "SELECT 1|true"
+    assert cut_text("SELECT 1 INTO OUTFILE 'x' FORMAT CSV") == "SELECT 1|false"
+    // These are names or a text.
+    assert cut_text("SELECT format, settings FROM t") == "SELECT format, settings FROM t|false" && cut_text("SELECT 'SETTINGS a = 1'") == "SELECT 'SETTINGS a = 1'|false"
+    assert cut_text("SELECT a FROM (SELECT 1 AS a SETTINGS b = 1)") == "SELECT a FROM (SELECT 1 AS a SETTINGS b = 1)|false"
+    assert cut_text("SELECT 1 SETTINGS a = 1 UNION ALL SELECT 2") == "none"
+}
+
+test "conditions lose their values and nothing else" {
+    assert bare_condition("(user_id in [7, 7])") == "(user_id in [?, ?])"
+    assert bare_condition("(day in [20000, +Inf))") == "(day in [?, +Inf))" && bare_condition("(day in (-Inf, 20000])") == "(day in (-Inf, ?])"
+    assert bare_condition("(name in ['a, b]', 'c'])") == "(name in [?, ?])" && bare_condition("(name in 12-element set)") == "(name in 12-element set)"
+    assert bare_condition("and((a in [1, 1]), (b in ['x', 'y']))") == "and((a in [?, ?]), (b in [?, ?]))"
+}
+
+test "what EXPLAIN says of each table" {
+    let json = "[{\"Plan\": {\"Node Type\": \"Expression\", \"Plans\": [{\"Node Type\": \"ReadFromMergeTree\", \"Description\": \"shop.t\", \"Indexes\": [{\"Type\": \"PrimaryKey\", \"Keys\": [\"a\", \"b\"], \"Condition\": \"(a in [7, 7])\", \"Initial Parts\": 5, \"Selected Parts\": 2, \"Initial Granules\": 90, \"Selected Granules\": 3}, {\"Type\": \"Skip\", \"Name\": \"i\", \"Description\": \"minmax GRANULARITY 1\", \"Initial Parts\": 2, \"Selected Parts\": 1, \"Initial Granules\": 3, \"Selected Granules\": 1}]}, {\"Node Type\": \"ReadFromRemote\"}]}}]"
+    let list = chosen_in(json)
+    assert list.len() == 2 && list[0].table && list[0].what == "shop.t" && !list[1].table && list[1].what == "ReadFromRemote"
+    assert list[0].indexes[0].line(false) == "primary key (a, b): 3 of 90 granules in 2 of 5 parts, where (a in [?, ?])"
+    assert list[0].indexes[0].line(true).ends_with("where (a in [7, 7])")
+    assert list[0].indexes[1].line(false) == "index i (minmax GRANULARITY 1): 1 of 3 granules in 1 of 2 parts"
+    assert Index { condition: "true", ..list[0].indexes[0].clone() }.line(false) == "primary key not used: 3 of 90 granules in 2 of 5 parts"
+    assert chosen_in("not json").len() == 0
+}
+
+test "all of a log, then less and less of it" {
+    let l = Log { name: "query_log" }
+    assert l.sources() == ["clusterAllReplicas('default', merge('system', '^query_log(_[0-9]+)?$'))", "clusterAllReplicas('default', system.query_log)", "merge('system', '^query_log(_[0-9]+)?$')", "system.query_log"]
+    assert l.wide() && l.whole()
+    l.step = 1
+    assert l.wide() && !l.whole()
+    l.step = 2
+    assert !l.wide() && l.whole()
+    l.step = 3
+    assert !l.wide() && !l.whole()
+}
+
+test "an error is only its name, and may be a column that is not there" {
+    assert error_name(server_error(159, "Timeout (SWORDFISH)")) == "TIMEOUT_EXCEEDED" && error_name(server_error(395, "x: (SWORDFISH)")) == "error 395"
+    assert lacking(server_error(47, "DB::Exception: Identifier 'q.views' cannot be resolved from table with name q")) == "views"
+    assert lacking(server_error(47, "something else")) == "" && lacking(server_error(60, "Identifier 'q.views' cannot")) == ""
+    let o = TopOptions { every_ns: 0, values: false, text: true, once: true, look: Look { tty: true, color: false, width: 0 } }
+    let sql = body_sql(o, false, ["views", "query_cache_usage", "thread_ids"])
+    assert !sql.contains("q.views") && sql.contains("CAST([], 'Array(String)') AS views") && sql.contains("'' AS cached") && sql.contains("toUInt64(0) AS threads") && sql.contains("q.query_kind")
+}
+
+test "steps worth showing" {
+    let list: Vec<Stage> = [stage_of("A", 9000.0, 1.0), stage_of("B", 8000.0, 1.0), stage_of("C", 7000.0, 1.0), stage_of("D", 6000.0, 1.0), stage_of("E", 500.0, 1.0), stage_of("F", 400.0, 1.0), stage_of("FillingRightJoinSide", 300.0, 5.0), stage_of("AggregatingTransform", 200.0, 0.0)]
+    let names: Vec<str> = main_stages(list).map({ x => x.name.clone() })
+    assert names == ["A", "B", "C", "D", "FillingRightJoinSide"]
+}

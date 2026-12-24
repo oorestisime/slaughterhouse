@@ -214,6 +214,37 @@ A [skill](skill/slaughter/SKILL.md) teaches it the rest. For Claude Code:
 mkdir -p ~/.claude/skills && cp -r cli/skill/slaughter ~/.claude/skills/
 ```
 
+## Why was that query slow?
+
+`slaughter autopsy QUERY_ID` puts what ClickHouse knows about one run on a page: why it was slow, took so much memory or failed is for you, or your AI agent, to conclude. It prints facts, not advice.
+
+```
+$ slaughter prod autopsy 7c1e0a52-9d0e-4c57-8b1d-6f1a2b3c4d5e
+QUERY 7c1e0a52-9d0e-4c57-8b1d-6f1a2b3c4d5e
+  Ended     finished
+  Took      34ms, with 93ms of CPU time, so 2.7 CPUs on average
+  Memory    14.1 MiB at its peak; max_memory_usage 14.3 MiB, max_memory_usage_for_user not set
+
+USUAL RUNS
+  Time      this run 34ms, usually 10ms (median), 95% within 11ms; 0 of 3 took as long or longer
+
+MEMORY
+  Spilled   GROUP BY: 4.2 MiB went to disk in 264 files, 1.7 MiB compressed
+
+WHAT IT READ
+  Indexes   by EXPLAIN on the tables as they are now, 5m12s after it began
+    shop.visits: primary key not used: 368 of 368 granules in 5 of 5 parts
+...
+NOT CHECKED
+    queries and merges that went on for more than an hour after it
+```
+
+There is more: the tables and their keys, the biggest steps, where the time went, how full the server's memory was, what else ran at that time, and the settings. "Usual" is the 7 days before the run. What could not be seen is always listed at the end.
+
+It looks through the query log of all replicas, also in the tables that ClickHouse set aside when it was upgraded. Values stay hidden without `--values`, as in `top`, and `--agent` makes it shorter. It only reads, and never runs the query again. If `EXPLAIN` would run a part of it, as with `WHERE id = (SELECT ...)`, it leaves that out and says so.
+
+It works with `GRANT SELECT ON system.query_log`; with `SELECT ON system.*`, `READ ON REMOTE` and `SELECT` on the tables it sees everything.
+
 ## Watch the server
 
 <div align="center"><img src="../docs/recent.png" alt="slaughter top, recent queries: runs per second, errors, times, memory and load for each kind of query." width="860"></div>
