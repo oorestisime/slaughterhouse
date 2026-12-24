@@ -68,7 +68,7 @@ let latest = c.rows<Visit>("SELECT * FROM visits LIMIT 10")?
 - **Native.** ClickHouse's own protocol, all in Blood. No HTTP, no C.
 - **Fast.** Beats or matches the C++, Go and Rust clients in [11 of 12 benchmarks](docs/library.md#benchmarks).
 - **Ready for a service.** Rows are structs, small inserts are batched for you, and a pooled connection can't leak: forget to return it and your program doesn't compile.
-- **Proven daily.** Every query `slaughter` sends goes through it.
+- **Proven by its own client.** `slaughter` runs on it.
 
 [Get started with the library](docs/library.md#quick-start)
 
