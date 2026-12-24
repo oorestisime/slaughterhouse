@@ -37,31 +37,34 @@ MADE = [f"system.{t}_{N + i}" for t in ("query_log", "part_log", "metric_log", "
 theirs(f"CREATE DATABASE {D}")
 atexit.register(lambda: theirs(f"DROP DATABASE IF EXISTS {D} SYNC; DROP USER IF EXISTS {D}_u;" + "".join(f"DROP TABLE IF EXISTS {t} SYNC;" for t in MADE), False))
 
-# Server a has all three days but no queries on the second, b only the last one. Each has 4 CPUs of the 64 of its machine.
+# Two servers at a time, for which four machines take turns. There are no queries on the second day. Each has 4 CPUs
+# of the 64 of its machine.
 T0 = "toDateTime('2020-03-10 00:00:00', serverTimezone())"
 TYPES = "'QueryStart' = 1, 'QueryFinish' = 2, 'ExceptionBeforeStart' = 3, 'ExceptionWhileProcessing' = 4"
-SERVERS = "arrayJoin([('a', 0), ('a', 24), ('a', 48), ('b', 48)])"
+SERVERS = "arrayJoin([('a', 0), ('b', 0), ('a', 24), ('c', 24), ('c', 48), ('d', 48)])"
 KEY = "ENGINE = MergeTree PARTITION BY toYYYYMM(event_date) ORDER BY (event_date, event_time)"
 def query_log(i, types, extra, privileges):
-    return f"""CREATE TABLE system.query_log_{N + i} (hostname LowCardinality(String), type Enum8({types}), event_date Date, event_time DateTime, query_duration_ms UInt64, read_bytes UInt64, memory_usage UInt64, query String,
+    return f"""CREATE TABLE system.query_log_{N + i} (hostname LowCardinality(String), type Enum8({types}), event_date Date, event_time DateTime, query_duration_ms UInt64, read_bytes UInt64, read_rows UInt64, result_rows UInt64, memory_usage UInt64, query String,
         normalized_query_hash UInt64, query_kind LowCardinality(String), tables Array(LowCardinality(String)), exception_code Int32, is_initial_query UInt8, query_id String, initial_query_id String, initial_user {extra},
         client_name String, http_user_agent String, log_comment String, ProfileEvents Map(LowCardinality(String), UInt64){', used_privileges Array(LowCardinality(String))' if privileges else ''}) {KEY};"""
 def queries(i, hours, rows):
     """Rows for each hour that a server has queries: type, minute, ms, bytes, memory, query, hash, kind, tables, code, first, id, user, client, CPU seconds."""
     names = "type, m, query_duration_ms, read_bytes, memory_usage, query, normalized_query_hash, query_kind, tables, exception_code, is_initial_query, id, initial_user, client_name, cpu"
     all = " UNION ALL ".join("SELECT " + ", ".join(f"{v} AS {n}" for v, n in zip(r, names.split(", "))) for r in rows)
-    return f"""INSERT INTO system.query_log_{N + i} (hostname, type, event_date, event_time, query_duration_ms, read_bytes, memory_usage, query, normalized_query_hash, query_kind, tables, exception_code, is_initial_query, query_id, initial_query_id, initial_user, client_name, ProfileEvents)
-        SELECT s.1, type, toDate(at), {T0} + (s.2 + h) * 3600 + m * 60 AS at, query_duration_ms, read_bytes, memory_usage + h, query, normalized_query_hash, query_kind, tables, exception_code, is_initial_query, concat(id, if(is_initial_query, '', '-part'), if(id LIKE '%-', concat(s.1, toString(s.2 + h)), '')), concat(id, if(id LIKE '%-', concat(s.1, toString(s.2 + h)), '')), initial_user, client_name, map('OSCPUVirtualTimeMicroseconds', toUInt64((cpu + h / 1000) * 1000000), 'Query', 1)
+    return f"""INSERT INTO system.query_log_{N + i} (hostname, type, event_date, event_time, query_duration_ms, read_bytes, read_rows, result_rows, memory_usage, query, normalized_query_hash, query_kind, tables, exception_code, is_initial_query, query_id, initial_query_id, initial_user, client_name, ProfileEvents)
+        SELECT s.1, type, toDate(at), {T0} + (s.2 + h) * 3600 + m * 60 AS at, query_duration_ms, read_bytes, intDiv(read_bytes, 1024), 10, memory_usage + h, query, normalized_query_hash, query_kind, tables, exception_code, is_initial_query, concat(id, if(is_initial_query, '', '-part'), if(id LIKE '%-', concat(s.1, toString(s.2 + h)), '')), concat(id, if(id LIKE '%-', concat(s.1, toString(s.2 + h)), '')), initial_user, client_name, map('OSCPUVirtualTimeMicroseconds', toUInt64((cpu + h / 1000) * 1000000), 'Query', 1)
         FROM ({all}) AS q, (SELECT {SERVERS} AS s, arrayJoin(range(24)) AS h WHERE s.2 IN ({hours})) AS w;"""
 GIB = 1 << 30
 ROWS = [
     ("'QueryFinish'", 5, 1000, GIB, 100 << 20, f"'SELECT sum(x) FROM {D}.hot WHERE name = \\'{SECRET}\\''", 1, "'Select'", f"['{D}.hot']", 0, 1, "'heavy-'", "'app'", "'x'", 2100),
-    ("'QueryStart'", 5, 0, 0, 0, "'never'", 9, "'Select'", f"['{D}.cold']", 0, 1, "'start-'", "'app'", "'x'", 5000),
+    ("'QueryStart'", 5, 0, 0, 0, "'only begun'", 9, "'Select'", f"['{D}.cold']", 0, 1, "'start-'", "'app'", "'x'", 5000),
     ("'QueryFinish'", 6, 20, 0, 8 * GIB, f"'INSERT INTO {D}.`it\\\\\\'s` SELECT * FROM {D}.fed'", 2, "'Insert'", f"['{D}.`it\\\\\\'s`', '{D}.fed']", 0, 1, "'load-'", "'etl'", "'slaughter/claude'", 1050),
     ("'QueryFinish'", 6, 900, 7 * GIB, 1 << 20, "'SELECT part'", 3, "'Select'", "['x.y']", 0, 0, "'heavy-'", "'app'", "'x'", 60),
     ("'QueryFinish'", 7, 5000, 0, 1 << 20, "'OPTIMIZE'", 4, "'Optimize'", f"['{D}.cold']", 0, 1, "'optimize-'", "'app'", "'x'", 60),
     ("'ExceptionWhileProcessing'", 8, 5, 0, 1 << 20, f"'SELECT greedy(\\'{SECRET}\\')'", 5, "'Select'", "[]", 241, 1, "'hungry-'", "'app\\x1b[31m'", "'x'", 1),
     ("'ExceptionBeforeStart'", 9, 5, 0, 0, f"'SELEC {SECRET}'", 6, "''", "[]", 62, 1, "'typo-'", "'app'", "'x'", 2),
+    ("'QueryFinish'", 9, 5, 0, 1000, f"'SELECT {'a_long_name, ' * 20} a'", 11, "'Select'", "['x.y']", 0, 1, "'made-'", "''", "'x'", 3),
+    ("'QueryFinish'", 9, 5, 0, 1000, f"'SELECT {'a_long_name, ' * 20} b'", 12, "'Select'", "['x.y']", 0, 1, "'made-'", "''", "'x'", 3.5),
     ("'QueryFinish'", 9, 5, 0, 900 * GIB, "'ours'", 7, "'Select'", "[]", 0, 1, "'slaughter-drain-1-1'", "'app'", "'x'", 9000),
 ]
 theirs(f"""
@@ -84,38 +87,39 @@ INSERT INTO system.asynchronous_metric_log_{N} SELECT s.1, toDate(at), {T0} + (s
 """)
 out = drain("2020-03-10", "2020-03-12")
 top = out.split("\n\n")[1].split("\n")
-# 96 hours of 4 CPUs, of which 10 or 40 seconds went every 10 seconds. The shares are of the 72 hours with queries.
-check("the whole", top[0] == "CPU     28% of 2 servers with 4 CPUs each, 4d14h in all. In the busiest 1% of seconds 100%", top)
+# 144 hours of 4 CPUs, of which 10 or 40 seconds went every 10 seconds. The shares are of the 96 hours with queries.
+check("the whole", top[0] == "CPU     28% of 2 servers with 4 CPUs each (4 machines in turn), 166 CPU-hours. In the busiest 1% of seconds 100%", top)
 check("its parts", top[1] == "        queries 79%, merges and mutations 10%, other work 10%", top)
-check("memory", top[2] == "Memory  mostly 4.0 GiB, highest reading 15.0 GiB of 16.0 GiB each; 72 queries failed at a memory limit", top)
-check("gaps", top[3] == "Of these 72h the logs have only: CPU and memory 72h on one server and 24h on the other; queries 48h on one server and 24h on the other; merges 72h on one server and 24h on the other.", top)
+check("memory", top[2] == "Memory  mostly 4.0 GiB, highest reading 15.0 GiB of 16.0 GiB each; 96 queries failed at a memory limit", top)
+check("gaps", top[3] == "Of these 72h the logs have only, for each server on average: queries 48h.", top)
 cpu, memory, users = out.split("\n\n")[2:5]
-check("the heaviest first", re.search(r"^ 64% +1d18h +72 +1\.0s +72\.0 GiB  app +heavy-[ab]\d+ +SELECT sum\(x\) FROM \S*hot WHERE name = \?$", cpu, re.M), cpu)
-check("an agent", re.search(r"^ 32% +21h00m +72 +20ms +0 B  etl +claude  load-[ab]\d+ ", cpu, re.M), cpu)
-check("a part of another", re.search(r"^  1% +1h12m +72 .* heavy-[ab]\d+ +part of a distributed query: SELECT part$", cpu, re.M), cpu)
-check("neither the start of a query nor ours", "never" not in out and "ours" not in out and "900 GiB" not in out, out)
-check("the biggest first", re.search(r"^ 8\.0 GiB +8\.0 GiB +72 +20ms  etl +claude  load-[ab](23|71) ", memory.split("\n")[1]), memory)
-check("those that failed", re.search(r"^ 1\.0 MiB +1\.0 MiB +72 +72 +5ms  app.*hungry-", memory, re.M), memory)
-check("users", re.search(r"^ 67% +1d20h +216 +72\.0 GiB +100 MiB  app$", users, re.M) and re.search(r"^ 32% +21h00m +72 +0 B +8\.0 GiB  etl +claude$", users, re.M), users)
+check("the heaviest first", re.search(r"^ 64% +56\.0 +96 +1\.0s +96\.0 GiB +1\.0 GiB +1\.0M +10  app +heavy-[a-d]\d+ +SELECT sum\(x\) FROM \S*hot WHERE name = \?$", cpu, re.M), cpu)
+check("an agent", re.search(r"^ 32% +28\.0 +96 +20ms +0 B +0 B +0 +10  etl +claude  load-[a-d]\d+ ", cpu, re.M), cpu)
+check("a part of another", re.search(r"^  1% +1\.60 +96 .* heavy-[a-d]\d+ +part of a distributed query: SELECT part$", cpu, re.M), cpu)
+check("queries that are alike", re.search(r"^ <1% +0\.17 +192 .* \(none\) +made-[a-d]\d+ +2 like it: SELECT a_long_name", cpu, re.M) and cpu.count("made-") == 1, cpu)
+check("neither the start of a query nor ours", "only begun" not in out and not re.search(r"\bours\b", out) and "900 GiB" not in out, out)
+check("the biggest first", re.search(r"^ 8\.0 GiB +8\.0 GiB +96 +20ms  etl +claude  load-[a-d](23|71) ", memory.split("\n")[1]), memory)
+check("those that failed", re.search(r"^ 1\.0 MiB +1\.0 MiB +96 +96 +5ms  app.*hungry-", memory, re.M), memory)
+check("users", re.search(r"^ 67% +59\.3 +288 +100% +96\.0 GiB +100 MiB  app$", users, re.M) and re.search(r"^ 32% +28\.0 +96 +0% +0 B +8\.0 GiB  etl +claude$", users, re.M), users)
 check("values stay on the server", SECRET not in out and "syntax error, --values" in out, out)
 check("nothing that a terminal obeys", "\x1b" not in out)
 check("values on request", f"name = '{SECRET}'" in drain("2020-03-10", "--values"))
 bare = drain("2020-03-10", "--no-text")
 check("no text", "sum(x)" not in bare and SECRET not in bare and f"Select  {D}.hot" in bare, bare)
 tables = line(out, "DISK") + out.split("DISK", 1)[1]
-for name, want in [("hot", "yes"), ("cold", "not in 24h"), ("fed", "yes"), ("`it's`", "not in 24h")]:
+for name, want in [("hot", "yes"), ("cold", "not in 48h"), ("fed", "yes"), ("`it's`", "not in 48h")]:
     l = line(tables, f"  {D}.{name}")
     # Others may have bigger tables on this server.
     if l: check(f"whether {name} was read", re.search(rf"  {want} +{D}\.", l), l)
 if line(tables, f"{D}.hot"): check("the biggest column", re.search(rf"MiB +99% +1\.0x  name of {D}\.hot  String", tables), tables)
-check("one day", "Of these 24h the logs have only: queries nothing." in drain("2020-03-11"), drain("2020-03-11"))
-check("one server on the first day", "28% of 4 CPUs, 1d03h in all" in drain("2020-03-10"), drain("2020-03-10")[:600])
+check("one day", "Of these 24h the logs have only, for each server on average: queries nothing." in drain("2020-03-11"), drain("2020-03-11"))
+check("nobody took turns on the first day", "28% of 2 servers with 4 CPUs each, 55.2 CPU-hours" in drain("2020-03-10"), drain("2020-03-10")[:600])
 check("nothing", "The logs have nothing from that time." in drain("2015-01-01"))
 for args in (["5x"], ["0h"], ["h"], ["1h", "2h"], ["2020-02-30"], ["2020-13-01"], ["2020-03-12", "2020-03-10"], ["9999999d"], ["-1h"], ["now"], ["2020-03-10", "2020-03-11", "2020-03-12"]):
     check(f"refuses {args}", "drain takes a time" in subprocess.run(OURS + ["drain", "--", *args], capture_output=True, text=True).stderr, args)
 check("not yet", "has not begun yet" in drain("2099-01-01", code=1))
 short = subprocess.run(OURS + ["--agent", "claude", "drain", "2020-03-10", "2020-03-12"], capture_output=True, text=True).stdout
-check("short for agents", max(map(len, short.split("\n"))) < 420, max(map(len, short.split("\n"))))
+check("short for agents", max(map(len, short.split("\n"))) < 460, max(map(len, short.split("\n"))))
 
 # When a query may do little, it reads the log in smaller pieces, or says what it left out.
 few = drain("2020-03-10", "2020-03-12", "--set", "max_rows_to_read=300")
@@ -127,10 +131,10 @@ if "CREATE USER" in theirs("SHOW GRANTS") or "ALL" in theirs("SHOW GRANTS"):
     check("may see little", f"Could not read system.query_log: this user may not. An admin can allow it with: GRANT SELECT ON system.query_log TO {D}_u" in out and "no query failed" not in out and "hungry" not in out, out)
     theirs(f"GRANT SELECT ON system.* TO {D}_u")
     out = drain("2020-03-10", "--user", f"{D}_u")
-    check("readonly is enough", "28% of 4 CPUs" in out and "heavy-a" in out, out)
+    check("readonly is enough", "28% of 2 servers" in out and "heavy-a" in out, out)
     theirs(f"REVOKE SELECT ON system.* FROM {D}_u; GRANT SELECT ON system.query_log_{N} TO {D}_u; GRANT SELECT ON system.query_log TO {D}_u")
     out = drain("2020-03-10", "--user", f"{D}_u")
-    check("without the other logs", "CPU     queries 21h" in out and "merges and mutations not known" in out and "how much was in use is not known" in out and "heavy-a" in out, out)
+    check("without the other logs", "CPU     queries 43.7 CPU-hours" in out and "merges and mutations not known" in out and "how much was in use is not known" in out and "heavy-a" in out, out)
 
 # Real ones, if this server logs them.
 if theirs("SELECT count() FROM system.tables WHERE database = 'system' AND name = 'query_log'").strip() == "1" and theirs("SELECT value FROM system.settings WHERE name = 'log_queries'").strip() == "1":

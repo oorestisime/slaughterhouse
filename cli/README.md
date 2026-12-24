@@ -314,34 +314,37 @@ Trouble needs more: `GRANT SELECT ON system.* TO watcher`, and `GRANT SHOW TABLE
 $ slaughter prod drain
 db.example.com  ClickHouse 26.8   last 24h
 
-CPU     4% of 4 CPUs, 19.6s in all. In the busiest 1% of seconds 51% or more
-        queries 59%, merges and mutations 9%, other work 30%
-Memory  mostly 86.0 MiB, highest reading 292 MiB of 5.0 GiB; 2 queries failed at a memory limit
+CPU     10% of 4 CPUs, 24.9 CPU-seconds. In the busiest 1% of seconds 73% or more
+        queries 93%, merges and mutations 4%, other work 1%
+Memory  mostly 77.2 MiB, highest reading 1.1 GiB of 5.0 GiB; 1 query failed at a memory limit
 
- CPU    TIME    RUNS     AVG      READ  USER     AGENT   HEAVIEST RUN                          QUERY
- 30%    3.6s       5   185ms   1.1 GiB  app      claude  b679ea04-6be3-44d3-862e-c103078b0776  SELECT user_id, groupArray(payload) FROM …
- 15%    1.8s      12    43ms   653 MiB  etl              3cb678f5-25a1-4e19-a25e-4d642f080ba7  INSERT INTO shop.daily SELECT toDate(ts),…
+ CPU SECONDS    RUNS     AVG      READ  READ/RUN  ROWS/RUN  OUT/RUN  USER     AGENT   QUERY
+ 42%    10.0      90    32ms   7.1 GiB  81.2 MiB      1.8M      140  grafana          6 like it: SELECT toStartOfHour(ts) AS hour, count()…
+      heaviest run 1ea0f774-4a99-4079-9a4d-19f1ab51a76d
+ 33%    7.72     900     3ms  25.3 GiB  28.8 MiB      1.5M        7  app              SELECT * FROM shop.orders WHERE user_id = ? ORDER BY …
+      heaviest run 6ff3c231-b6b5-4d0f-b56b-d7f300c08388
 
-    PEAK   TYPICAL    RUNS  FAILED     AVG  USER     AGENT   BIGGEST RUN                           QUERY
- 1.1 GiB   260 MiB       5       2   185ms  app      claude  126fddd4-3ec0-4c7c-a1b4-fdd3a77da977  SELECT user_id, groupArray(payload) FROM …
+    PEAK   TYPICAL    RUNS  FAILED     AVG  USER     AGENT   QUERY
+ 1.1 GiB   640 MiB       3       1   151ms  app      claude  SELECT user_id, groupArray(payload) FROM shop.events GROUP BY user_id
+      biggest run 2241f9ac-7bfc-472f-9ce0-8d390f385bcc
 
- CPU    TIME  QUERIES      READ  PEAK MEM  USER     AGENT
- 30%    3.6s        5   1.1 GiB   1.1 GiB  app      claude
- 25%    3.0s      145   1.2 GiB   141 MiB  grafana
+ CPU SECONDS  QUERIES  READ      SIZE  PEAK MEM  USER     AGENT
+ 42%    10.0       90   20%   7.1 GiB  38.5 MiB  grafana
+ 33%    7.72      900   74%  25.3 GiB   2.2 MiB  app
 
 DISK     SIZE   RATIO    ROWS  READ         TABLE
- 62%  192 MiB    1.8x    4.7M  3s ago       shop.events
- 13% 41.8 MiB    3.0x    2.5M  not in 24h   shop.visits_2024
+ 63%  207 MiB    1.8x    4.9M  3s ago       shop.events
+ 12% 41.8 MiB    3.0x    2.5M  not in 24h   shop.visits_2024
 
     SIZE  OF TABLE   RATIO  COLUMN
- 158 MiB       82%    1.9x  payload of shop.events  String
+ 172 MiB       83%    1.8x  payload of shop.events  String
 ```
 
 `drain 90m`, `drain 12h` and `drain 7d` look back that long. `drain 2026-12-10` is that day and `drain 2026-12-07 2026-12-11` all days from the first to the last, by the server's clock.
 
-- Queries that differ only in their values are one row. The second list has those that took the most memory in one run, and always the two that failed most often at a memory limit. FAILED counts only that.
+- Queries that differ only in their values are one row, and `6 like it` are six that also differ a little further on: same first 150 characters, user and tables. READ/RUN, ROWS/RUN and OUT/RUN are what one run reads and returns, on average: above, 1.5 million rows to find 7. The second list has those that took the most memory in one run, and always the two that failed most often at a memory limit. FAILED counts only that.
 - It reads the logs that ClickHouse keeps, also the older ones that an upgrade renamed (`query_log_1`, ...). They can have gaps or begin later than you ask for, and then it says how much of the time they cover. `not in 24h` means that no query in that time read the table. It says nothing about the time before.
 - Memory in use is logged once a second, so a short query can peak above the highest reading.
-- On ClickHouse Cloud it reads the logs of all replicas, which takes `GRANT READ ON REMOTE`. Elsewhere it is the server you are connected to.
+- On ClickHouse Cloud it reads the logs of all replicas, which takes `GRANT READ ON REMOTE`. Cloud replaces machines every few days, so there it can say `2 servers with 4 CPUs each (8 machines in turn)`. Elsewhere it is the server you are connected to.
 - The user needs `GRANT SELECT ON system.*`. With less, it shows what it can and names the logs it could not read. Renamed logs that the user may not read are the exception: ClickHouse leaves those out without a word, so they look like a gap.
 
