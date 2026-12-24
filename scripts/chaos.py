@@ -3,6 +3,7 @@ Usage: chaos.py ROWS SEED. Needs the test server and scripts/build.sh."""
 import os, random, signal, socket, subprocess, sys, threading, time
 rows, seed = int(sys.argv[1]), sys.argv[2]
 rnd, cuts, live, stop = random.Random(seed), {"any": 0, "before the answer": 0}, True, False
+first = threading.Event()   # set when the loader has connected
 
 def pump(a, b, answers):
     """Copies a to b. Now and then drops the connection, or only what the server answered."""
@@ -20,7 +21,7 @@ def pump(a, b, answers):
 def proxy():
     door = socket.create_server(("127.0.0.1", 19020))
     while True:
-        a, _ = door.accept()
+        a, _ = door.accept(); first.set()
         try: b = socket.create_connection(("127.0.0.1", 19000), 2); b.settimeout(None)
         except OSError: a.close(); continue
         for args in ((a, b, False), (b, a, True)): threading.Thread(target=pump, args=args, daemon=True).start()
@@ -40,7 +41,9 @@ for name, window in (("chaos_dedup", 10000), ("chaos_plain", 0)):
     kills, stop, live = [], False, False
     sql(f"CREATE OR REPLACE TABLE {name} (id UInt64, body String) ENGINE = MergeTree ORDER BY id SETTINGS non_replicated_deduplication_window = {window}")
     cuts.update({k: 0 for k in cuts})
-    load = subprocess.Popen(["bin/load", "19020", name, str(rows)]); time.sleep(.3); live = True
+    # Cuts begin a moment after the loader first connects, not after it starts: a binary that macOS has
+    # not seen before can take that long to start.
+    first.clear(); load = subprocess.Popen(["bin/load", "19020", name, str(rows)]); first.wait(30); time.sleep(.3); live = True
     k = threading.Thread(target=killer); k.start()
     code = load.wait(); stop = True; k.join(); live = False
     total, unique, right = map(int, sql(f"SELECT count(), uniqExact(id), countIf(body = concat('row ', toString(intDiv(id, 8)))) FROM {name}").split())
