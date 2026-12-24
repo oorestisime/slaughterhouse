@@ -329,6 +329,13 @@ priv fn Top.head(t: Top, width: u64, height: u64, mut out: Vec<str>) {
 /// and an hour of it is a lot to read on a busy server. Trouble comes slowly, and looking for it is more work.
 priv fn Top.pace(t: Top) -> u64 { if t.options.view == .Trouble { std.num.max<u64>(t.options.every_ns, 10_000_000_000) } else if t.options.view == .Recent { std.num.max<u64>(t.options.every_ns, std.num.max<u64>(5, t.recent.window / 60) * 1_000_000_000) } else { t.options.every_ns } }
 
+/// The first line of `--once`, or two if the name of the server leaves too little room, as on ClickHouse Cloud.
+priv fn Top.once_head(t: Top, facts: str, width: u64, mut out: Vec<str>) {
+    let one = "${t.title}   ${facts}"
+    if std.text.str_width(one) <= width { out.push(paint(one, "1", t.options.look.color)); return }
+    for l in [t.title.clone(), facts.clone()] { out.push(paint(cut_to(l, width), "1", t.options.look.color)) }
+}
+
 /// The whole picture, a line per row of the screen.
 pub fn Top.lines(t: Top, width: u64, height: u64) -> Vec<str> {
     let color = t.options.look.color
@@ -336,19 +343,19 @@ pub fn Top.lines(t: Top, width: u64, height: u64) -> Vec<str> {
     let out: Vec<str> = []
     let (n, memory, rate) = t.sums()
     if once && t.options.view == .Recent {
-        out.push(paint(cut_to("${t.title}   ${t.recent.summary(t.filter, 200, false).trim()}", width), "1", color))
+        t.once_head(t.recent.summary(t.filter, 200, false).trim(), width, mut out)
         out.push("")
         t.recent.table(t.options, t.filter, width, 50, mut out)
         return out
     }
     if once && t.options.view == .Trouble {
-        out.push(paint(cut_to("${t.title}   ${t.trouble.summary(t.filter, 200, false).trim()}", width), "1", color))
+        t.once_head(t.trouble.summary(t.filter, 200, false).trim(), width, mut out)
         out.push("")
         t.trouble.table(t.options, t.filter, t.user, width, 1000, mut out)
         return out
     }
     if once {
-        out.push(paint(cut_to("${t.title}   ${n} ${if n == 1 { "query" } else { "queries" }}   ${size_text(memory)} memory   ${count_text(rate)} rows/s   ${if t.no_merges { "merges not visible" } else { "${t.merges.len()} ${if t.merges.len() == 1 { "merge" } else { "merges" }}" }}", width), "1", color))
+        t.once_head("${n} ${if n == 1 { "query" } else { "queries" }}   ${size_text(memory)} memory   ${count_text(rate)} rows/s   ${if t.no_merges { "merges not visible" } else { "${t.merges.len()} ${if t.merges.len() == 1 { "merge" } else { "merges" }}" }}", width, mut out)
         out.push("")
     } else { t.head(width, height, mut out) }
     let merge_rows: u64 = if t.merges.len() == 0 || t.open || t.options.view != .Running { 0 } else { std.num.min<u64>(t.merges.len(), std.num.max<u64>(3, height / 4)) + 2 }

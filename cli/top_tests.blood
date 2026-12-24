@@ -213,3 +213,18 @@ test "trouble: worst first, and it says what it could not see" {
     // A name that would be more than a name goes into no command.
     assert ill(2, "refresh", "a.b; DROP TABLE c", 1.0).advice().ends_with("SYSTEM REFRESH VIEW ...") && ill(2, "refresh", "a.b", 1.0).advice().ends_with("SYSTEM REFRESH VIEW a.b")
 }
+
+test "top --once: a long name of a server cuts nothing off" {
+    for view in [View.Running, View.Recent, View.Trouble] {
+        let o = TopOptions { every_ns: 1, values: false, text: true, once: true, look: Look { tty: true, color: false, width: 0 }, view }
+        let t = Top { title: "b0123456789.us-east-2.aws.clickhouse.cloud  ClickHouse 26.8", options: move o }
+        t.recent.cloud = true
+        t.recent.wide = true
+        t.recent.ticks = [1.0, 2.0]
+        let last: str = match view { .Running => "merges", .Recent => "all replicas", .Trouble => "to keep an eye on" }
+        let wide = t.lines(200, 24)
+        assert wide[0].ends_with(last) && wide[1] == ""
+        let lines = t.lines(80, 24)
+        assert lines[0].ends_with("26.8") && lines[1].contains(last) && lines[2] == ""
+    }
+}
