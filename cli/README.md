@@ -239,10 +239,22 @@ mkdir -p ~/.claude/skills && cp -r cli/skill/slaughter ~/.claude/skills/
 | broken parts | that ClickHouse has set aside |
 | dictionaries and refreshable views | whose last update failed |
 | `Distributed` tables | that cannot send their rows |
+| merges | that failed 3 times in the last hour, or twice after 10 minutes of work, and did not succeed since |
+| materialized views | that fail on every insert, or on 1 in 100 or more; or whose target table is gone |
+| async inserts | that were lost without the client being told, as with `wait_for_async_insert = 0` |
+
+```
+✗ merge          42m10s  shop.events      failed 31 times in the last hour, the last with MEMORY_LIMIT_EXCEEDED, after 38 min of work
+✗ view            5m02s  shop.daily_mv    fails on every insert, 12 times in the last hour, the last with TYPE_MISMATCH
+✗ view                   shop.totals_mv   its target shop.totals does not exist, so inserts into its source fail
+! async insert   18m40s  shop.clicks      40 of 2100 inserts were lost in the last hour, the last with a parsing error
+```
 
 Enter shows one in full, with what usually helps. `slaughter` never runs that itself. What an error said can hold values, so you see only its name until you press `v`.
 
-It looks every 10 seconds, at the server you are connected to. Tables that the user may not read are named at the end; about tables that ClickHouse hides from this user it cannot know.
+It looks every 10 seconds, at the server you are connected to. Tables that the user may not read are named at the end, and so are logs that the server does not keep. If ClickHouse hides tables from this user, it says that too.
+
+Except for a missing target, the last three rows come from `system.part_log`, `query_views_log` and `asynchronous_insert_log`, for the last hour. On ClickHouse Cloud each replica has its own, so they are read on all of them if the user has `GRANT READ ON REMOTE`; the top of the view says which it is.
 
 ### Filters
 
@@ -278,7 +290,7 @@ GRANT SELECT ON system.query_log TO watcher;   -- recent queries
 GRANT SELECT ON system.events TO watcher;      -- queries a second
 ```
 
-Trouble needs more: `GRANT SELECT ON system.* TO watcher`, and `GRANT SHOW TABLES, SHOW DICTIONARIES ON *.* TO watcher` for ClickHouse to list the tables of others.
+Trouble needs more: `GRANT SELECT ON system.* TO watcher`, and `GRANT SHOW TABLES, SHOW COLUMNS, SHOW DICTIONARIES ON *.* TO watcher` for ClickHouse to list the tables of others.
 
 <details>
 <summary>Good to know</summary>

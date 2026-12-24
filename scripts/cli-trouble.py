@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Breaks things in a database of its own and checks that `slaughter top --trouble` finds each, says no more
-than it should, and is quiet about the rest. Usage: cli-trouble.py [PORT]"""
+than it should, and is quiet about the rest. Usage: cli-trouble.py [PORT]
+The server needs a query_log, part_log, query_views_log and asynchronous_insert_log."""
 import atexit, os, subprocess, sys, time
 
 PORT = sys.argv[1] if len(sys.argv) > 1 else "9000"
@@ -25,6 +26,12 @@ def trouble(*args, filter=D, code=0):
     r = subprocess.run(OURS + ["top", "--trouble", "--once", "--filter", filter, *args], capture_output=True, text=True)
     check(f"exit code of {args}", r.returncode == code, r.stderr[:300])
     return r.stdout + r.stderr
+
+# Creates the logs, which otherwise begin with their first row.
+theirs("SYSTEM FLUSH LOGS")
+LOGS = theirs("SELECT count() FROM system.tables WHERE database = 'system' AND name IN ('query_log', 'part_log', 'query_views_log', 'asynchronous_insert_log')").strip()
+if LOGS != "4":
+    sys.exit("this server does not have all four logs")
 
 theirs(f"CREATE DATABASE {D}")
 atexit.register(lambda: theirs(f"DROP DATABASE IF EXISTS {D} SYNC; DROP USER IF EXISTS {D}_u", False))
@@ -98,6 +105,92 @@ if "CREATE USER" in theirs("SHOW GRANTS") or "ALL" in theirs("SHOW GRANTS"):
         theirs(f"GRANT SELECT ON system.* TO {D}_u; REVOKE SELECT ON system.merge_tree_settings FROM {D}_u", False)
         out = trouble("--user", f"{D}_u")
         check("names the table that is missing", "not see" not in out or f"GRANT SELECT ON system.merge_tree_settings TO {D}_u" in out, out)
+
+# What only the logs know. `row` throws for a = 7, so that the same table can do well and badly.
+def rows(filter): return [l for l in trouble(filter=f"{D} {filter}").split("\n") if l[:2] in ("✗ ", "! ")]
+def insert(table, a, n, settings="async_insert = 0"):
+    r = subprocess.run(["clickhouse", "client", "--port", PORT, "-n", "--ignore-error"], input=f"INSERT INTO {D}.{table} SETTINGS {settings} VALUES ({a});\n" * n, capture_output=True, text=True)
+    return r.stderr
+def table(*names): theirs("".join(f"CREATE TABLE {D}.{n} (a UInt64) ENGINE = MergeTree ORDER BY a;" for n in names))
+def view(name, source, target, a="throwIf(a = 7, '" + SECRET + "')::UInt64 + a"): theirs(f"CREATE MATERIALIZED VIEW {D}.{name} TO {D}.{target} AS SELECT {a} AS a FROM {D}.{source}")
+
+# Merges: a column added later has a default that throws, which only a merge works out.
+def merging(name, n=12):
+    theirs(f"CREATE TABLE {D}.{name} (p UInt8, a UInt64) ENGINE = MergeTree PARTITION BY p ORDER BY a; SYSTEM STOP MERGES {D}.{name};" + "".join(f"INSERT INTO {D}.{name} VALUES ({p}, {i});" for p in (1, 2) for i in range(n))
+        + f"ALTER TABLE {D}.{name} ADD COLUMN c UInt8 DEFAULT throwIf(p = 1, '{SECRET}');")
+for name in ("m_bad", "m_fixed", "m_dropped", "m_cut"): merging(name)
+theirs("".join(f"SYSTEM START MERGES {D}.{name};" for name in ("m_bad", "m_fixed", "m_dropped", "m_cut")))
+def failures(name): return int(theirs(f"SYSTEM FLUSH LOGS; SELECT count() FROM system.part_log WHERE database = '{D}' AND table = '{name}' AND event_type = 'MergeParts' AND error NOT IN (0, 236)"))
+for name in ("m_bad", "m_fixed", "m_dropped", "m_cut"):
+    for _ in range(120):
+        if failures(name) >= 4: break
+        time.sleep(0.5)
+    check(f"{name} fails", failures(name) >= 4)
+check("a merge that fails", sorted(l.split()[3] for l in rows("merge")) == sorted(f"{D}.{n}" for n in ("m_bad", "m_fixed", "m_dropped", "m_cut")), rows("merge"))
+# One is mended, one goes, and of one the partition does.
+theirs(f"ALTER TABLE {D}.m_fixed MODIFY COLUMN c UInt8 DEFAULT 5; DROP TABLE {D}.m_dropped SYNC; ALTER TABLE {D}.m_cut DROP PARTITION 1")
+# Cancelled ones are not trouble.
+theirs(f"CREATE TABLE {D}.m_cancelled (a UInt64) ENGINE = MergeTree ORDER BY a; SYSTEM STOP MERGES {D}.m_cancelled; INSERT INTO {D}.m_cancelled SELECT number FROM numbers(4000000) SETTINGS max_insert_threads = 1; INSERT INTO {D}.m_cancelled SELECT number FROM numbers(4000000) SETTINGS max_insert_threads = 1")
+for _ in range(20):
+    theirs(f"SYSTEM START MERGES {D}.m_cancelled")
+    p = subprocess.Popen(["clickhouse", "client", "--port", PORT, "-q", f"OPTIMIZE TABLE {D}.m_cancelled FINAL SETTINGS optimize_throw_if_noop = 0"], stderr=subprocess.DEVNULL)
+    time.sleep(0.12)
+    theirs(f"SYSTEM STOP MERGES {D}.m_cancelled")
+    p.wait()
+    cancelled = int(theirs(f"SYSTEM FLUSH LOGS; SELECT count() FROM system.part_log WHERE database = '{D}' AND table = 'm_cancelled' AND error = 236"))
+    if cancelled >= 3: break
+check("merges were cancelled", cancelled >= 3, cancelled)
+
+# What takes too long to break for real goes straight into the log: how many failed, the error, how long each took and how far apart.
+MADE = {"m_slow": (2, 241, 400, 1500), "m_twice": (2, 241, 1, 60), "m_routine": (5, 234, 400, 60), "m_locked": (5, 384, 400, 60), "m_long": (50, 241, 60, 72), "m_old": (5, 241, 400, 4000)}
+for name, (n, code, secs, apart) in MADE.items():
+    theirs(f"""CREATE TABLE {D}.{name} (a UInt64) ENGINE = MergeTree ORDER BY a;
+INSERT INTO system.part_log (event_type, event_date, event_time, event_time_microseconds, duration_ms, database, table, table_uuid, part_name, merged_from, error, exception)
+SELECT 'MergeParts', toDate(at), at, at, {secs * 1000}, database, name, uuid, 'all_1_9_1', ['all_1_1_0', 'all_2_9_1'], {code}, 'Code: {code}. {SECRET}'
+FROM system.tables ARRAY JOIN arrayMap(i -> now() - 5 - i * {apart}, range({1 if name == 'm_old' else 0}, {n})) AS at WHERE database = '{D}' AND name = '{name}'""")
+got = [l for l in rows("merge") if any(f".{n} " in l for n in MADE)]
+check("made up ones", len(got) == 2 and any(".m_slow " in l and "failed 2 times in the last hour, the last with MEMORY_LIMIT_EXCEEDED, after 13 min of work" in l for l in got) and any(".m_long " in l and " 1h+ " in l for l in got), got)
+theirs(f"DROP TABLE {D}.m_slow SYNC; DROP TABLE {D}.m_long SYNC")
+
+# Views: siblings of one that fails get its error in the log, and those that did well since are over.
+table("t", "s_bad", "s_twice", "s_fixed", "s_rare", "s_some", "s_chain", "mid", "gone", "s_lost", "`t \\` TO q.z`", "kept")
+view("v_good", "s_bad", "t", "a"); view("v_bad", "s_bad", "t"); view("v_twice", "s_twice", "t"); view("v_fixed", "s_fixed", "t"); view("v_rare", "s_rare", "t"); view("v_some", "s_some", "t")
+view("v_first", "s_chain", "mid", "a"); view("v_second", "mid", "t"); view("v_quoted", "kept", "`t \\` TO q.z`", "a"); view("v_lost", "s_lost", "gone", "a")
+check("nothing wrong with views yet", rows("view") == [], rows("view"))
+theirs(f"DROP TABLE {D}.gone SYNC")
+for source, n in (("s_bad", 3), ("s_twice", 2), ("s_fixed", 3), ("s_rare", 3), ("s_some", 3), ("s_chain", 3)): check(f"{source} throws", insert(source, 7, n).count("FUNCTION_THROW_IF") >= n)
+theirs(f"DROP VIEW {D}.v_fixed; CREATE MATERIALIZED VIEW {D}.v_fixed TO {D}.t AS SELECT a FROM {D}.s_fixed")
+insert("s_fixed", 1, 310); insert("s_rare", 1, 310); insert("s_some", 1, 5); insert("kept", 1, 3)
+
+# Async inserts: only those whose client was not told, and not once more for the view that is to blame.
+table("a_lost", "a_told", "a_ok", "s_late")
+view("v_late", "s_late", "t")
+QUIET, WAITS = "async_insert = 1, wait_for_async_insert = 0", "async_insert = 1, wait_for_async_insert = 1"
+check("the client hears nothing", insert("a_lost", f"'{SECRET}'", 3, QUIET) == "")
+check("the client is told", insert("a_told", f"'{SECRET}'", 3, WAITS).count("DB::Exception") >= 3)
+insert("a_ok", 1, 3, QUIET); insert("s_lost", 7, 3, QUIET)
+# Each on its own, as those that wait together fail together, which is once for the view.
+for _ in range(3): insert("s_late", 7, 1, QUIET); time.sleep(1.5)
+time.sleep(18)
+theirs("SYSTEM FLUSH LOGS")
+got = rows("view")
+WANT = {"v_bad": "✗ fails on every insert, 3 times", "v_second": "✗ fails on every insert, 3 times", "v_late": "✗ fails on every insert, 3 times", "v_some": "! failed on 3 of 8 inserts", "v_lost": f"✗ its target {D}.gone does not exist"}
+for name, note in WANT.items(): check(name, any(f"{D}.{name} " in l and l[0] == note[0] and note[2:] in l for l in got), got)
+check("no other view", len(got) == len(WANT), got)
+got = rows("async")
+check("only what was lost", len(got) == 1 and f"{D}.a_lost " in got[0] and "3 inserts were lost in the last hour, the last with a parsing error" in got[0], got)
+got = rows("merge")
+check("only the merge that still fails", len(got) == 1 and "✗ merge" in got[0] and f"{D}.m_bad " in got[0] and "the last with FUNCTION_THROW_IF_VALUE_IS_NON_ZERO" in got[0], got)
+check("a failing mutation is one line", len(rows("stuck")) == 1, rows("stuck"))
+check("the logs keep values too", SECRET not in trouble() and SECRET in theirs(f"SELECT exception FROM system.part_log WHERE database = '{D}' AND table = 'm_bad' AND error != 0 LIMIT 1"))
+
+# Who may read the logs, but not see the tables, is told what may be missing.
+if theirs(f"SELECT count() FROM system.users WHERE name = '{D}_u'").strip() == "1":
+    out = trouble("--user", f"{D}_u", filter=f"{D} merge")
+    check("hidden tables", f"{D}.m_bad " in out and "(hidden from this user, or gone by now)" in out and "Some tables are hidden from this user" in out, out)
+    theirs(f"REVOKE SELECT ON system.part_log FROM {D}_u")
+    out = trouble("--user", f"{D}_u", filter=f"{D} merge")
+    check("a hidden log", ".m_bad " not in out and "part_log" in out and "Nothing like that is wrong" in out, out)
 
 print(f"{failed} failed" if failed else "all good")
 sys.exit(1 if failed else 0)
