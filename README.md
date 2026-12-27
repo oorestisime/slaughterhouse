@@ -17,7 +17,7 @@ Two things live here, and one runs on the other:
 curl -fsSL https://raw.githubusercontent.com/oorestisime/slaughterhouse/main/install.sh | sh
 ```
 
-One 3 MB file for Linux and Apple silicon Macs, ready in a millisecond.
+One file of 4 to 5 MB for Linux and Apple silicon Macs, ready in a millisecond.
 
 <div align="center"><a href="docs/top.md"><img src="docs/recent.png" alt="slaughter top: runs per second, errors, times, memory and load for each kind of query." width="820"></a></div>
 
