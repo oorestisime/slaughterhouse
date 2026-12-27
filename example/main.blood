@@ -69,7 +69,7 @@ priv layer Service(calls: view slaughter.Batcher<Call>, latest: view std.sync.Mu
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(r) { return r }
         match req.route_id() {
-            0 => http.Response.html(200, http.SafeHtml.raw_trusted(PAGE.clone())),
+            0 => http.Response.text(200, PAGE.clone()).with_content_type("text/html; charset=utf-8"),
             1 => {
                 let s = calls.stats()
                 let error: Option<str> = if s.error is .Some(e) { .Some(reason(e)) } else { .None }
