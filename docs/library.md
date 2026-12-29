@@ -37,7 +37,7 @@ Package {
     entry: "app.main"
     deps: [Dep {
         name: "slaughter"
-        source: .Git { url: "https://github.com/oorestisime/slaughterhouse", tag: "v0.8.1" }
+        source: .Git { url: "https://github.com/oorestisime/slaughterhouse", tag: "v0.9.0" }
         caps: [.Clock, .Fs, .Net, .Random]
     }]
     grants: [
