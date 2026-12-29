@@ -3,7 +3,7 @@ namespace terminal_client
 priv const T: u64 = 1_583_791_200
 
 priv fn spent(kind: u8, hash: u64, cpu: f64, runs: u64, peak: f64) -> Spent {
-    Spent { kind, hash, user: "u", agent: "", first: 2, host: "a", shapes: 1, hour: T / 3600, since: T, until: T + 3599, cpu, runs, ms: 10.0 * runs.to_f64(), bytes: 1024.0, rows: 50.0, result: 5.0, most: cpu, at: T + hash, merged: 0.0, peak, peak_at: T + 2 * hash, starved: 0, memory: [(step(peak), runs)], read: [] }
+    Spent { kind, hash, user: "u", agent: "", first: 2, host: "a", alike: [hash], hour: T / 3600, since: T, until: T + 3599, cpu, runs, ms: 10.0 * runs.to_f64(), bytes: 1024.0, rows: 50.0, result: 5.0, most: cpu, at: T + hash, spread: [(step(cpu * 1e6), runs)], times: [(step(cpu * 1e6), T + hash)], merged: 0.0, peak, peak_at: T + 2 * hash, starved: 0, memory: [(step(peak), runs)], read: [] }
 }
 
 /// As the server counts it.
@@ -160,7 +160,7 @@ test "queries that start the same are one" {
     let list: Vec<Spent> = [spent(0, 1, 10.0, 1, 100.0), spent(0, 2, 30.0, 3, 50.0), spent(0, 3, 5.0, 1, 10.0), spent(0, 4, 1.0, 1, 1.0)]
     let samples: Vec<Heaviest> = [sample(1, 7, 10.0, 100.0), sample(2, 7, 30.0, 50.0), sample(3, 8, 5.0, 10.0)]
     let cpu = fold(list, samples, false)
-    assert cpu.len() == 3 && cpu[0].shapes == 2 && cpu[0].cpu == 40.0 && cpu[0].runs == 4 && cpu[0].hash == 2 && cpu[0].peak == 100.0
+    assert cpu.len() == 3 && cpu[0].alike.len() == 2 && cpu[0].cpu == 40.0 && cpu[0].runs == 4 && cpu[0].hash == 2 && cpu[0].peak == 100.0
     // Each list shows the run that it is about.
     assert fold(list, samples, true)[0].hash == 1
     assert shape_lines(cpu, samples, false, 46.0, Unit.of(46.0), drain_look(0), false)[1].contains("2 like it: SELECT 2")
@@ -169,20 +169,72 @@ test "queries that start the same are one" {
     assert fold(list, samples, false).len() == 4
 }
 
+test "the typical run is one near the median, of any that are alike" {
+    // Ten light runs in one piece of the window, and one heavy run in another.
+    let light = spent(0, 1, 0.01, 10, 1.0)
+    let heavy = spent(0, 1, 5.0, 1, 1.0)
+    heavy.at = T + 50
+    heavy.times = [(step(5e6), T + 50)]
+    let one = add_up([heavy.clone(), light.clone()], 0)[0].clone()
+    assert one.usual().0 == T + 1 && one.at == T + 50
+    let samples: Vec<Heaviest> = [sample(1, 7, 5e6, 1.0), sample(1, 7, 1.02e4, 1.0)]
+    samples[0].id = "big"
+    samples[1].id = "small"
+    let l = shape_lines([one.clone()], samples, false, 5.1, Unit.of(5.1), drain_look(0), false)[1].clone()
+    assert l.contains("    10ms     5.0s  ") && l.contains("  small   ") && l.contains("  big   ")
+    // The only run is both, and one that is far from the median is not typical.
+    assert shape_lines([heavy.clone()], samples, false, 5.0, Unit.of(5.0), drain_look(0), false)[1].contains("  same   ")
+    let far = shape_lines([one.clone()], samples[0..1].to_vec(), false, 5.1, Unit.of(5.1), drain_look(0), false)[1].clone()
+    assert !far.contains("same") && far.contains("  big   ")
+    // Nor is the median run the heaviest because that one could not be read.
+    let lost = shape_lines([one.clone()], samples[1..2].to_vec(), false, 5.1, Unit.of(5.1), drain_look(0), false)[1].clone()
+    assert lost.contains("  small   ") && !lost.contains("same") && lost.split("small").len() == 2
+    // Parts of a distributed query have one ID.
+    samples[0].id = "small"
+    assert !shape_lines([one.clone()], samples, false, 5.1, Unit.of(5.1), drain_look(0), false)[1].contains("same")
+    // Alike, with other hashes: the median is that of the second, which is not the heaviest.
+    let other = spent(0, 2, 0.01, 10, 1.0)
+    let both = [sample(1, 7, 5e6, 1.0), sample(2, 7, 1e4, 1.0)]
+    let folded = fold([heavy.clone(), other.clone()], both.to_vec(), false)
+    assert folded.len() == 1 && folded[0].hash == 1
+    assert shape_lines(folded, both.to_vec(), false, 5.1, Unit.of(5.1), drain_look(0), false)[1].contains("  id-2   ")
+}
+
+priv fn merged(database: str, name: str, cpu: f64, peak: f64) -> Merged { Merged { kind: 1, host: "a", hour: 0, since: T, until: T, cpu, database: database.clone(), of_table: name.clone(), runs: 2, bytes: 1024.0, peak } }
+
+test "merges are by table, and the system logs are one" {
+    let view = Stored { database: "db", name: ".inner_id.5", view: "v", bytes: 1.0, packed: 1.0, raw: 1.0, rows: 1.0, all: 1.0 }
+    let all: Vec<Merged> = [merged("db", "t", 3.0, 10.0), merged("db", "t", 2.0, 2048.0), merged("system", "text_log", 4.0, 1.0), merged("system", "metric_log", 3.0, 4096.0), merged("db", ".inner_id.5", 1.0, 1.0), merged("db", "idle", 0.0, 1.0)]
+    all[5].runs = 0
+    all.push(Merged { kind: 0, host: "a", hour: 5, since: T, until: T, cpu: 13.0, database: "", of_table: "", runs: 8, bytes: 1.0, peak: 1.0 })
+    let l = merge_lines(all, [view.clone()], 13.0, Unit.of(13.0), 8, drain_look(0))
+    assert l.len() == 4
+    assert l[1].starts_with(" 53%") && l[1].contains("       4   2.0 KiB   4.0 KiB  system logs  text_log 4.00, metric_log 3.00; most memory: metric_log")
+    assert l[2].starts_with(" 38%") && l[2].contains("       4   2.0 KiB   2.0 KiB  db.t") && l[3].ends_with("  db.v (view)")
+    assert merge_lines(all, [], 13.0, Unit.of(13.0), 1, drain_look(0))[2].contains("all other tables")
+    // Without CPU times there is nothing to rank them by.
+    assert merge_lines(all, [], 0.0, Unit.of(1.0), 8, drain_look(0)).len() == 0 && merge_lines([], [], 5.0, Unit.of(1.0), 8, drain_look(0)).len() == 0
+}
+
 test "drain fits its screen" {
     let list: Vec<Spent> = [spent(0, 1, 60.0, 5, 3e9), spent(0, 2, 30.0, 5, 2e9)]
     list[1].agent = "claude"
     list[1].user = "someone\x1b[31m with a long name"
-    let samples: Vec<Heaviest> = [Heaviest { hash: 1, user: "u", agent: "", first: 2, start: 1, cpu: 1.0, memory: 1.0, id: "b7e93123-1279-4387-a613-9a91b065affa", kind: "Select", query: "SELECT\n  ${"long, ".repeat(80)}1", tables: "" }]
+    list[0].spread = [(step(1e6), 4), (step(6e7), 1)]
+    let samples: Vec<Heaviest> = [Heaviest { hash: 1, user: "u", agent: "", first: 2, start: 1, cpu: 1e6, memory: 1.0, id: "0a1b2c3d-1279-4387-a613-9a91b065affa", kind: "Select", query: "SELECT 1", tables: "" }, Heaviest { hash: 1, user: "u", agent: "", first: 2, start: 1, cpu: 6e7, memory: 3e9, id: "b7e93123-1279-4387-a613-9a91b065affa", kind: "Select", query: "SELECT\n  ${"long, ".repeat(80)}1", tables: "" }]
     let tables: Vec<Stored> = [Stored { database: "db", name: "it's", view: "", bytes: 900.0, packed: 800.0, raw: 3200.0, rows: 5.0, all: 2000.0 }]
     let logs: Vec<StoredLog> = [StoredLog { host: "a", table: "text_log", name: "text_log", bytes: 5000.0, packed: 1.0, raw: 2.0, rows: 1.0, near: 1 }, StoredLog { host: "b", table: "text_log_1", name: "text_log", bytes: 5000.0, packed: 1.0, raw: 2.0, rows: 1.0, near: 0 }]
     let unit = Unit.of(100.0)
-    for width in [60u64, 80, 100, 149, 150, 220] {
+    for width in [60u64, 80, 100, 149, 150, 239, 240] {
         let o = drain_look(width)
-        for lines in [shape_lines(list, samples, false, 100.0, unit, o, false), shape_lines(list, samples, true, 100.0, unit, o, false), user_lines(list, 100.0, 4096.0, unit, o), table_lines(tables, ["yes"], logs, o)] {
+        for lines in [shape_lines(list, samples, false, 100.0, unit, o, false), shape_lines(list, samples, true, 100.0, unit, o, false), user_lines(list, 100.0, 4096.0, unit, o), table_lines(tables, ["yes"], logs, o), merge_lines([merged("db", "a long name ".repeat(9), 1.0, 1.0), merged("system", "text_log", 1.0, 1.0)], [], 2.0, unit, 8, o)] {
             for l in lines { assert std.text.str_width(l) <= width && !l.contains("\x1b") }
         }
     }
+    // Both IDs are on one line if they fit, and on two if not.
+    let (small, large) = (shape_lines(list, samples, false, 100.0, unit, drain_look(100), false), shape_lines(list, samples, false, 100.0, unit, drain_look(110), false))
+    assert small[2] == "      typical run  0a1b2c3d-1279-4387-a613-9a91b065affa" && small[3] == "      heaviest run b7e93123-1279-4387-a613-9a91b065affa"
+    assert large[2] == "      heaviest run b7e93123-1279-4387-a613-9a91b065affa   typical run 0a1b2c3d-1279-4387-a613-9a91b065affa"
     // Where nothing is cut, the ID is there to copy.
     let wide = shape_lines(list, samples, false, 100.0, unit, drain_look(0), false)
     assert wide[1].contains("b7e93123-1279-4387-a613-9a91b065affa") && wide[1].starts_with(" 60%") && wide[3].contains("all other queries")
