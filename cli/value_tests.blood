@@ -8,7 +8,7 @@ priv fn as_written(ty: str, v: i64) -> str needs { std.sys.Fs } fails { slaughte
     raw.truncate(c.ty.width)
     c.push_raw(raw)
     let out = std.bytes.Bytes.new()
-    put_cell(Plan.of(c, "UTC")?, c, 0, .Plain, mut out)
+    slaughter.internal.put_cell(slaughter.internal.Plan.of(c, "UTC")?, c, 0, .Plain, mut out)
     out.into_str_lossy()
 }
 
@@ -42,4 +42,20 @@ test "what is cut for the screen is cut between characters" {
     let said = try { value_rows(long, solid(long), 1)?; "" } catch { e => explain(e, "") }
     assert said.contains("not xé")
     assert shown("'password é") == "'…é"
+}
+
+test "a result whose column becomes another type is an error" {
+    provide { std.sys.Host } {
+        let p = Printer { format: .Tsv, tty: false, color: false, width: 0 }
+        let out = std.bytes.Bytes.new()
+        let why = ""
+        for ty in ["UInt64", "UInt8"] {
+            let c = slaughter.Column.new("n", ty)?
+            for _ in 0..c.ty.width { c.push_raw(b"\x00") }
+            let b = slaughter.Block { rows: 1, columns: [] }
+            b.columns.push(move c)
+            try { p.block(b, "UTC", mut out)? } catch { e => why = std.text.show(e) }
+        }
+        assert out.view_of() == b"0\n" && why.contains("column n was UInt64 and goes on as UInt8")
+    }
 }

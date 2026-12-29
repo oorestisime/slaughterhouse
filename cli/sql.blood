@@ -111,6 +111,42 @@ priv fn solid(s: str) -> Vec<Piece> { pieces(s).filter({ p => !(p.kind is .Space
 
 priv fn word_is(s: str, p: Piece, word: str) -> bool { p.kind is .Word && s[p.from..p.to].eq_ignore_ascii_case(word) }
 
+/// The arguments of `Name(a, b)`, looking through `SimpleAggregateFunction(f, Name(a, b))`.
+priv fn type_args(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: u64 = 0
+    let from: u64 = 0
+    for p in pieces(text) {
+        if !(p.kind is .Other) { continue }
+        let b = text.byte(p.from)
+        if b == '(' {
+            depth += 1
+            if depth == 1 { from = p.to }
+        } else if b == ')' || b == ',' && depth == 1 {
+            if depth == 1 && p.from > from { out.push(text[from..p.from].trim().clone()) }
+            if b == ')' { depth -= 1 } else { from = p.to }
+        }
+    }
+    if text.starts_with("SimpleAggregateFunction(") && out.len() == 2 { return type_args(out[1]) }
+    out
+}
+
+pub fn quote_name(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('`')
+    for i in 0..s.len() {
+        if s.byte(i) == '`' || s.byte(i) == '\\' { out.push_byte('\\') }
+        out.push_byte(s.byte(i))
+    }
+    out.push_byte('`')
+    out.into_str_lossy()
+}
+
+/// The text inside quotes, with its escapes undone.
+priv fn unquote(s: str) -> str { slaughter.internal.unquote(s) }
+
+priv fn number(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+
 @derive(Eq, Show)
 pub struct Statement {
     sql: str,

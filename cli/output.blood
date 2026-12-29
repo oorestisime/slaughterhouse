@@ -40,7 +40,7 @@ pub struct Printer {
     width: u64,
     names: Vec<str> = [],
     types: Vec<str> = [],
-    plans: Vec<Plan> = [],
+    plans: Vec<slaughter.internal.Plan> = [],
     rows: u64 = 0,
     /// Cells not yet printed, row after row.
     held: Vec<str> = [],
@@ -60,15 +60,16 @@ pub fn Printer.full(p: Printer) -> bool { p.short.more || p.tty && p.format is .
 
 /// Adds a block of rows. What is ready to print goes to `out`.
 pub fn Printer.block(mut p: Printer, b: slaughter.Block, zone: str, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { slaughter.Error } {
-    if p.plans.len() == 0 {
+    let first = p.plans.len() == 0
+    slaughter.internal.fit_plans(mut p.plans, b, zone)?
+    if first {
         for c in b.columns {
-            p.plans.push(Plan.of(c, zone)?)
             p.names.push(c.name.clone())
             p.types.push(c.ty.text.clone())
             p.widths.push(0)
         }
         put_head(mut p, mut out)
-    } else { p.renew(b, zone)? }
+    }
     let cols = b.columns.len()
     for r in 0..b.rows {
         if p.full() { break }
@@ -92,9 +93,9 @@ pub fn Printer.block(mut p: Printer, b: slaughter.Block, zone: str, mut out: std
                 out.push_byte('{')
                 for i in 0..cols {
                     if i > 0 { out.push_byte(',') }
-                    put_json_text(p.names[i], mut out)
+                    slaughter.internal.put_json_text(p.names[i], mut out)
                     out.push_byte(':')
-                    put_cell(p.plans[i], b.columns[i], r, .Json, mut out)
+                    slaughter.internal.put_cell(p.plans[i], b.columns[i], r, .Json, mut out)
                 }
                 out.push_str("}\n")
             }
@@ -103,7 +104,7 @@ pub fn Printer.block(mut p: Printer, b: slaughter.Block, zone: str, mut out: std
                 for i in 0..cols {
                     out.push_byte(' ')
                     let cell = std.bytes.Bytes.new()
-                    put_cell(p.plans[i], b.columns[i], r, .Tsv, mut cell)
+                    slaughter.internal.put_cell(p.plans[i], b.columns[i], r, .Tsv, mut cell)
                     for x in cell.view_of() {
                         if x == '|' { out.push_byte('\\') }
                         out.push_byte(x)
@@ -117,16 +118,11 @@ pub fn Printer.block(mut p: Printer, b: slaughter.Block, zone: str, mut out: std
     }
 }
 
-/// `Dynamic` columns may have other types in each block.
-priv fn Printer.renew(mut p: Printer, b: slaughter.Block, zone: str) needs { std.sys.Fs } fails { slaughter.Error } {
-    for i in 0..b.columns.len() { if p.plans[i].varies { p.plans[i] = Plan.of(b.columns[i], zone)? } }
-}
-
 /// The row of `WITH TOTALS`, or the lowest and the highest values that the setting `extremes` asks for. Goes after
 /// all rows and before `end`, and never looks like a row. In jsonl and markdown ClickHouse leaves them out.
 pub fn Printer.extra(mut p: Printer, b: slaughter.Block, totals: bool, zone: str, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { slaughter.Error } {
     if b.rows == 0 || b.columns.len() != p.plans.len() { return }
-    p.renew(b, zone)?
+    slaughter.internal.fit_plans(mut p.plans, b, zone)?
     match p.format {
         .Null | .JsonLines | .Markdown => {}
         .Compact => {
@@ -179,7 +175,7 @@ priv fn put_line(p: Printer, r: u64, b: slaughter.Block, mut out: std.bytes.Byte
     let csv = p.format is .Csv | .CsvNames
     for i in 0..b.columns.len() {
         if i > 0 { out.push_byte(if csv { ',' } else { '\t' }) }
-        put_cell(p.plans[i], b.columns[i], r, if csv { .Csv } else { .Tsv }, mut out)
+        slaughter.internal.put_cell(p.plans[i], b.columns[i], r, if csv { .Csv } else { .Tsv }, mut out)
     }
     out.push_byte('\n')
 }
@@ -192,9 +188,9 @@ priv fn put_object(p: Printer, indent: str, r: u64, b: slaughter.Block, mut out:
     for i in 0..cols {
         out.push_str(indent)
         out.push_byte('\t')
-        put_json_text(p.names[i], mut out)
+        slaughter.internal.put_json_text(p.names[i], mut out)
         out.push_str(": ")
-        put_cell(p.plans[i], b.columns[i], r, .Json, mut out)
+        slaughter.internal.put_cell(p.plans[i], b.columns[i], r, .Json, mut out)
         out.push_str(if i + 1 < cols { ",\n" } else { "\n" })
     }
     out.push_str(indent)
@@ -227,11 +223,11 @@ priv fn put_head(mut p: Printer, mut out: std.bytes.Bytes) {
                     out.push_byte('"')
                     let from = out.len()
                     out.push_str(p.names[i])
-                    double_quotes(mut out, from)
+                    slaughter.internal.double_quotes(mut out, from)
                     out.push_byte('"')
                 } else {
                     if i > 0 { out.push_byte('\t') }
-                    put_escaped(p.names[i], mut out)
+                    slaughter.internal.put_escaped(p.names[i], mut out)
                 }
             }
             out.push_byte('\n')
@@ -240,9 +236,9 @@ priv fn put_head(mut p: Printer, mut out: std.bytes.Bytes) {
             out.push_str("{\n\t\"meta\":\n\t[\n")
             for i in 0..p.names.len() {
                 out.push_str("\t\t{\n\t\t\t\"name\": ")
-                put_json_text(p.names[i], mut out)
+                slaughter.internal.put_json_text(p.names[i], mut out)
                 out.push_str(",\n\t\t\t\"type\": ")
-                put_json_text(p.types[i], mut out)
+                slaughter.internal.put_json_text(p.types[i], mut out)
                 out.push_str(if i + 1 < p.names.len() { "\n\t\t},\n" } else { "\n\t\t}\n" })
             }
             out.push_str("\t],\n\n\t\"data\":\n\t[\n")
@@ -287,7 +283,7 @@ pub fn visible(s: [u8], lines: bool) -> str {
 
 priv fn show_cell(p: Printer, b: slaughter.Block, i: u64, r: u64) -> str {
     let cell = std.bytes.Bytes.new()
-    put_cell(p.plans[i], b.columns[i], r, .Plain, mut cell)
+    slaughter.internal.put_cell(p.plans[i], b.columns[i], r, .Plain, mut cell)
     visible(cell.view_of(), false)
 }
 
@@ -301,7 +297,7 @@ priv fn put_record(p: Printer, title: str, r: u64, b: slaughter.Block, mut out: 
     out.push_byte('\n')
     for i in 0..p.names.len() {
         let cell = std.bytes.Bytes.new()
-        put_cell(p.plans[i], b.columns[i], r, .Plain, mut cell)
+        slaughter.internal.put_cell(p.plans[i], b.columns[i], r, .Plain, mut cell)
         put_painted("${visible(p.names[i], false)}:", "2", p.color, mut out)
         put_spaces(widest - std.text.str_width(p.names[i]) + 1, mut out)
         if p.tty { out.push_str(visible(cell.view_of(), true)) } else { out.push_bytes(cell.view_of()) }

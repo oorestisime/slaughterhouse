@@ -186,7 +186,7 @@ priv fn blank_of(ty: slaughter.Type) -> str {
 priv fn quote_text(s: str) -> str {
     let out = std.bytes.Bytes.new()
     out.push_byte('\'')
-    put_escaped(s, mut out)
+    slaughter.internal.put_escaped(s, mut out)
     out.push_byte('\'')
     out.into_str_lossy()
 }
@@ -445,7 +445,7 @@ priv fn given(t: Target, s: str, ps: Vec<Piece>, a: u64, b: u64) -> Given {
     if b - a == 1 {
         if word_is(s, p, "NULL") { return .Null }
         if word_is(s, p, "DEFAULT") { return .Missing }
-        if p.kind is .Text && s.byte(p.from) == '\'' { unquote_to(s[p.from..p.to], mut out); return .Text(move out) }
+        if p.kind is .Text && s.byte(p.from) == '\'' { slaughter.internal.unquote_to(s[p.from..p.to], mut out); return .Text(move out) }
     }
     if t.simple {
         let last = ps[b - 1]
@@ -474,9 +474,9 @@ priv fn given(t: Target, s: str, ps: Vec<Piece>, a: u64, b: u64) -> Given {
         if i > a && ps[i - 1].to != q.from { out.push_byte(' ') }
         if q.kind is .Text {
             let raw = std.bytes.Bytes.new()
-            unquote_to(s[q.from..q.to], mut raw)
+            slaughter.internal.unquote_to(s[q.from..q.to], mut raw)
             out.push_byte('\'')
-            put_escaped(raw.view_of(), mut out)
+            slaughter.internal.put_escaped(raw.view_of(), mut out)
             out.push_byte('\'')
         } else { out.push_str(s[q.from..q.to]) }
     }
@@ -721,7 +721,7 @@ priv fn time_text(v: str, ty: slaughter.Type, ticks: bool) -> Option<str> {
             whole -= 1
         }
     }
-    let day = floor_div(whole, 86_400)
+    let day = slaughter.internal.floor_div(whole, 86_400)
     let s = (whole - day * 86_400).to_u64()
     .Some("${day_text(day) ?? return .None} ${two(s / 3600)}:${two(s / 60 % 60)}:${two(s % 60)}${if part != "" { ".${part}" } else { "" }}Z")
 }
@@ -1118,7 +1118,7 @@ priv fn read_tsv(mut c: slaughter.Conn, mut w: Writer, move buf: std.bytes.Bytes
 priv fn unescape(s: [u8], mut out: std.bytes.Bytes) {
     let i: u64 = 0
     while i < s.len() {
-        if s[i] == '\\' && i + 1 < s.len() { i = put_unescaped(s, i, mut out) } else { out.push_byte(s[i]); i += 1 }
+        if s[i] == '\\' && i + 1 < s.len() { i = slaughter.internal.put_unescaped(s, i, mut out) } else { out.push_byte(s[i]); i += 1 }
     }
 }
 
@@ -1242,7 +1242,7 @@ priv fn json_to_text(b: [u8], mut at: u64, ty: slaughter.Type, mut out: std.byte
             // Many write large numbers as strings.
             if is_int(ty.name) && is_whole(s.view_of()) { out.push_bytes(s.view_of()); return }
             out.push_byte('\'')
-            put_escaped(s.view_of(), mut out)
+            slaughter.internal.put_escaped(s.view_of(), mut out)
             out.push_byte('\'')
         }
         '[' => {
@@ -1283,7 +1283,7 @@ priv fn json_to_text(b: [u8], mut at: u64, ty: slaughter.Type, mut out: std.byte
                     out.push_str(if n > 0 { ",(" } else { "(" })
                     if is_int(base_name(ty.kids[0].kids[0])) && is_whole(key.view_of()) { out.push_bytes(key.view_of()) } else {
                         out.push_byte('\'')
-                        put_escaped(key.view_of(), mut out)
+                        slaughter.internal.put_escaped(key.view_of(), mut out)
                         out.push_byte('\'')
                     }
                     out.push_byte(',')
