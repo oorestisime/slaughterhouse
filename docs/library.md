@@ -29,7 +29,7 @@ for v in c.rows<Visit>("SELECT * FROM visits LIMIT 10")? {
 
 ## Quick start
 
-You need [Blood 0.0.20](https://github.com/anomalyco/blood). Add this to your `package.blood`:
+You need [Blood](https://github.com/anomalyco/blood). This is tested with 0.0.20, 0.0.22, 0.0.25 and 0.0.26. In an empty folder, save this as `package.blood`:
 
 ```rust
 Package {
@@ -47,13 +47,50 @@ Package {
 }
 ```
 
-Then run `blood pkg lock`. File access is only for reading your system's trusted certificates.
+File access is only for reading your system's trusted certificates. The package is called `slaughter`, not `slaughterhouse`, and `blood pkg add` refuses it until the two `grants` are there.
+
+Save this next to it as `main.blood`:
+
+```rust
+namespace app
+
+@derive(slaughter.Row)
+struct Visit { id: u64, page: str, seconds: Option<f64>, tags: Vec<str> }
+
+fn run() needs { slaughter.Dial, std.sys.Stdio } fails { slaughter.Error } {
+    let c = slaughter.Conn.open(slaughter.Config { host: "localhost" })?
+    defer c.close()
+
+    c.exec("CREATE TEMPORARY TABLE visits (id UInt64, page String, seconds Nullable(Float64), tags Array(String))")?
+    c.insert_rows<Visit>("visits", [Visit { id: 1, page: "/home", seconds: .Some(2.5), tags: ["new"] }])?
+    for v in c.rows<Visit>("SELECT * FROM visits")? {
+        std.sys.Stdio.eprintln("${v.id} ${v.page}")
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { run()?; 0 } catch { err => { std.sys.Stdio.eprintln(std.text.show(err)); 1 } }
+    }
+}
+```
+
+`provide { std.sys.Host }` is where `main` hands out the system's network, clock and terminal. Without it, this doesn't compile.
+
+With ClickHouse on port 9000, and no password for the user `default`, this prints `1 /home`:
+
+```sh
+blood pkg lock
+blood run
+```
 
 [The tour](../dev/tour.blood) is a complete program that inserts, queries and uses a pool. To run it from a clone of this repository, with ClickHouse on port 9000 (it only makes a temporary table, so yours are safe):
 
 ```sh
 blood run dev.tour.main -- 9000
 ```
+
+This repository itself is pinned to Blood 0.0.20. With 0.0.25 or newer, put `BLOOD_TOOLCHAIN=0.0.20` in front of the command.
 
 ### Pass values safely
 
