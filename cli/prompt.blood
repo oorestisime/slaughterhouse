@@ -380,7 +380,7 @@ pub fn Editor.key(mut e: Editor, code: u32, mods: u8) -> Did {
 }
 
 /// Reads one statement or several. `None` to leave.
-priv fn Editor.read(mut e: Editor) -> Option<str> needs { Screen } {
+priv fn Editor.read(mut e: Editor) -> Option<str> needs { Screen, std.sys.Env } {
     let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false, inline: 1 })
     let keys = terminal.input_stream()
     let pending = std.bytes.Bytes.new()
