@@ -66,12 +66,12 @@ slaughter prod --agent claude top --once --trouble         # only what is wrong:
 slaughter prod --agent claude top --once --recent          # the last minute, by kind of query
 slaughter prod --agent claude top --once --recent --filter ">1s"
 slaughter prod --agent claude top --once --recent --filter agent:claude    # your own
-slaughter prod --agent claude drain 7d                     # what used the CPU, memory and disks; or a day, or two days
+slaughter prod --agent claude drain 7d                     # what used the CPU, memory and disks, merges too; or a day, or two days
 slaughter prod --agent claude --rows 40 drain 7d           # 40 queries instead of the first 8
 slaughter prod --agent claude autopsy QUERY_ID             # one run: why it was slow, failed or took so much memory
 ```
 
-`autopsy` gives facts, and the conclusion is yours. Compare the run with its usual runs before you blame the text of the query: often it only waited for a CPU, or the server had just started and read from cold storage. It lists what it could not check. `drain` shows the ID of the heaviest run of each kind of query, which can be an odd one: look up a usual run too.
+`autopsy` gives facts, and the conclusion is yours. Compare the run with its usual runs before you blame the text of the query: often it only waited for a CPU, or the server had just started and read from cold storage. It lists what it could not check. `drain` shows the IDs of a typical run and of the heaviest of each kind of query. The heaviest can be an odd one, so look at the typical one first. To see what grew, run `drain` for both periods with `--rows 100` and compare: a query that left the short list did not stop.
 
 To find other IDs, `system.query_log` alone is often not enough. An upgrade renames it to `query_log_1` and so on, and each server of a cluster has its own. This reads all of them, also on ClickHouse Cloud; on a single server leave out `clusterAllReplicas`:
 
