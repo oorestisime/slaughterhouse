@@ -142,7 +142,7 @@ test "a result whose columns change on the way is an error" {
 
 test "types with numbers that no server has are an error" {
     provide { std.sys.Host } {
-        for (real, claim) in [("Decimal(38, 5)", "Decimal(38, 1000000000)"), ("Decimal(38, 5)", "Decimal(38, 39)"), ("DateTime64(3)", "DateTime64(10)"), ("DateTime64(3)", "DateTime64(x)"), ("Time64(3)", "Time64(4000000000)"),
+        for (real, claim) in [("Decimal(38, 5)", "Decimal(38, 1000000000)"), ("Decimal(38, 5)", "Decimal(38, 39)"), ("Decimal32(5)", "Decimal32(0, 1000000000)"), ("Decimal128(5)", "Decimal128(0, 1000000000)"), ("DateTime64(3)", "DateTime64(10)"), ("DateTime64(3)", "DateTime64(x)"), ("Time64(3)", "Time64(4000000000)"),
             ("Enum8('a' = 0)", "Enum8('a' = -129)"), ("Enum8('a' = 0)", "Enum8('a' = 128)"), ("Enum16('a' = 0)", "Enum16('a' = -99999999999999999999)"), ("Enum16('a' = 0)", "Enum16('a' = 32768)")] {
             assert answered([zeros([real.clone()], [claim.clone()])?])?.0.contains("malformed type ${claim}")
         }

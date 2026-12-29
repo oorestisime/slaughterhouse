@@ -89,10 +89,20 @@ test "every kind of rule for the future is read as the time package reads it" {
         "XXX3EDT4,0/0,J365/23", "EST5EDT,0/0,J365/25", "EST5EDT,M3.4.0/2,M3.5.0/3", "EST5EDT,M3.1.0,M3.1.1", "EST5EDT,M2.5.1,M2.4.3"] {
         for past in pasts { let raw = zone_file('3', past, rule); assert slaughter.internal.Zone.parse(raw.view_of()) is .Some; assert same_zone(raw) }
     }
-    for bad in ["EST", "EST5EDT", "EST5EDT,M3.2.0", "EST5EDT,M13.1.0,M1.1.0", "EST5EDT,M3.2.0,M11.1.0,", "EST5EDT,M3.2,M11.1.0", "<EST", "EST5:"] {
+    for bad in ["EST", "EST5EDT", "EST5EDT,M3.2.0", "EST5EDT,M13.1.0,M1.1.0", "EST5EDT,M3.2.0,M11.1.0,", "EST5EDT,M3.2,M11.1.0", "<EST", "EST5:",
+        "EST999", "EST25", "EST005", "EST5:60", "EST5:3", "EST5:030", "EST5:30:60", "EST5EDT25,M3.2.0,M11.1.0", "EST5EDT,M3.2.0/168,M11.1.0", "EST5EDT,M3.2.0,M11.1.0/-168", "EST5EDT,M3.2.0/2:60,M11.1.0",
+        "EST5EDT,J0,J300", "EST5EDT,J366,J300", "EST5EDT,60,366", "EST5EDT,M3.6.0,M11.1.0", "EST5EDT,M3.2.7,M11.1.0", "EST5EDT,M0.2.0,M11.1.0", "EST5EDT,M003.2.0,M11.1.0"] {
         assert slaughter.internal.Zone.parse(zone_file('3', [], bad).view_of()) is .None
         assert same_zone(zone_file('3', [], bad))
     }
+    // The ends of what there can be.
+    for rule in ["EST24:59:59", "EST-24EDT-24:59:59,J1/0,J365/24", "EST5EDT,0/24:59:59,365", "EST5EDT,M3.2.0/25,M11.1.0/+2", "EST5EDT,M3.2.0/-167:59:59,M11.1.0/167:59:59"] {
+        let raw = zone_file('3', [], rule)
+        assert slaughter.internal.Zone.parse(raw.view_of()) is .Some
+        assert same_zone(raw)
+    }
+    // Such times came with version 3, but files of version 2 have them too. Older releases of `time` refuse those.
+    assert slaughter.internal.Zone.parse(zone_file('2', [], "EST5EDT,M3.2.0/-1,M11.1.0/25").view_of()) is .Some
 }
 
 test "zone files of all versions, and none that are odd" {

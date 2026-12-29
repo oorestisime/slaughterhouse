@@ -151,18 +151,13 @@ priv fn parse_type(text: str, depth: u64) -> Type fails { Error } {
     // The arguments of `JSON(a UInt32, SKIP b)` only matter to the server.
     if name == "String" || name == "JSON" || name == SHARED { return Type { kind: .String, width: 0u64, text: text.clone(), name: name.clone(), nullable: false, kids: [] } }
     let width: u64 = fixed_width(name)
-    if name == "FixedString" || name == "Decimal" {
-        if args.len() == 0u64 { fail Error.Protocol("malformed type ${text}") }
-        let n: u64 = std.num.parse_u64(args[0u64]) ?? 0u64
-        width = if name == "FixedString" { n }
-            else if n <= 9u64 { 4u64 } else if n <= 18u64 { 8u64 } else if n <= 38u64 { 16u64 } else { 32u64 }
-        if n == 0u64 || width > 16_777_216u64 { fail Error.Protocol("malformed type ${text}") }
+    if name == "FixedString" {
+        width = if args.len() == 1u64 { std.num.parse_u64(args[0u64]) ?? 0u64 } else { 0u64 }
+        if width == 0u64 || width > 16_777_216u64 { fail Error.Protocol("malformed type ${text}") }
     }
-    if name.starts_with("Decimal") && args.len() > 0u64 {
-        // `Decimal(P, S)`, or `Decimal32(S)` and so on. Without a scale it is 0.
-        let digits: u64 = match name { "Decimal32" => 9u64, "Decimal64" => 18u64, "Decimal128" => 38u64, "Decimal256" => 76u64, _ => std.num.parse_u64(args[0u64]) ?? 77u64 }
-        let scale: u64 = if name != "Decimal" { std.num.parse_u64(args[0u64]) ?? 77u64 } else if args.len() > 1u64 { std.num.parse_u64(args[1u64]) ?? 77u64 } else { 0u64 }
-        if digits > 76u64 || scale > digits { fail Error.Protocol("malformed type ${text}") }
+    if name == "Decimal" || width > 0u64 && name.starts_with("Decimal") {
+        let n: u64 = (slaughter.internal.decimal_of(name, args) ?? fail Error.Protocol("malformed type ${text}")).0
+        width = if n <= 9u64 { 4u64 } else if n <= 18u64 { 8u64 } else if n <= 38u64 { 16u64 } else { 32u64 }
     }
     if name == "AggregateFunction" && args.len() > 0u64 {
         // The function may have a version ahead of it, and arguments of its own: `quantiles(0.5, 0.9)`.
@@ -174,6 +169,15 @@ priv fn parse_type(text: str, depth: u64) -> Type fails { Error } {
     }
     if width == 0u64 { fail Error.Unsupported("column type ${text}; cast it in the query, as in x::String") }
     Type { kind: .Fixed, width, text: text.clone(), name: name.clone(), nullable: false, kids: [] }
+}
+
+/// The digits and the scale of `Decimal(P, S)`, `Decimal(P)`, `Decimal32(S)` and so on, or `None` if there is no such type.
+pub fn slaughter.internal.decimal_of(name: str, args: [str]) -> Option<(u64, u64)> {
+    let fixed: u64 = match name { "Decimal32" => 9u64, "Decimal64" => 18u64, "Decimal128" => 38u64, "Decimal256" => 76u64, _ => 0u64 }
+    if args.len() == 0u64 || args.len() > if fixed > 0u64 { 1u64 } else { 2u64 } { return .None }
+    let digits: u64 = if fixed > 0u64 { fixed } else { std.num.parse_u64(args[0u64]) ?? 0u64 }
+    let scale: u64 = if fixed == 0u64 && args.len() == 1u64 { 0u64 } else { std.num.parse_u64(args[args.len() - 1u64]) ?? 77u64 }
+    if digits == 0u64 || digits > 76u64 || scale > digits { .None } else { .Some((digits, scale)) }
 }
 
 /// The arguments of a type without children, looking through `SimpleAggregateFunction`.
