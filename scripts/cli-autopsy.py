@@ -261,10 +261,12 @@ out = autopsy("nothing", code=1)
 has("unknown", out, r"the query log has no query .*-nothing\. It goes back to 20\d\d-.*\(20d", r"There can be gaps")
 
 # A part of the search is too much for a limit: it says so where it says that there is nothing, also for the query
-# that another is a part of, and for what else it looks for.
+# that another is a part of, and for what else it looks for. Where the log has no index for the ID, as in ClickHouse
+# 26.1, today has to be read whole, so the limit is a bit more than that, and yesterday is more than the limit.
+most = int(theirs("SELECT count() FROM system.query_log WHERE event_date = today()")) + 10000
 theirs(f"""CREATE TABLE system.{OLD}2 ENGINE = MergeTree PARTITION BY event_date ORDER BY (event_date, event_time) SETTINGS index_granularity = 100 AS SELECT * EXCEPT number REPLACE ('{D}-' || toString(number) || 'z' AS query_id, event_time - 86400 AS event_time, toDate(event_time - 86400) AS event_date, event_time_microseconds - INTERVAL 1 DAY AS event_time_microseconds, query_start_time_microseconds - INTERVAL 1 DAY AS query_start_time_microseconds)
-FROM (SELECT *, arrayJoin(range(30000)) AS number FROM system.query_log WHERE query_id = '{D}-scan' AND type = 'QueryFinish')""")
-few = ["--set", "max_rows_to_read=20000"]
+FROM (SELECT *, arrayJoin(range({most + 10000})) AS number FROM system.query_log WHERE query_id = '{D}-scan' AND type = 'QueryFinish')""")
+few = ["--set", f"max_rows_to_read={most}"]
 theirs(f"INSERT INTO system.{OLD}2 SELECT * REPLACE ('{D}-yesterday' AS query_id) FROM (SELECT * FROM system.{OLD}2 WHERE query_id = '{D}-5z')")
 out = autopsy("yesterday", *few, code=1)
 has("one of a day that is too much", out, r"(the part of the query log that could be read has no query \S+-yesterday, and it may be in the rest\. Not searched|as none of it could be searched): .*the query log of 1 day ago: TOO_MANY_ROWS")
