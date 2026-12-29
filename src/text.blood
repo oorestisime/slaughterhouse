@@ -1,0 +1,57 @@
+/// Results as text, for SQL whose columns are not known until it runs.
+namespace slaughter
+
+/// A result as text. A null is `None`, so it is never taken for an empty string or for the text `NULL`.
+pub struct TextRows {
+    /// The name of each column, also when there are no rows.
+    pub names: Vec<str>,
+    pub rows: Vec<Vec<Option<str>>>,
+}
+
+/// Runs any query and returns every row as text, written the way ClickHouse's own client does. Bytes that are not
+/// UTF-8 become `�`. For large results, read blocks with `next` and use `decode_text` on each one.
+pub fn Conn.text_rows(mut c: Conn, sql: str) -> TextRows needs { Sockets, std.sys.Fs } fails { Error } {
+    c.text_rows_with(sql, Options {})?
+}
+
+pub fn Conn.text_rows_with(mut c: Conn, sql: str, opts: Options) -> TextRows needs { Sockets, std.sys.Fs } fails { Error } {
+    let zone = c.server.timezone.clone()
+    for s in opts.settings { if s.name == "session_timezone" && s.value != "" { zone = s.value.clone() } }
+    c.query_with(sql, opts)?
+    let b = Block.new()
+    let plans: Vec<slaughter.internal.Plan> = []
+    let rows: Vec<Vec<Option<str>>> = []
+    while c.next(mut b)? {
+        let bad: Option<Error> = try { decode_text_into(b, zone, mut plans, mut rows)?; .None } catch { e => .Some(e) }
+        if move bad is .Some(e) { stop_for(mut c, move e)? }
+    }
+    TextRows { names: b.columns.map({ x => x.name.clone() }), rows }
+}
+
+/// Every row of the block as text, like `Conn.text_rows`. `zone` is for times whose type does not name a time
+/// zone: usually `c.server.timezone`.
+pub fn Block.decode_text(b: Block, zone: str) -> Vec<Vec<Option<str>>> needs { std.sys.Fs } fails { Error } {
+    let plans: Vec<slaughter.internal.Plan> = []
+    let out: Vec<Vec<Option<str>>> = []
+    decode_text_into(b, zone, mut plans, mut out)?
+    out
+}
+
+/// `plans` is empty at first, and is kept from block to block.
+priv fn decode_text_into(b: Block, zone: str, mut plans: Vec<slaughter.internal.Plan>, mut out: Vec<Vec<Option<str>>>) needs { std.sys.Fs } fails { Error } {
+    for i in 0..b.columns.len() {
+        if i == plans.len() { plans.push(slaughter.internal.Plan.of(b.columns[i], zone)?) }
+        else if plans[i].varies { plans[i] = slaughter.internal.Plan.of(b.columns[i], zone)? }
+    }
+    out.reserve(b.rows)
+    for r in 0..b.rows {
+        let row: Vec<Option<str>> = Vec.with_capacity<Option<str>>(b.columns.len())
+        for i in 0..b.columns.len() {
+            if slaughter.internal.row_is_null(plans[i], b.columns[i], r) { row.push(.None); continue }
+            let cell = std.bytes.Bytes.new()
+            slaughter.internal.put_cell(plans[i], b.columns[i], r, .Plain, mut cell)
+            row.push(.Some(cell.into_str_lossy()))
+        }
+        out.push(move row)
+    }
+}

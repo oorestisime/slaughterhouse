@@ -1,0 +1,100 @@
+/// Rows as text. The live ones need the server from `scripts/server.sh start`.
+namespace slaughter
+
+/// One row as text, with `NULL!` for a null, which no value can be here.
+priv fn shown(row: Vec<Option<str>>) -> Vec<str> { row.map({ x => if x is .Some(s) { s.clone() } else { "NULL!" } }) }
+
+test "live: values of every kind as text" {
+    provide { std.sys.Host } {
+        let cases: Vec<(str, str)> = [
+            ("18446744073709551615", "18446744073709551615"), ("-5::Int8", "-5"), ("'-170141183460469231731687303715884105728'::Int128", "-170141183460469231731687303715884105728"),
+            ("0.1", "0.1"), ("1e21", "1e21"), ("nan", "nan"), ("-inf", "-inf"), ("true", "true"),
+            ("NULL", "NULL!"), ("''", ""), ("'NULL'", "NULL"), ("CAST(7, 'Nullable(UInt8)')", "7"), ("CAST(NULL, 'Nullable(String)')", "NULL!"),
+            ("toLowCardinality('x')", "x"), ("CAST(NULL, 'LowCardinality(Nullable(String))')", "NULL!"), ("CAST('', 'LowCardinality(Nullable(String))')", ""),
+            ("[1, NULL]", "[1,NULL]"), ("['it\\'s', NULL, 'NULL']", "['it\\'s',NULL,'NULL']"), ("[]", "[]"),
+            ("map('a', [1, 2])", "{'a':[1,2]}"), ("(1, 'x', NULL)", "(1,'x',NULL)"), ("(1, 'x')::Tuple(a UInt8, `b c` String)", "(1,'x')"),
+            ("toDecimal64(-1.50, 4)", "-1.5"), ("'0.00000000000000000001'::Decimal(38, 20)", "0.00000000000000000001"),
+            ("toDate('2024-02-29')", "2024-02-29"), ("toDate32('1900-01-01')", "1900-01-01"),
+            ("toDateTime(1710054000, 'UTC')", "2024-03-10 07:00:00"),
+            // A second before the clocks go forward there, and the second when they do.
+            ("toDateTime(1710053999, 'America/New_York')", "2024-03-10 01:59:59"), ("toDateTime(1710054000, 'America/New_York')", "2024-03-10 03:00:00"),
+            ("toDateTime64(1710054000.5, 3, 'Asia/Kolkata')", "2024-03-10 12:30:00.500"), ("[toDateTime(0, 'UTC')]", "['1970-01-01 00:00:00']"),
+            ("toUUID('61f0c404-5cb3-11e7-907b-a6006ad3dba0')", "61f0c404-5cb3-11e7-907b-a6006ad3dba0"),
+            ("toIPv4('10.0.0.1')", "10.0.0.1"), ("toIPv6('2001:db8::1')", "2001:db8::1"),
+            ("CAST(2, 'Enum8(\\'a\\' = 1, \\'it\\\\\\'s\\' = 2)')", "it's"), ("CAST(-1, 'Enum16(\\'low\\' = -1)')", "low"),
+            ("'a\\tb\\nc\\\\'", "a\tb\nc\\"), ("unhex('61ff62')", "a\u{fffd}b"), ("toFixedString('ab', 2)", "ab"), ("toIntervalDay(-3)", "-3"),
+            ("'{\"a\":[1,null]}'::JSON", "{\"a\":[1,null]}"), ("1::Dynamic", "1"), ("NULL::Dynamic", "NULL!"),
+        ]
+        let sql = ""
+        for i in 0..cases.len() { sql = "${sql}${if i == 0 { "SELECT " } else { ", " }}${cases[i].0} AS c${i}" }
+        for compress in [false, true] {
+            let c = Conn.open(Config { port: 19_000, compress, json: true })?
+            defer c.close()
+            let got = c.text_rows(sql)?
+            assert got.rows.len() == 1 && got.names.len() == cases.len() && got.names[3] == "c3"
+            assert shown(got.rows[0]) == cases.map({ x => x.1.clone() })
+        }
+    }
+}
+
+test "live: names come back without rows, and rows from many blocks in order" {
+    provide { std.sys.Host } {
+        let c = local(true)?
+        defer c.close()
+        let none = c.text_rows("SELECT number AS `a b`, now() AS t, now() AS t FROM numbers(3) WHERE 0")?
+        assert none.names == ["a b", "t", "t"] && none.rows.len() == 0
+        let done = c.text_rows("CREATE TEMPORARY TABLE live_text (n UInt8)")?
+        assert done.names.len() == 0 && done.rows.len() == 0
+        // The type of a `Dynamic` value is another one in each block.
+        let many = c.text_rows_with("SELECT number, if(number % 2 = 0, number::Dynamic, toDate(number)::Dynamic) AS d FROM numbers({n:UInt64}) ORDER BY number", Options {
+            params: [Pair { name: "n", value: "2000" }], settings: [Pair { name: "max_block_size", value: "1" }],
+        })?
+        assert many.rows.len() == 2000
+        for i in 0..2000u64 { assert many.rows[i][0] == .Some("${i}") }
+        assert many.rows[10][1] == .Some("10") && many.rows[11][1] == .Some("1970-01-12")
+    }
+}
+
+test "live: times are in the zone of the server, or the one asked for" {
+    provide { std.sys.Host } {
+        let c = local(false)?
+        defer c.close()
+        let sql = "SELECT toDateTime(1720000000) AS t, toString(t) AS s, toDateTime64(1720000000.25, 2) AS u, toString(u) AS v"
+        let r = c.text_rows(sql)?
+        assert r.rows[0][0] == r.rows[0][1] && r.rows[0][2] == r.rows[0][3]
+        let there = c.text_rows_with(sql, Options { settings: [Pair { name: "session_timezone", value: "Asia/Tokyo" }] })?
+        assert there.rows[0][0] == .Some("2024-07-03 18:46:40") && there.rows[0][0] == there.rows[0][1]
+        // A block at a time.
+        let b = Block.new()
+        let seen: u64 = 0
+        c.query(sql)?
+        while c.next(mut b)? { for row in b.decode_text(c.server.timezone)? { seen += 1; assert row == r.rows[0] } }
+        assert seen == 1
+    }
+}
+
+test "live: a failure leaves the connection ready" {
+    provide { std.sys.Host } {
+        let c = local(false)?
+        defer c.close()
+        let code: u32 = try { let _ = c.text_rows("SELECT nope")?; 0 } catch { e => code_of(e) }
+        assert code == 47
+        // The system has no data for this zone, which only the server knows.
+        c.server.timezone = "No/Such_Zone"
+        let why = try { let _ = c.text_rows("SELECT now(), number FROM system.numbers")?; "" } catch { e => std.text.show(e) }
+        assert why.contains("no time zone data for No/Such_Zone")
+        assert c.text_rows("SELECT 1 AS x")?.rows == [[Option.Some("1")]]
+    }
+}
+
+test "time zone names never leave the folder with time zones" {
+    provide { std.sys.Host } {
+        for bad in ["../../etc/passwd", "/etc/passwd", "Europe//Athens", "Europe/./Athens", "a\nb", "Europe/"] {
+            let why = try { let _ = slaughter.internal.zone_of(bad)?; "" } catch { e => std.text.show(e) }
+            assert why.contains("odd time zone name")
+        }
+        // A file that is not about a time zone.
+        let why = try { let _ = slaughter.internal.zone_of("zone.tab")?; "" } catch { e => std.text.show(e) }
+        assert why.contains("no time zone data")
+    }
+}

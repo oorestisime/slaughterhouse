@@ -47,7 +47,7 @@ Package {
 }
 ```
 
-File access is only for reading your system's trusted certificates. The package is called `slaughter`, not `slaughterhouse`, and `blood pkg add` refuses it until the two `grants` are there.
+File access is only for reading your system's trusted certificates and time zones. The package is called `slaughter`, not `slaughterhouse`, and `blood pkg add` refuses it until the two `grants` are there.
 
 Save this next to it as `main.blood`:
 
@@ -118,6 +118,24 @@ while c.next(mut b)? {
 ```
 
 `b.decode<Visit>()` turns one block into structs. `c.cancel()` stops a query early. To show progress or stop a query that has no rows yet, read with `c.step(mut b, 100)`, which waits 100 ms at most for the next packet to begin, and look at `c.progress`.
+
+### Read any query as text
+
+When you don't know the columns until the query runs, as in a dashboard or an admin tool, `text_rows` gives you their names and every value as text:
+
+```rust
+let r = c.text_rows("SELECT * FROM visits LIMIT 100")?
+std.sys.Stdio.eprintln(std.text.join(r.names, " | "))
+for row in r.rows {
+    for cell in row { std.sys.Stdio.eprintln(cell ?? "(null)") }
+}
+```
+
+Values look the way ClickHouse's own client writes them. A null is `None`, so you can tell it from an empty string or the text `NULL`. Bytes that aren't UTF-8 become `�`; select `hex(x)` if you need them. The names come back without rows too. `text_rows_with` takes `Options`, and `json: true` in the `Config` lets [`JSON` columns](#json) through.
+
+It keeps the whole result in memory. For a large one, add a `LIMIT`, or go a block at a time as above, with `b.decode_text(c.server.timezone)?` for the rows of each block and `b.columns[i].name` for the names.
+
+Times whose type names no zone are in the server's zone, or in the `session_timezone` you pass in `Options`. One set in another way, such as in the SQL, isn't seen. Zones other than UTC come from `/usr/share/zoneinfo`, so a bare container needs `tzdata`.
 
 ### Insert
 
