@@ -2,29 +2,35 @@
 /// but a library that depends on it needs one more grant in the manifest of every program that uses the library.
 namespace slaughter.internal
 
-/// Seconds to add to UTC: `offsets[0]` before `since[0]`, and `offsets[i + 1]` from `since[i]` on.
 pub struct Zone {
-    priv since: Vec<i64>,
-    priv offsets: Vec<i64>,
-    /// Whether `since` ends with 400 years of the rule for the future, which then start over.
-    priv repeats: bool,
+    priv past: Steps,
+    /// For times from the last change in `past` on, or for all if it has none.
+    priv rule: Option<Steps>,
 }
 
-/// After 400 years the calendar repeats, weekdays included.
+/// Seconds to add to UTC: `offsets[0]` before `since[0]`, and `offsets[i + 1]` from `since[i]` on.
+priv struct Steps { since: Vec<i64>, offsets: Vec<i64> }
+
+/// After 400 years the calendar repeats, weekdays included. So the rule is kept for those from 1970 on.
 priv const CYCLE: i64 = 146_097 * 86_400
 
 pub fn Zone.offset_at(z: Zone, secs: i64) -> i64 {
-    let n = z.since.len()
-    let t = secs
-    if z.repeats && t >= z.since[n - 1] { t -= CYCLE * ((t - z.since[n - 1]) / CYCLE + 1) }
+    let n = z.past.since.len()
+    if n == 0 || secs >= z.past.since[n - 1] {
+        if z.rule is .Some(r) { return r.at((secs % CYCLE + CYCLE) % CYCLE) }
+    }
+    z.past.at(secs)
+}
+
+priv fn Steps.at(s: Steps, secs: i64) -> i64 {
     // How many changes there were by then.
     let lo: u64 = 0
-    let hi = n
+    let hi = s.since.len()
     while lo < hi {
         let mid = lo + (hi - lo) / 2
-        if z.since[mid] <= t { lo = mid + 1 } else { hi = mid }
+        if s.since[mid] <= secs { lo = mid + 1 } else { hi = mid }
     }
-    z.offsets[lo]
+    s.offsets[lo]
 }
 
 /// `None` for UTC.
@@ -34,16 +40,14 @@ pub fn zone_of(name: str) -> Option<Zone> needs { std.sys.Fs } fails { slaughter
     let odd = name.len() > 255 || name.split("/").any({ x => x == "" || x == "." || x == ".." })
     for i in 0..name.len() { let b = name.byte(i); if b < 32 || b > 126 || b == '\\' || b == ':' { odd = true } }
     if odd { fail .Usage("odd time zone name ${name}") }
-    let raw = std.bytes.Bytes.new()
-    let z: Option<Zone> = try {
-        std.sys.Fs.read_into(std.sys.Fs.resolve("/usr/share/zoneinfo/${name}")?, mut raw)?
-        Zone.parse(raw.view_of())
-    } catch { _ => .None }
+    let z: Option<Zone> = try { Zone.parse(std.sys.Fs.read_regular_bounded("/usr/share/zoneinfo/${name}", MAX_FILE)?.view_of()) } catch { _ => .None }
     if z is .None { fail .Unsupported("this computer has no time zone data for ${name}; add ::String to the column or install tzdata") }
     z
 }
 
 priv const HEADER: u64 = 44
+/// Real ones have a few KB.
+priv const MAX_FILE: u64 = 1_048_576
 
 /// Number `k` in the header at `at`. How many there are of: 0 and 1 flags, 2 leap seconds, 3 changes, 4 offsets, 5 letters.
 priv fn count_of(b: [u8], at: u64, k: u64) -> u64 { std.bytes.load_u32_be(b, at + 20 + 4 * k).to_u64() }
@@ -55,55 +59,67 @@ priv fn part_end(b: [u8], at: u64, wide: u64) -> Option<u64> {
     if end > b.len() { .None } else { .Some(end) }
 }
 
-/// Reads a file of version 2 or later. It has everything twice, first with times that are too short, and then
-/// the rule for the future.
+/// Reads a file. From version 2 on it has everything twice, first with times that are too short, and then the rule
+/// for the future.
 pub fn Zone.parse(b: [u8]) -> Option<Zone> {
-    let head = part_end(b, 0, 4)?
-    let end = part_end(b, head, 8)?
+    let second = part_end(b, 0, 4)?
+    let old = b[4] == 0
+    if b.len() > MAX_FILE || !old && (b[4] < '2' || b[4] > '4') { return .None }
+    let (head, wide) = if old { (0u64, 4u64) } else { (second, 8u64) }
+    let end = part_end(b, head, wide)?
     let times = count_of(b, head, 3)
     // With leap seconds, the times are not the ones that ClickHouse has.
-    if b[4] < '2' || count_of(b, head, 2) > 0 || count_of(b, head, 4) == 0 { return .None }
+    if b[head + 4] != b[4] || count_of(b, head, 2) > 0 || count_of(b, head, 4) == 0 { return .None }
     let at = head + HEADER
-    let kinds = at + times * 9
-    let z = Zone { since: [], offsets: [std.bytes.load_i32_be(b, kinds).to_i64()], repeats: false }
+    let kinds = at + times * (wide + 1)
+    let past = Steps { since: [], offsets: [std.bytes.load_i32_be(b, kinds).to_i64()] }
     for i in 0..times {
-        let kind = b[at + times * 8 + i].to_u64()
-        if kind >= count_of(b, head, 4) { return .None }
-        z.since.push(std.bytes.load_i64_be(b, at + i * 8))
-        z.offsets.push(std.bytes.load_i32_be(b, kinds + kind * 6).to_i64())
+        let kind = b[at + times * wide + i].to_u64()
+        let t: i64 = if old { std.bytes.load_i32_be(b, at + i * 4).to_i64() } else { std.bytes.load_i64_be(b, at + i * 8) }
+        if kind >= count_of(b, head, 4) || i > 0 && t <= past.since[i - 1] { return .None }
+        past.since.push(t)
+        past.offsets.push(std.bytes.load_i32_be(b, kinds + kind * 6).to_i64())
     }
+    if old { return if end == b.len() { .Some(Zone { past, rule: .None }) } else { .None } }
     if end + 2 > b.len() || b[end] != '\n' || b[b.len() - 1] != '\n' { return .None }
-    add_rule(mut z, b[end + 1..b.len() - 1])?
+    let text = b[end + 1..b.len() - 1]
+    let z = Zone { past, rule: if text.len() == 0 { .None } else { .Some(rule_of(text)?) } }
+    // The rule begins with the last change, so they have to agree.
+    if times > 0 && z.offset_at(z.past.since[times - 1]) != z.past.offsets[times] { return .None }
     .Some(move z)
 }
 
-/// Adds what a rule such as `EST5EDT,M3.2.0,M11.1.0` says about the years after the last change.
-priv fn add_rule(mut z: Zone, s: [u8]) -> Option<()> {
+/// What a rule such as `EST5EDT,M3.2.0,M11.1.0` says about the 400 years from 1970.
+priv fn rule_of(s: [u8]) -> Option<Steps> {
     let i: u64 = 0
     skip_name(s, mut i)
-    // Without summer time, the last change is all there is to know.
-    if s.len() == 0 { return .Some(()) }
     let winter = -clock(s, mut i)?
-    if i == s.len() { return .Some(()) }
+    let r = Steps { since: [], offsets: [winter] }
+    if i == s.len() { return .Some(r) }
     skip_name(s, mut i)
     let summer = winter + 3600
     if i < s.len() && s[i] != ',' { summer = -clock(s, mut i)? }
     let from = turn(s, mut i)?
     let to = turn(s, mut i)?
     if i != s.len() { return .None }
-    let last = if z.since.len() > 0 { std.num.max<i64>(z.since[z.since.len() - 1], 0) } else { -1 }
-    // A year of 365.2425 days. One more on both sides, as that is not exact.
-    let first = 1969 + last / 31_556_952
-    for k in 0..404u64 {
-        let year = first + k.to_i64()
-        let a = (from.at(year) - winter, summer)
-        let b = (to.at(year) - summer, winter)
-        for (t, offset) in if a.0 < b.0 { [a, b] } else { [b, a] } {
-            if t > last { z.since.push(t); z.offsets.push(offset) }
-        }
+    // Some years early, to know what 1970 begins with.
+    let a = from.at(1957) - winter
+    let b = to.at(1957) - summer
+    for year in 1958..2372i64 {
+        let next_a = from.at(year) - winter
+        let next_b = to.at(year) - summer
+        // One that comes when the next year's other one is already there does nothing: summer time can last all
+        // year. Nor do two at once.
+        if a < b { add_step(mut r, a, summer); if b < next_a { add_step(mut r, b, winter) } }
+        if b < a { add_step(mut r, b, winter); if a < next_b { add_step(mut r, a, summer) } }
+        a = next_a
+        b = next_b
     }
-    z.repeats = true
-    .Some(())
+    .Some(r)
+}
+
+priv fn add_step(mut r: Steps, t: i64, offset: i64) {
+    if t <= 0 { r.offsets[0] = offset } else if t < CYCLE { r.since.push(t); r.offsets.push(offset) }
 }
 
 /// The day and time of a change within a year.

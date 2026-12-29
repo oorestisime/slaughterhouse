@@ -39,39 +39,92 @@ test "every time zone of this computer is read as the time package reads it" {
     }
 }
 
-/// A file of a zone 5 hours behind UTC that never changed, with a rule for the future.
-priv fn zone_file(rule: str) -> std.bytes.Bytes {
+/// A file with changes at these times and a rule for the future, 5 hours behind UTC at first. The last change is to
+/// what the rule says, as it has to be, and the ones before it are to 10 hours ahead and back.
+priv fn zone_file(version: u8, times: [i64], rule: str) -> std.bytes.Bytes {
+    let n = times.len()
+    let end = time.ZoneInfo { offset_secs: -14_400, is_dst: false, abbrev: "AST" }
+    if n > 0 && rule != "" { try { end = time.TimeZone.parse(zone_file('3', [], rule).view_of())?.offset_at(times[n - 1]) } catch { _ => {} } }
     let out = std.bytes.Bytes.new()
-    for _ in 0..2u64 {
-        out.push_str("TZif3")
-        for n in [0u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] { out.push_byte(n.to_u8()) }
-        for n in [0u32, 0, 0, 0, 1, 4] { out.push_u32_be(n) }
-        out.push_u32_be(std.i32.cast_unsigned(-18_000))
-        out.push_bytes(b"\x00\x00EST\x00")
+    for wide in [false, true] {
+        if wide && version == 0 { break }
+        out.push_str("TZif")
+        out.push_byte(version)
+        for _ in 0..15u64 { out.push_byte(0) }
+        for x in [0u64, 0, 0, n, 3, end.abbrev.len() + 5] { out.push_u32_be(x.to_u32()) }
+        for t in times { if wide { out.push_u64_be(std.i64.cast_unsigned(t)) } else { out.push_u32_be((std.i64.cast_unsigned(t) & 0xffff_ffff).to_u32()) } }
+        for i in 0..n { out.push_byte(if i + 1 == n { 2 } else if i % 2 == 0 { 1 } else { 0 }) }
+        for (offset, dst, name) in [(-18_000i32, false, 0u8), (36_000, true, 0), (end.offset_secs, end.is_dst, 4)] {
+            out.push_u32_be(std.i32.cast_unsigned(offset))
+            out.push_byte(if dst { 1 } else { 0 })
+            out.push_byte(name)
+        }
+        out.push_str("ABC\0${end.abbrev}\0")
     }
-    out.push_str("\n${rule}\n")
+    if version != 0 { out.push_str("\n${rule}\n") }
     out
 }
 
+/// Whether both take the file, and see the same offsets in it from about 1850 to 2850, and at the ends of time.
+priv fn same_zone(raw: std.bytes.Bytes) -> bool {
+    let theirs: Option<time.TimeZone> = try { .Some(time.TimeZone.parse(raw.view_of())?) } catch { _ => .None }
+    let ours = slaughter.internal.Zone.parse(raw.view_of())
+    let .Some(a) = ours else { return theirs is .None }
+    let .Some(b) = theirs else { return false }
+    for t in [std.i64.MIN, std.i64.MAX] { if a.offset_at(t) != b.offset_at(t).offset_secs.to_i64() { return false } }
+    let t: i64 = -3_786_912_000
+    while t < 27_770_000_000 {
+        if a.offset_at(t) != b.offset_at(t).offset_secs.to_i64() { return false }
+        t += if t < 4_000_000_000 { 43_201 } else { 432_001 }
+    }
+    true
+}
+
 test "every kind of rule for the future is read as the time package reads it" {
-    for rule in ["", "EST5", "EST5EDT,J60/24,J300", "EST5EDT,J59/-1,J365/25", "EST5EDT4,59/2:30:15,300/0", "<-03>3<-02>,M2.5.0,M12.5.6/167", "<+1030>-10:30<+11>-11,M10.1.0,M4.1.0", "IST-1GMT0,M10.5.0,M3.5.0/1"] {
-        let raw = zone_file(rule)
-        let theirs = time.TimeZone.parse(raw.view_of())?
-        let .Some(ours) = slaughter.internal.Zone.parse(raw.view_of()) else { assert false; return }
-        // From 1971 to 2820, so all of the 400 years and more.
-        let t: i64 = 31_536_000
-        while t < 26_823_000_000 {
-            assert ours.offset_at(t) == theirs.offset_at(t).offset_secs.to_i64()
-            t += 21_599
-        }
+    // The rule is for all times, for those from a change in 1950, 1969 or 1970 on, or for those from one in 2007 on.
+    let pasts: Vec<Vec<i64>> = [[], [-631_152_000], [-20_000_000, -10_000_000], [0], [-9, 100, 1_194_159_600]]
+    for rule in ["", "EST5", "AEST-10", "EST5EDT,J60/24,J300", "EST5EDT,J59/-1,J365/25", "EST5EDT4,59/2:30:15,300/0", "<-03>3<-02>,M2.5.0,M12.5.6/167",
+        "<+1030>-10:30<+11>-11,M10.1.0,M4.1.0", "AEST-10AEDT,M10.1.0,M4.1.0/3", "IST-1GMT0,M10.5.0,M3.5.0/1",
+        // Summer time all year, and changes that are on the same day in some years only.
+        "XXX3EDT4,0/0,J365/23", "EST5EDT,0/0,J365/25", "EST5EDT,M3.4.0/2,M3.5.0/3", "EST5EDT,M3.1.0,M3.1.1", "EST5EDT,M2.5.1,M2.4.3"] {
+        for past in pasts { let raw = zone_file('3', past, rule); assert slaughter.internal.Zone.parse(raw.view_of()) is .Some; assert same_zone(raw) }
     }
     for bad in ["EST", "EST5EDT", "EST5EDT,M3.2.0", "EST5EDT,M13.1.0,M1.1.0", "EST5EDT,M3.2.0,M11.1.0,", "EST5EDT,M3.2,M11.1.0", "<EST", "EST5:"] {
-        assert slaughter.internal.Zone.parse(zone_file(bad).view_of()) is .None
+        assert slaughter.internal.Zone.parse(zone_file('3', [], bad).view_of()) is .None
+        assert same_zone(zone_file('3', [], bad))
     }
 }
 
+test "zone files of all versions, and none that are odd" {
+    let times: [i64; 2] = [-20_000_000, 1_194_159_600]
+    for version in [0u8, '2', '3', '4', 1, '1', '5'] {
+        let raw = zone_file(version, times, "EST5")
+        assert (slaughter.internal.Zone.parse(raw.view_of()) is .Some) == (version == 0 || version >= '2' && version <= '4')
+        assert same_zone(raw)
+        // The second half is of another version.
+        if version != 0 { raw.set(44 + 2 * 5 + 3 * 6 + 8 + 4, if version == '3' { '2' } else { '3' }); assert slaughter.internal.Zone.parse(raw.view_of()) is .None }
+    }
+    // Out of order, twice the same, and the last moments there are.
+    for (at, ok) in [(-20_000_001i64, false), (-20_000_000, false), (std.i64.MAX, true), (std.i64.MAX - 1, true)] {
+        let raw = zone_file('2', [-20_000_000, at], "EST5EDT,M3.2.0,M11.1.0")
+        assert (slaughter.internal.Zone.parse(raw.view_of()) is .Some) == ok
+        assert same_zone(raw)
+    }
+    assert same_zone(zone_file('2', [std.i64.MIN], "EST5EDT,M3.2.0,M11.1.0"))
+    // The rule is not what the last change was to.
+    let raw = zone_file('2', times, "EST5")
+    raw.set(raw.len() - 2, '6')
+    assert slaughter.internal.Zone.parse(raw.view_of()) is .None && same_zone(raw)
+    // More than 1 MiB.
+    let many: Vec<i64> = []
+    for i in 0..90_000i64 { many.push(i * 1000) }
+    assert slaughter.internal.Zone.parse(zone_file('2', many, "").view_of()) is .None
+    many.truncate(50_000)
+    assert slaughter.internal.Zone.parse(zone_file('2', many, "").view_of()) is .Some
+}
+
 test "a damaged zone file is a zone or nothing, never a crash" {
-    let whole = zone_file("EST5EDT,M3.2.0,M11.1.0")
+    let whole = zone_file('3', [-20_000_000], "EST5EDT,M3.2.0,M11.1.0")
     for i in 0..whole.len() {
         assert slaughter.internal.Zone.parse(whole.view_of()[0..i]) is .None
         for x in [0u8, 1, 255] {

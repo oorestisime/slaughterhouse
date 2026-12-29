@@ -11,8 +11,12 @@ test "type names parse into layouts" {
     let named: Type = Type.parse("Tuple(id UInt64, `odd name(` Array(UInt8), DateTime64(3, 'UTC'))")?
     assert named.kids.len() == 3u64 && named.kids[1u64].kind == .Array && named.kids[2u64].width == 8u64
     assert Type.parse("LowCardinality(Nullable(String))")?.kids[0u64].kind == .String
-    for s in ["", "Array", "Array(", "Array()", "Array(UInt8", "Nope", "FixedString()", "FixedString(0)", "Map(UInt8)", "Variant()", "Variant(Nope)", "AggregateFunction()", "Tuple()"] {
+    for s in ["", "Array", "Array(", "Array()", "Array(UInt8", "Nope", "FixedString()", "FixedString(0)", "Map(UInt8)", "Variant()", "Variant(Nope)", "AggregateFunction()", "Tuple()",
+        "Decimal(77, 0)", "Decimal(0, 0)", "Decimal(9, 10)", "Decimal(38, 1000000000)", "Decimal(9, x)", "Decimal(9, -1)", "Decimal32(10)", "Decimal256(77)"] {
         assert bad_type(s)
+    }
+    for (s, width) in [("Decimal(9, 9)", 4u64), ("Decimal(10,0)", 8), ("Decimal(76, 76)", 32), ("Decimal(5)", 4), ("Decimal32(9)", 4), ("Decimal64(18)", 8), ("Decimal128(38)", 16), ("Decimal256(76)", 32)] {
+        assert Type.parse(s)?.width == width
     }
     let json: Type = Type.parse("Array(JSON(max_dynamic_paths=8, a.b UInt32, SKIP REGEXP 'x)'))")?
     assert json.kids[0u64].kind == .String && json.kids[0u64].name == "JSON"

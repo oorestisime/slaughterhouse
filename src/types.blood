@@ -158,6 +158,12 @@ priv fn parse_type(text: str, depth: u64) -> Type fails { Error } {
             else if n <= 9u64 { 4u64 } else if n <= 18u64 { 8u64 } else if n <= 38u64 { 16u64 } else { 32u64 }
         if n == 0u64 || width > 16_777_216u64 { fail Error.Protocol("malformed type ${text}") }
     }
+    if name.starts_with("Decimal") && args.len() > 0u64 {
+        // `Decimal(P, S)`, or `Decimal32(S)` and so on. Without a scale it is 0.
+        let digits: u64 = match name { "Decimal32" => 9u64, "Decimal64" => 18u64, "Decimal128" => 38u64, "Decimal256" => 76u64, _ => std.num.parse_u64(args[0u64]) ?? 77u64 }
+        let scale: u64 = if name != "Decimal" { std.num.parse_u64(args[0u64]) ?? 77u64 } else if args.len() > 1u64 { std.num.parse_u64(args[1u64]) ?? 77u64 } else { 0u64 }
+        if digits > 76u64 || scale > digits { fail Error.Protocol("malformed type ${text}") }
+    }
     if name == "AggregateFunction" && args.len() > 0u64 {
         // The function may have a version ahead of it, and arguments of its own: `quantiles(0.5, 0.9)`.
         let versioned: bool = args.len() > 1u64 && args[0u64].len() > 0u64 && args[0u64].byte(0u64) <= '9'

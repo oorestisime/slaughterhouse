@@ -87,6 +87,70 @@ test "live: a failure leaves the connection ready" {
     }
 }
 
+/// A row of zeros in a column of each type, with `claims` as the types that the block says it has.
+priv fn zeros(types: [str], claims: [str]) -> Block fails { Error } {
+    let b = Block { rows: 1, columns: [] }
+    for i in 0..types.len() {
+        let c = Column.new("c${i}", types[i])?
+        for _ in 0..c.ty.width { c.push_raw(b"\x00") }
+        c.ty.text = claims[i].clone()
+        b.columns.push(move c)
+    }
+    b
+}
+
+/// What `text_rows` makes of an answer with these blocks, from a server that only plays one. Then whether the
+/// connection is ready for more.
+priv fn answered(blocks: [Block]) -> (str, bool) needs { Dial, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let cfg = Config { port: std.sys.Net.local_port(listener)?, timeout_ms: 2_000 }
+    // Its blocks are the ones of a client, but for the first byte.
+    let writer = Conn.dial(cfg)?
+    defer writer.close()
+    let far = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move far)
+    let c = Conn.dial(cfg)?
+    defer c.close()
+    let near = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move near)
+    let answer = std.bytes.Bytes.new()
+    for b in blocks {
+        let wire = sent(mut writer, far, b)?
+        wire.set(0, 1)
+        answer.push_bytes(wire.view_of())
+    }
+    answer.push_byte(5)
+    std.sys.Net.send(near, answer.view_of()) ?? fail Error.Io("cannot send")
+    c.state = .Ready
+    c.server.timezone = "UTC"
+    let text = try { let r = c.text_rows("SELECT 1")?; "${r.names} ${r.rows}" } catch { e => std.text.show(e) }
+    (text, c.state is .Ready)
+}
+
+test "a result whose columns change on the way is an error" {
+    provide { std.sys.Host } {
+        assert answered([zeros(["UInt64", "Date"], ["UInt64", "Date"])?, zeros(["UInt64", "Date"], ["UInt64", "Date"])?])?.0.contains("1970-01-01")
+        let others: Vec<(Vec<str>, str)> = [(["UInt8", "Date"], "column c0 was UInt64 and goes on as UInt8"), (["UInt64", "UInt16"], "column c1 was Date and goes on as UInt16"),
+            (["UInt64"], "a result of 2 columns goes on with 1"), (["UInt64", "Date", "Date"], "a result of 2 columns goes on with 3")]
+        for (types, why) in others {
+            let (text, ready) = answered([zeros(["UInt64", "Date"], ["UInt64", "Date"])?, zeros(types, types)?])?
+            assert text.contains("Protocol") && text.contains(why) && ready
+        }
+    }
+}
+
+test "types with numbers that no server has are an error" {
+    provide { std.sys.Host } {
+        for (real, claim) in [("Decimal(38, 5)", "Decimal(38, 1000000000)"), ("Decimal(38, 5)", "Decimal(38, 39)"), ("DateTime64(3)", "DateTime64(10)"), ("DateTime64(3)", "DateTime64(x)"), ("Time64(3)", "Time64(4000000000)"),
+            ("Enum8('a' = 0)", "Enum8('a' = -129)"), ("Enum8('a' = 0)", "Enum8('a' = 128)"), ("Enum16('a' = 0)", "Enum16('a' = -99999999999999999999)"), ("Enum16('a' = 0)", "Enum16('a' = 32768)")] {
+            assert answered([zeros([real.clone()], [claim.clone()])?])?.0.contains("malformed type ${claim}")
+        }
+        // The ends of what there is.
+        assert answered([zeros(["Decimal(76, 5)", "Enum8('a' = 0)", "Enum16('a' = 0)", "DateTime64(3)"], ["Decimal(76, 76)", "Enum8('a' = -128, 'b' = 0, 'c' = 127)", "Enum16('a' = -32768, 'b' = 0, 'c' = 32767)", "DateTime64(9)"])?])?.0.contains("1970-01-01 00:00:00.000000000")
+    }
+}
+
 test "time zone names never leave the folder with time zones" {
     provide { std.sys.Host } {
         for bad in ["../../etc/passwd", "/etc/passwd", "Europe//Athens", "Europe/./Athens", "a\nb", "Europe/"] {

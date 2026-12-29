@@ -133,7 +133,7 @@ for row in r.rows {
 
 Values look the way ClickHouse's own client writes them. A null is `None`, so you can tell it from an empty string or the text `NULL`. Bytes that aren't UTF-8 become `�`; select `hex(x)` if you need them. The names come back without rows too. `text_rows_with` takes `Options`, and `json: true` in the `Config` lets [`JSON` columns](#json) through.
 
-It keeps the whole result in memory. For a large one, add a `LIMIT`, or go a block at a time as above, with `b.decode_text(c.server.timezone)?` for the rows of each block and `b.columns[i].name` for the names.
+It keeps the whole result in memory. For a large one, add a `LIMIT`, or go a block at a time as above, with `b.decode_text(zone)?` for the rows of each block and `b.columns[i].name` for the names. The zone is yours to give: `c.server.timezone`, or the `session_timezone` if the query has one, as a block doesn't know it.
 
 Times whose type names no zone are in the server's zone, or in the `session_timezone` you pass in `Options`. One set in another way, such as in the SQL, isn't seen. Zones other than UTC come from `/usr/share/zoneinfo`, so a bare container needs `tzdata`.
 

@@ -60,15 +60,16 @@ pub fn Printer.full(p: Printer) -> bool { p.short.more || p.tty && p.format is .
 
 /// Adds a block of rows. What is ready to print goes to `out`.
 pub fn Printer.block(mut p: Printer, b: slaughter.Block, zone: str, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { slaughter.Error } {
-    if p.plans.len() == 0 {
+    let first = p.plans.len() == 0
+    slaughter.internal.fit_plans(mut p.plans, b, zone)?
+    if first {
         for c in b.columns {
-            p.plans.push(slaughter.internal.Plan.of(c, zone)?)
             p.names.push(c.name.clone())
             p.types.push(c.ty.text.clone())
             p.widths.push(0)
         }
         put_head(mut p, mut out)
-    } else { p.renew(b, zone)? }
+    }
     let cols = b.columns.len()
     for r in 0..b.rows {
         if p.full() { break }
@@ -117,16 +118,11 @@ pub fn Printer.block(mut p: Printer, b: slaughter.Block, zone: str, mut out: std
     }
 }
 
-/// `Dynamic` columns may have other types in each block.
-priv fn Printer.renew(mut p: Printer, b: slaughter.Block, zone: str) needs { std.sys.Fs } fails { slaughter.Error } {
-    for i in 0..b.columns.len() { if p.plans[i].varies { p.plans[i] = slaughter.internal.Plan.of(b.columns[i], zone)? } }
-}
-
 /// The row of `WITH TOTALS`, or the lowest and the highest values that the setting `extremes` asks for. Goes after
 /// all rows and before `end`, and never looks like a row. In jsonl and markdown ClickHouse leaves them out.
 pub fn Printer.extra(mut p: Printer, b: slaughter.Block, totals: bool, zone: str, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { slaughter.Error } {
     if b.rows == 0 || b.columns.len() != p.plans.len() { return }
-    p.renew(b, zone)?
+    slaughter.internal.fit_plans(mut p.plans, b, zone)?
     match p.format {
         .Null | .JsonLines | .Markdown => {}
         .Compact => {
