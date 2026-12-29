@@ -59,8 +59,8 @@ pub fn short_end(s: [u8], limit: u64) -> (u64, u64) {
 priv fn put_missing(n: u64, mut out: std.bytes.Bytes) { if n > 0 { out.push_str("…(+${n} chars)") } }
 
 /// Row `i` as one cell of at most about `limit` characters. True if there was more. `plain` leaves text as it is.
-pub fn put_short(p: Plan, c: slaughter.Column, i: u64, limit: u64, plain: bool, mut out: std.bytes.Bytes) -> bool {
-    if row_is_null(p, c, i) { out.push_str("\\N"); return false }
+pub fn put_short(p: slaughter.internal.Plan, c: slaughter.Column, i: u64, limit: u64, plain: bool, mut out: std.bytes.Bytes) -> bool {
+    if slaughter.internal.row_is_null(p, c, i) { out.push_str("\\N"); return false }
     let cell = std.bytes.Bytes.new()
     match p.leaf {
         .Nullable => put_short(p.kids[0], c.child(0), i, limit, plain, mut out),
@@ -68,17 +68,17 @@ pub fn put_short(p: Plan, c: slaughter.Column, i: u64, limit: u64, plain: bool, 
         .Variant => if c.variant_at(i) is .Some((k, row)) { put_short(p.kids[k], c.child(k), row, limit, plain, mut out) } else { false },
         .Bytes | .Json | .Enum => {
             // Cut first, as these can be huge.
-            let s = text_of(p, c, i)
+            let s = slaughter.internal.text_of(p, c, i)
             let (end, missing) = short_end(s, limit)
             if plain { out.push_bytes(s[0..end]) } else {
-                put_escaped(s[0..end], mut cell)
+                slaughter.internal.put_escaped(s[0..end], mut cell)
                 out.push_str(visible(cell.view_of(), false))
             }
             put_missing(missing, mut out)
             missing > 0
         }
         _ => {
-            put_cell(p, c, i, .Tsv, mut cell)
+            slaughter.internal.put_cell(p, c, i, .Tsv, mut cell)
             let (end, missing) = short_end(cell.view_of(), limit)
             if missing > 0 {
                 // Not between a backslash and what it escapes.
@@ -110,7 +110,7 @@ priv fn put_short_head(mut p: Printer) {
         raw.push_str(p.names[i])
         let (end, missing) = short_end(raw.view_of(), SHORT_VALUE)
         let name = std.bytes.Bytes.new()
-        put_escaped(raw.view_of()[0..end], mut name)
+        slaughter.internal.put_escaped(raw.view_of()[0..end], mut name)
         one.push_str(visible(name.view_of(), false))
         put_missing(missing, mut one)
         one.push_byte(' ')

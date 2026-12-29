@@ -12,5 +12,8 @@ Package {
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
     ]
-    test_deps: [Dep { name: "verify", source: .Blood }]
+    test_deps: [
+        Dep { name: "time", source: .Blood, caps: [.Fs] }
+        Dep { name: "verify", source: .Blood }
+    ]
 }

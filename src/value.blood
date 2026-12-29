@@ -1,5 +1,5 @@
 /// ClickHouse values as text, the way ClickHouse writes them.
-namespace terminal_client
+namespace slaughter.internal
 
 @derive(Copy, Eq, Show)
 pub enum Leaf {
@@ -13,7 +13,7 @@ pub struct Plan {
     width: u64,
     /// Digits after the point, or of a second.
     scale: u64,
-    zone: Option<time.TimeZone>,
+    zone: Option<Zone>,
     names: Map<u64, str>,
     /// Names of a tuple's elements, if it has them.
     fields: Vec<str>,
@@ -25,34 +25,14 @@ pub struct Plan {
 @derive(Copy, Eq, Show)
 pub enum Style { Plain, Tsv, Csv, Json }
 
-/// The arguments of `Name(a, b)`, looking through `SimpleAggregateFunction(f, Name(a, b))`.
-priv fn type_args(text: str) -> Vec<str> {
-    let out: Vec<str> = []
-    let depth: u64 = 0
-    let from: u64 = 0
-    for p in pieces(text) {
-        if !(p.kind is .Other) { continue }
-        let b = text.byte(p.from)
-        if b == '(' {
-            depth += 1
-            if depth == 1 { from = p.to }
-        } else if b == ')' || b == ',' && depth == 1 {
-            if depth == 1 && p.from > from { out.push(text[from..p.from].trim().clone()) }
-            if b == ')' { depth -= 1 } else { from = p.to }
-        }
-    }
-    if text.starts_with("SimpleAggregateFunction(") && out.len() == 2 { return type_args(out[1]) }
-    out
-}
-
 /// The text inside quotes, with its escapes undone.
-priv fn unquote(s: str) -> str {
+pub fn unquote(s: str) -> str {
     let out = std.bytes.Bytes.new()
     unquote_to(s, mut out)
     out.into_str_lossy()
 }
 
-priv fn unquote_to(s: [u8], mut out: std.bytes.Bytes) {
+pub fn unquote_to(s: [u8], mut out: std.bytes.Bytes) {
     if s.len() < 2 || s[0] != '\'' && s[0] != '`' && s[0] != '"' { out.push_bytes(s); return }
     let end = s.len() - 1
     let i: u64 = 1
@@ -66,7 +46,7 @@ priv fn unquote_to(s: [u8], mut out: std.bytes.Bytes) {
 
 /// Appends what the escape at `i` stands for, and returns the index after it. Like ClickHouse,
 /// leaves the backslash in front of letters that mean nothing.
-priv fn put_unescaped(s: [u8], i: u64, mut out: std.bytes.Bytes) -> u64 {
+pub fn put_unescaped(s: [u8], i: u64, mut out: std.bytes.Bytes) -> u64 {
     let c = s[i + 1]
     if c == 'x' && i + 3 < s.len() && is_hex(s[i + 2]) && is_hex(s[i + 3]) {
         out.push_byte((hex_value(s[i + 2]) * 16 + hex_value(s[i + 3])).to_u8())
@@ -85,28 +65,6 @@ priv fn put_unescaped(s: [u8], i: u64, mut out: std.bytes.Bytes) -> u64 {
 priv fn is_hex(b: u8) -> bool { b >= '0' && b <= '9' || b >= 'a' && b <= 'f' || b >= 'A' && b <= 'F' }
 priv fn hex_value(b: u8) -> u64 { if b <= '9' { (b - '0').to_u64() } else if b >= 'a' { (b - 'a').to_u64() + 10 } else { (b - 'A').to_u64() + 10 } }
 
-pub fn quote_name(s: str) -> str {
-    let out = std.bytes.Bytes.new()
-    out.push_byte('`')
-    for i in 0..s.len() {
-        if s.byte(i) == '`' || s.byte(i) == '\\' { out.push_byte('\\') }
-        out.push_byte(s.byte(i))
-    }
-    out.push_byte('`')
-    out.into_str_lossy()
-}
-
-/// `None` for UTC.
-priv fn zone_of(name: str) -> Option<time.TimeZone> needs { std.sys.Fs } fails { slaughter.Error } {
-    if name == "UTC" || name == "Etc/UTC" || name == "" { return .None }
-    if !time.is_valid_zone_name(name) { fail .Usage("odd time zone name ${name}") }
-    let raw = std.bytes.Bytes.new()
-    try {
-        std.sys.Fs.read_into(std.sys.Fs.resolve("${time.DEFAULT_ZONEINFO_DIR}/${name}")?, mut raw)?
-        .Some(time.TimeZone.parse(raw.view_of())?)
-    } catch { _ => fail .Unsupported("this computer has no time zone data for ${name}; add ::String to the column or install tzdata") }
-}
-
 pub fn Plan.of(c: slaughter.Column, server_zone: str) -> Plan needs { std.sys.Fs } fails { slaughter.Error } {
     let ty = c.ty
     let p = Plan { leaf: .Nothing, width: ty.width, scale: 0, zone: .None, names: Map.new(), fields: [], kids: [], varies: ty.name == "Dynamic" }
@@ -114,7 +72,7 @@ pub fn Plan.of(c: slaughter.Column, server_zone: str) -> Plan needs { std.sys.Fs
         p.kids.push(Plan.of(c.child(k), server_zone)?)
         if p.kids[k].varies { p.varies = true }
     }
-    let args: Vec<str> = if ty.text.contains("(") { type_args(ty.text) } else { [] }
+    let args = leaf_args(ty)
     p.leaf = match ty.kind {
         .Nullable => .Nullable,
         .LowCardinality => .Dict,
@@ -152,14 +110,16 @@ pub fn Plan.of(c: slaughter.Column, server_zone: str) -> Plan needs { std.sys.Fs
         },
         .Tuple => {
             for a in args {
-                // `name Type`: two words, or a quoted name.
-                let ps = pieces(a)
-                if ps.len() > 2 && ps[1].kind is .Space { let word: str = a[ps[0].from..ps[0].to].clone(); p.fields.push(unquote(word)) }
+                // `name Type`, or only the type.
+                let ty = tuple_field_type(a)
+                if ty.len() < a.len() { p.fields.push(unquote(a[0..a.len() - ty.len()].trim())) }
             }
             if p.fields.len() != p.kids.len() { p.fields = [] }
         }
         _ => {}
     }
+    // ClickHouse has 9 at most. More would not fit in an Int64 below, and only a damaged answer has them.
+    if p.leaf is .DateTime64 | .Time64 && p.scale > 9 { fail .Protocol("malformed type ${ty.text}") }
     p
 }
 
@@ -182,7 +142,7 @@ priv fn holds_quotes(p: Plan) -> bool {
     }
 }
 
-priv fn row_is_null(p: Plan, c: slaughter.Column, i: u64) -> bool {
+pub fn row_is_null(p: Plan, c: slaughter.Column, i: u64) -> bool {
     match p.leaf { .Nothing => true, .Nullable => c.is_null(i), .Dict => c.ty.nullable && c.key_at(i) == 0, .Variant => c.variant_at(i) is .None, _ => false }
 }
 
@@ -216,7 +176,7 @@ priv fn put_variant(p: Plan, c: slaughter.Column, i: u64, style: Style, mut out:
 }
 
 /// Doubles every `"` from `from` on.
-priv fn double_quotes(mut out: std.bytes.Bytes, from: u64) {
+pub fn double_quotes(mut out: std.bytes.Bytes, from: u64) {
     let n: u64 = 0
     for i in from..out.len() { if out.byte(i) == '"' { n += 1 } }
     if n == 0 { return }
@@ -240,7 +200,7 @@ priv fn put_plain(p: Plan, c: slaughter.Column, i: u64, style: Style, mut out: s
 priv fn fixed_at(p: Plan, c: slaughter.Column, i: u64) -> [u8] from { c } { c.raw()[i * p.width..(i + 1) * p.width] }
 
 /// The bytes of a string-like value.
-priv fn text_of(p: Plan, c: slaughter.Column, i: u64) -> [u8] from { p, c } {
+pub fn text_of(p: Plan, c: slaughter.Column, i: u64) -> [u8] from { p, c } {
     if p.leaf is .Enum {
         let v: u64 = if p.width == 1 { c.u8_at(i).to_u64() } else { c.u16_at(i).to_u64() }
         if p.names.get_view(v) is .Some(s) { return s }
@@ -251,7 +211,7 @@ priv fn text_of(p: Plan, c: slaughter.Column, i: u64) -> [u8] from { p, c } {
 }
 
 /// Escapes as in tab-separated output and inside `'...'`.
-priv fn put_escaped(s: [u8], mut out: std.bytes.Bytes) {
+pub fn put_escaped(s: [u8], mut out: std.bytes.Bytes) {
     let from: u64 = 0
     for i in 0..s.len() {
         let e: u8 = match s[i] { '\\' => '\\', '\'' => '\'', 10 => 'n', 9 => 't', 13 => 'r', 0 => '0', 8 => 'b', 12 => 'f', _ => 0 }
@@ -474,13 +434,13 @@ priv fn signed_at(width: u64, c: slaughter.Column, i: u64) -> i64 {
     }
 }
 
-priv fn pow10(n: u64) -> i64 {
+pub fn pow10(n: u64) -> i64 {
     let v: i64 = 1
     for _ in 0..n { v = v * 10 }
     v
 }
 
-priv fn floor_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b < 0 { q - 1 } else { q } }
+pub fn floor_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b < 0 { q - 1 } else { q } }
 
 priv fn put_padded(v: u64, width: u64, mut out: std.bytes.Bytes) {
     let digits: u64 = 1
@@ -641,7 +601,7 @@ priv fn put_stamp(p: Plan, secs: i64, ticks: u64, mut out: std.bytes.Bytes) {
     // A day more on both sides, for the zone.
     let secs = secs
     if secs < (FIRST_DAY - 1) * 86_400 { secs = (FIRST_DAY - 1) * 86_400 } else if secs > (LAST_DAY + 2) * 86_400 { secs = (LAST_DAY + 2) * 86_400 }
-    let local = secs + match p.zone { .Some(z) => z.offset_at(secs).offset_secs.to_i64(), .None => 0 }
+    let local = secs + match p.zone { .Some(z) => z.offset_at(secs), .None => 0 }
     let days = floor_div(local, 86_400)
     let s = (local - days * 86_400).to_u64()
     if days < FIRST_DAY { days = FIRST_DAY; s = 0 } else if days > LAST_DAY { days = LAST_DAY; s = 86_399 }

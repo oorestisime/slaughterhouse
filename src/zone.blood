@@ -1,0 +1,184 @@
+/// Time zones, from the files that the system has for them (TZif, RFC 9636). Blood's `time` package reads these too,
+/// but a library that depends on it needs one more grant in the manifest of every program that uses the library.
+namespace slaughter.internal
+
+/// Seconds to add to UTC: `offsets[0]` before `since[0]`, and `offsets[i + 1]` from `since[i]` on.
+pub struct Zone {
+    priv since: Vec<i64>,
+    priv offsets: Vec<i64>,
+    /// Whether `since` ends with 400 years of the rule for the future, which then start over.
+    priv repeats: bool,
+}
+
+/// After 400 years the calendar repeats, weekdays included.
+priv const CYCLE: i64 = 146_097 * 86_400
+
+pub fn Zone.offset_at(z: Zone, secs: i64) -> i64 {
+    let n = z.since.len()
+    let t = secs
+    if z.repeats && t >= z.since[n - 1] { t -= CYCLE * ((t - z.since[n - 1]) / CYCLE + 1) }
+    // How many changes there were by then.
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if z.since[mid] <= t { lo = mid + 1 } else { hi = mid }
+    }
+    z.offsets[lo]
+}
+
+/// `None` for UTC.
+pub fn zone_of(name: str) -> Option<Zone> needs { std.sys.Fs } fails { slaughter.Error } {
+    if name == "UTC" || name == "Etc/UTC" || name == "" { return .None }
+    // The name becomes part of a path.
+    let odd = name.len() > 255 || name.split("/").any({ x => x == "" || x == "." || x == ".." })
+    for i in 0..name.len() { let b = name.byte(i); if b < 32 || b > 126 || b == '\\' || b == ':' { odd = true } }
+    if odd { fail .Usage("odd time zone name ${name}") }
+    let raw = std.bytes.Bytes.new()
+    let z: Option<Zone> = try {
+        std.sys.Fs.read_into(std.sys.Fs.resolve("/usr/share/zoneinfo/${name}")?, mut raw)?
+        Zone.parse(raw.view_of())
+    } catch { _ => .None }
+    if z is .None { fail .Unsupported("this computer has no time zone data for ${name}; add ::String to the column or install tzdata") }
+    z
+}
+
+priv const HEADER: u64 = 44
+
+/// Number `k` in the header at `at`. How many there are of: 0 and 1 flags, 2 leap seconds, 3 changes, 4 offsets, 5 letters.
+priv fn count_of(b: [u8], at: u64, k: u64) -> u64 { std.bytes.load_u32_be(b, at + 20 + 4 * k).to_u64() }
+
+/// Where the part with a header at `at` ends. Its times take `wide` bytes each.
+priv fn part_end(b: [u8], at: u64, wide: u64) -> Option<u64> {
+    if at + HEADER > b.len() || b[at..at + 4] != b"TZif" { return .None }
+    let end = at + HEADER + count_of(b, at, 3) * (wide + 1) + count_of(b, at, 4) * 6 + count_of(b, at, 5) + count_of(b, at, 2) * (wide + 4) + count_of(b, at, 1) + count_of(b, at, 0)
+    if end > b.len() { .None } else { .Some(end) }
+}
+
+/// Reads a file of version 2 or later. It has everything twice, first with times that are too short, and then
+/// the rule for the future.
+pub fn Zone.parse(b: [u8]) -> Option<Zone> {
+    let head = part_end(b, 0, 4)?
+    let end = part_end(b, head, 8)?
+    let times = count_of(b, head, 3)
+    // With leap seconds, the times are not the ones that ClickHouse has.
+    if b[4] < '2' || count_of(b, head, 2) > 0 || count_of(b, head, 4) == 0 { return .None }
+    let at = head + HEADER
+    let kinds = at + times * 9
+    let z = Zone { since: [], offsets: [std.bytes.load_i32_be(b, kinds).to_i64()], repeats: false }
+    for i in 0..times {
+        let kind = b[at + times * 8 + i].to_u64()
+        if kind >= count_of(b, head, 4) { return .None }
+        z.since.push(std.bytes.load_i64_be(b, at + i * 8))
+        z.offsets.push(std.bytes.load_i32_be(b, kinds + kind * 6).to_i64())
+    }
+    if end + 2 > b.len() || b[end] != '\n' || b[b.len() - 1] != '\n' { return .None }
+    add_rule(mut z, b[end + 1..b.len() - 1])?
+    .Some(move z)
+}
+
+/// Adds what a rule such as `EST5EDT,M3.2.0,M11.1.0` says about the years after the last change.
+priv fn add_rule(mut z: Zone, s: [u8]) -> Option<()> {
+    let i: u64 = 0
+    skip_name(s, mut i)
+    // Without summer time, the last change is all there is to know.
+    if s.len() == 0 { return .Some(()) }
+    let winter = -clock(s, mut i)?
+    if i == s.len() { return .Some(()) }
+    skip_name(s, mut i)
+    let summer = winter + 3600
+    if i < s.len() && s[i] != ',' { summer = -clock(s, mut i)? }
+    let from = turn(s, mut i)?
+    let to = turn(s, mut i)?
+    if i != s.len() { return .None }
+    let last = if z.since.len() > 0 { std.num.max<i64>(z.since[z.since.len() - 1], 0) } else { -1 }
+    // A year of 365.2425 days. One more on both sides, as that is not exact.
+    let first = 1969 + last / 31_556_952
+    for k in 0..404u64 {
+        let year = first + k.to_i64()
+        let a = (from.at(year) - winter, summer)
+        let b = (to.at(year) - summer, winter)
+        for (t, offset) in if a.0 < b.0 { [a, b] } else { [b, a] } {
+            if t > last { z.since.push(t); z.offsets.push(offset) }
+        }
+    }
+    z.repeats = true
+    .Some(())
+}
+
+/// The day and time of a change within a year.
+@derive(Copy)
+priv struct Turn { kind: u8, month: u64, week: u64, day: u64, secs: i64 }
+
+/// In seconds since 1970, by the clock on the wall.
+priv fn Turn.at(t: Turn, year: i64) -> i64 {
+    let day: i64 = match t.kind {
+        'M' => {
+            let first = month_start(year, t.month)
+            // 1 January 1970 was a Thursday.
+            let d = first + (t.day.to_i64() - (first + 4) % 7 + 7) % 7 + 7 * (t.week.to_i64() - 1)
+            // Week 5 is the last one.
+            if d >= month_start(year, t.month + 1) { d - 7 } else { d }
+        }
+        // Without counting 29 February.
+        'J' => month_start(year, 1) + t.day.to_i64() - 1 + if t.day > 59 && month_start(year, 3) - month_start(year, 1) == 60 { 1 } else { 0 },
+        _ => month_start(year, 1) + t.day.to_i64(),
+    }
+    day * 86_400 + t.secs
+}
+
+/// The first of a month in days since 1970. Month 13 is the next January.
+priv fn month_start(year: i64, month: u64) -> i64 {
+    // Years that begin in March, so leap days come last.
+    let m = (month.to_i64() + 9) % 12
+    let y = if month > 12 { year } else if month < 3 { year - 1 } else { year }
+    y * 365 + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 - 719_468
+}
+
+/// `,M3.2.0/2`, `,J79/24` or `,78`.
+priv fn turn(s: [u8], mut i: u64) -> Option<Turn> {
+    if i >= s.len() || s[i] != ',' { return .None }
+    i += 1
+    let t = Turn { kind: if i < s.len() { s[i] } else { 0 }, month: 0, week: 0, day: 0, secs: 7200 }
+    if t.kind == 'M' || t.kind == 'J' { i += 1 }
+    t.day = digits(s, mut i)?
+    if t.kind == 'M' {
+        t.month = t.day
+        if i >= s.len() || s[i] != '.' { return .None }
+        i += 1
+        t.week = digits(s, mut i)?
+        if i >= s.len() || s[i] != '.' { return .None }
+        i += 1
+        t.day = digits(s, mut i)?
+        if t.month < 1 || t.month > 12 || t.week < 1 || t.week > 5 || t.day > 6 { return .None }
+    }
+    if i < s.len() && s[i] == '/' { i += 1; t.secs = clock(s, mut i)? }
+    .Some(t)
+}
+
+/// Letters, or anything between `<` and `>`.
+priv fn skip_name(s: [u8], mut i: u64) {
+    if i < s.len() && s[i] == '<' { while i < s.len() && s[i] != '>' { i += 1 }; i += 1; return }
+    while i < s.len() && s[i] >= 'A' { i += 1 }
+}
+
+/// `-3:30` in seconds.
+priv fn clock(s: [u8], mut i: u64) -> Option<i64> {
+    let minus = i < s.len() && s[i] == '-'
+    if i < s.len() && (s[i] == '-' || s[i] == '+') { i += 1 }
+    let n: u64 = 0
+    for unit in [3600u64, 60, 1] {
+        n += digits(s, mut i)? * unit
+        if i >= s.len() || s[i] != ':' { break }
+        i += 1
+    }
+    .Some(if minus { -n.to_i64() } else { n.to_i64() })
+}
+
+/// A number of up to three digits.
+priv fn digits(s: [u8], mut i: u64) -> Option<u64> {
+    let from = i
+    let n: u64 = 0
+    while i < s.len() && i < from + 3 && s[i] >= '0' && s[i] <= '9' { n = n * 10 + (s[i] - '0').to_u64(); i += 1 }
+    if i == from { .None } else { .Some(n) }
+}

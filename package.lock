@@ -46,6 +46,7 @@ Lock {
       commit: "aca318dd3399d2e5fd63f1c4ac201eb34419c615"
       hash: "blake3:07e6293ec9289118054395332d7b0760185d79afdc1d9863e5a6e4c80a34a4ea"
       path: "pkg/time"
+      test_only: true
       caps: [.Fs]
     }
     LockedDep {

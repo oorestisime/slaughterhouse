@@ -1,0 +1,84 @@
+/// Our reader of time zones against Blood's `time` package, which only the tests depend on.
+namespace slaughter
+
+/// Every zone file below `dir`, by name.
+priv fn zone_names(dir: str, under: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(dir)? {
+        // Copies of all zones, the second with leap seconds.
+        if under == "" && (e.name == "posix" || e.name == "right") { continue }
+        let path = "${dir}/${e.name}"
+        if std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind is .Dir { zone_names(path, "${under}${e.name}/", mut out)? } else { out.push("${under}${e.name}") }
+    }
+}
+
+test "every time zone of this computer is read as the time package reads it" {
+    provide { std.sys.Host } {
+        let names: Vec<str> = []
+        zone_names(time.DEFAULT_ZONEINFO_DIR, "", mut names)?
+        let zones: u64 = 0
+        let wrong: Vec<str> = []
+        let raw = std.bytes.Bytes.new()
+        for name in names {
+            raw.clear()
+            std.sys.Fs.read_into(std.sys.Fs.resolve("${time.DEFAULT_ZONEINFO_DIR}/${name}")?, mut raw)?
+            let theirs: Option<time.TimeZone> = try { .Some(time.TimeZone.parse(raw.view_of())?) } catch { _ => .None }
+            let ours = slaughter.internal.Zone.parse(raw.view_of())
+            assert (ours is .None) == (theirs is .None)
+            if ours is .Some(a) { if theirs is .Some(b) {
+                zones += 1
+                // A step of about 11 days and an odd number of seconds, from the year 0 to 9999.
+                let t: i64 = -62_200_000_000
+                while t < 253_500_000_000 {
+                    if a.offset_at(t) != b.offset_at(t).offset_secs.to_i64() { wrong.push("${name} at ${t}"); break }
+                    t += if t > 0 && t < 5_000_000_000 { 86_399 } else { 7_654_321 }
+                }
+            } }
+        }
+        assert wrong == []
+        assert zones > 300
+    }
+}
+
+/// A file of a zone 5 hours behind UTC that never changed, with a rule for the future.
+priv fn zone_file(rule: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..2u64 {
+        out.push_str("TZif3")
+        for n in [0u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] { out.push_byte(n.to_u8()) }
+        for n in [0u32, 0, 0, 0, 1, 4] { out.push_u32_be(n) }
+        out.push_u32_be(std.i32.cast_unsigned(-18_000))
+        out.push_bytes(b"\x00\x00EST\x00")
+    }
+    out.push_str("\n${rule}\n")
+    out
+}
+
+test "every kind of rule for the future is read as the time package reads it" {
+    for rule in ["", "EST5", "EST5EDT,J60/24,J300", "EST5EDT,J59/-1,J365/25", "EST5EDT4,59/2:30:15,300/0", "<-03>3<-02>,M2.5.0,M12.5.6/167", "<+1030>-10:30<+11>-11,M10.1.0,M4.1.0", "IST-1GMT0,M10.5.0,M3.5.0/1"] {
+        let raw = zone_file(rule)
+        let theirs = time.TimeZone.parse(raw.view_of())?
+        let .Some(ours) = slaughter.internal.Zone.parse(raw.view_of()) else { assert false; return }
+        // From 1971 to 2820, so all of the 400 years and more.
+        let t: i64 = 31_536_000
+        while t < 26_823_000_000 {
+            assert ours.offset_at(t) == theirs.offset_at(t).offset_secs.to_i64()
+            t += 21_599
+        }
+    }
+    for bad in ["EST", "EST5EDT", "EST5EDT,M3.2.0", "EST5EDT,M13.1.0,M1.1.0", "EST5EDT,M3.2.0,M11.1.0,", "EST5EDT,M3.2,M11.1.0", "<EST", "EST5:"] {
+        assert slaughter.internal.Zone.parse(zone_file(bad).view_of()) is .None
+    }
+}
+
+test "a damaged zone file is a zone or nothing, never a crash" {
+    let whole = zone_file("EST5EDT,M3.2.0,M11.1.0")
+    for i in 0..whole.len() {
+        assert slaughter.internal.Zone.parse(whole.view_of()[0..i]) is .None
+        for x in [0u8, 1, 255] {
+            let bad = std.bytes.Bytes.new()
+            bad.push_bytes(whole.view_of())
+            bad.set(i, x)
+            if slaughter.internal.Zone.parse(bad.view_of()) is .Some(z) { let _ = z.offset_at(1_700_000_000) }
+        }
+    }
+}

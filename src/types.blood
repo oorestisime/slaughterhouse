@@ -75,7 +75,7 @@ priv fn split_args(s: str) -> Vec<str> {
 }
 
 /// Drops the element name from a named tuple field: `lat Float64` gives `Float64`.
-priv fn tuple_field_type(arg: str) -> str {
+pub fn slaughter.internal.tuple_field_type(arg: str) -> str {
     let i: u64 = 0u64
     if arg.len() > 0u64 && arg.byte(0u64) == '`' {
         i = 1u64
@@ -120,7 +120,7 @@ priv fn parse_type(text: str, depth: u64) -> Type fails { Error } {
     if name == "Tuple" || name == "Map" {
         if args.len() == 0u64 { fail Error.Unsupported("empty tuple; leave it out of the query") }
         let kids: Vec<Type> = []
-        for a in args { kids.push(parse_type(tuple_field_type(a), depth + 1u64)?) }
+        for a in args { kids.push(parse_type(slaughter.internal.tuple_field_type(a), depth + 1u64)?) }
         let pair: Type = Type { kind: .Tuple, width: 0u64, text: text.clone(), name: name.clone(), nullable: false, kids: move kids }
         if name == "Tuple" { return pair }
         if pair.kids.len() != 2u64 { fail Error.Protocol("malformed type ${text}") }
@@ -171,7 +171,7 @@ priv fn parse_type(text: str, depth: u64) -> Type fails { Error } {
 }
 
 /// The arguments of a type without children, looking through `SimpleAggregateFunction`.
-priv fn leaf_args(ty: Type) -> Vec<str> {
+pub fn slaughter.internal.leaf_args(ty: Type) -> Vec<str> {
     let text: str = ty.text.clone()
     while true {
         let open: u64 = 0u64
@@ -189,7 +189,7 @@ priv fn enum_values(ty: Type) -> Vec<bool> {
     let size: u64 = if ty.width == 1u64 { 256u64 } else { 65_536u64 }
     let out: Vec<bool> = []
     for _ in 0u64..size { out.push(false) }
-    for a in leaf_args(ty) {
+    for a in slaughter.internal.leaf_args(ty) {
         // `'name' = -5`, where the name can hold anything.
         let at: u64 = a.len()
         while at > 0u64 && a.byte(at - 1u64) != '=' { at = at - 1u64 }
@@ -205,7 +205,7 @@ priv fn enum_values(ty: Type) -> Vec<bool> {
 priv fn most_digits(ty: Type) -> Vec<u64> {
     let out: Vec<u64> = []
     for _ in 0u64..ty.width / 4u64 { out.push(0u64) }
-    let args: Vec<str> = leaf_args(ty)
+    let args: Vec<str> = slaughter.internal.leaf_args(ty)
     for _ in 0u64..std.num.parse_u64(args[0u64]) ?? 0u64 {
         let carry: u64 = 9u64
         for i in 0u64..out.len() {
