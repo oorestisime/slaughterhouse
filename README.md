@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/oorestisime/slaughterhouse.svg)](https://bloodpkg.org/pkg/oorestisime/slaughterhouse/)
+
 <div align="center">
 
 <img src="docs/slaughterhouse.png" alt="Slaughterhouse" width="620">
